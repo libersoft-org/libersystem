@@ -482,7 +482,7 @@ pub fn timer_periodic() {
 // Acknowledge and dispatch a pending interrupt (called from the IRQ vector).
 // `from_user` is true when the interrupt was taken from EL0, so a preemptive
 // switch knows the interrupted context was userspace.
-pub fn handle_irq(from_user: bool) {
+pub fn handle_irq(from_user: bool, at: crate::sched::Interrupted) {
 	// A GICv2 reads its acknowledge register over MMIO and a GICv3 out of ICC_IAR1_EL1
 	// (S3_0_C12_C12_0). The INTID is 10 bits on the first and 24 on the second.
 	let iar: u32 = if v3() {
@@ -564,7 +564,7 @@ pub fn handle_irq(from_user: bool) {
 	// this core (a no-op until the scheduler is up and only if another is ready).
 	// EOI is already sent above, matching the x86 timer-ISR order.
 	if intid == timer_intid() {
-		crate::sched::on_timer_preempt(from_user);
+		crate::sched::on_timer_preempt(from_user, at);
 	}
 }
 

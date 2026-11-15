@@ -831,7 +831,10 @@ extern "x86-interrupt" fn timer(frame: InterruptStackFrame) {
 	crate::idle::timer_interrupt();
 	apic::on_timer_tick();
 	apic::eoi();
-	crate::sched::on_timer_preempt(frame.code_segment & 3 == 3);
+	// Where the tick found what it interrupted, for its record (`sched::Interrupted`): RIP and RSP from the CPU's own frame,
+	// which in 64-bit mode carries the stack pointer whether or not the privilege changed. No link register: x86_64 has
+	// none, and the return address of a leaf it interrupted is the first word on that stack.
+	crate::sched::on_timer_preempt(frame.code_segment & 3 == 3, crate::sched::Interrupted { pc: frame.instruction_pointer, link: 0, sp: frame.stack_pointer });
 }
 
 const STUBS: [extern "x86-interrupt" fn(InterruptStackFrame); IRQ_COUNT] = [irq0, irq1, irq2, irq3, irq4, irq5, irq6, irq7, irq8, irq9, irq10, irq11, irq12, irq13, irq14, irq15];

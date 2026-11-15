@@ -615,7 +615,21 @@ extern "C" fn aarch64_trap(vector: u64, frame: *mut u64) {
 	// vector index: source = index / 4 (0 cur-EL/SP0, 1 cur-EL/SPx, 2 lower/A64,
 	// 3 lower/A32), kind = index % 4 (0 sync, 1 irq, 2 fiq, 3 serror).
 	if vector % 4 == 1 {
-		super::gic::handle_irq(vector / 4 == 2);
+		// WHERE THE INTERRUPT FOUND WHAT IT INTERRUPTED, off this frame, for the tick's record (`sched::Interrupted`): ELR
+		// at 248 and x30 at 240, and the stack pointer - SP_EL0, saved at 800, for EL0; for the kernel, the SP the vector
+		// reserved this frame under.
+		let at = unsafe {
+			crate::sched::Interrupted {
+				pc: *frame.add(31),
+				link: *frame.add(30),
+				sp: match vector / 4 {
+					2 => *frame.add(100),
+					1 => frame as u64 + TRAP_FRAME_BYTES,
+					_ => 0,
+				},
+			}
+		};
+		super::gic::handle_irq(vector / 4 == 2, at);
 		return; // -> __trap_return erets back to the interrupted code
 	}
 

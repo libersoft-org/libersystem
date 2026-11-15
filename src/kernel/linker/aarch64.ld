@@ -69,6 +69,8 @@ SECTIONS
 	.text : AT(ADDR(.text) - KOFF) {
 		*(.text .text.*)
 	} :text
+	/* Where the kernel's code ends: the scheduler's list of a boot that stopped names a word on a stack as code by it. */
+	__kernel_text_end = .;
 
 	. = ALIGN(CONSTANT(MAXPAGESIZE));
 

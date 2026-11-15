@@ -32,7 +32,7 @@ use crate::object::domain::Domain;
 use crate::object::process::Process;
 #[cfg(test)]
 use crate::object::rights::Rights;
-use crate::object::thread::{Thread, ThreadState};
+use crate::object::thread::{Thread, ThreadState, TickRecord};
 use crate::sync::SpinLock;
 
 // How the scheduler should treat the outgoing thread when switching away.
@@ -1252,9 +1252,9 @@ pub fn dump_cores(reason: &str) {
 			crate::serial_println!("sched:   cpu {cpu}: its scheduler lock stayed held - nothing read");
 			continue;
 		};
-		let running = inner.current.as_ref().map(|thread| (thread.header().koid(), thread.process().header().koid(), ProcessLabel::of(thread), thread.run_record()));
+		let running = inner.current.as_ref().map(|thread| (thread.header().koid(), thread.process().header().koid(), ProcessLabel::of(thread), thread.run_record(), thread.tick_record()));
 		let length = inner.run_queue.len;
-		let mut queued: [Option<(u64, u64, ProcessLabel, (u64, u64), Option<u64>)>; SHOWN] = [const { None }; SHOWN];
+		let mut queued: [Option<Queued>; SHOWN] = [const { None }; SHOWN];
 		let mut next = inner.run_queue.head.clone();
 		// Bounded by the queue's own count, so a link that went wrong cannot keep this core here.
 		for entry in 0..length {
@@ -1264,29 +1264,210 @@ pub fn dump_cores(reason: &str) {
 				// pointer is published before it is queued, and zero only for one still on its way out of a core.
 				let saved = thread.kstack_ptr_load();
 				let resumes = (saved != 0).then(|| arch::context::resume_point(saved));
-				*place = Some((thread.header().koid(), thread.process().header().koid(), ProcessLabel::of(&thread), thread.run_record(), resumes));
+				let (runs, last) = thread.run_record();
+				*place = Some(Queued { koid: thread.header().koid(), process: thread.process().header().koid(), label: ProcessLabel::of(&thread), ran: RunRecord(runs, last), resumes, ticks: thread.tick_record(), thread: thread.clone() });
 			}
 			next = thread.run_link().clone();
 		}
 		drop(next);
 		drop(inner);
+		// AND WHAT THIS CORE WAS ASKED: a loop of system calls that return at once is told from a loop in a program's own
+		// code by the count, and the number says which call (see `note_syscall`). Said only by a core that dispatched
+		// any: a machine with a hundred cores lists a hundred, and the console's ring is what a long list overruns.
+		let calls = SyscallsSeen(syscalls_on(cpu));
 		match running {
-			Some((thread, process, label, (runs, last))) => crate::serial_println!("sched:   cpu {cpu} runs thread {thread} of process {process} ({}) - switched to {runs} time(s), last at tick {last}; {length} queued", label.as_str()),
-			None => crate::serial_println!("sched:   cpu {cpu} runs no thread; {length} queued"),
+			Some((thread, process, label, (runs, last), ticks)) => {
+				crate::serial_println!("sched:   cpu {cpu} runs thread {thread} of process {process} ({}) - switched to {runs} time(s), last at tick {last}; {length} queued{calls}", label.as_str());
+				crate::serial_println!("sched:       {}", TicksSeen(ticks));
+			}
+			None => crate::serial_println!("sched:   cpu {cpu} runs no thread; {length} queued{calls}"),
 		}
-		for (thread, process, label, (runs, last), resumes) in queued.iter().flatten() {
+		for Queued { koid: thread, process, label, ran, resumes, ticks, thread: handle } in queued.iter().flatten() {
 			// NEVER RAN AND RAN-AND-GOT-NOWHERE, told apart: a thread queued for a whole window is either.
-			let ran = RunRecord(*runs, *last);
 			match resumes {
 				Some(at) if *at == arch::context::trampoline_address() => crate::serial_println!("sched:     queued: thread {thread} of process {process} ({}) - {ran}, resumes at {at:#x} (its first instruction)", label.as_str()),
 				Some(at) => crate::serial_println!("sched:     queued: thread {thread} of process {process} ({}) - {ran}, resumes at {at:#x}", label.as_str()),
 				None => crate::serial_println!("sched:     queued: thread {thread} of process {process} ({}) - {ran}, not parked yet", label.as_str()),
+			}
+			// AND WHERE IT WENT ROUND: where the ticks found it, and - for one the tick took off this core, whose stack
+			// is still as the tick left it - the calls it was inside (`callers_of`).
+			crate::serial_println!("sched:       {}", TicksSeen(*ticks));
+			if ticks.preempted {
+				let mut callers = [0u64; 16];
+				let found = callers_of(handle, ticks, &mut callers);
+				crate::serial_println!("sched:       {}", Callers(&callers[..found], ticks.user));
 			}
 		}
 		if length > SHOWN {
 			crate::serial_println!("sched:     and {} more", length - SHOWN);
 		}
 	}
+}
+
+// A queued thread as `dump_cores` copies it under its core's lock - the handle a clone of the queue's own, so nothing
+// is freed under that lock, kept to read the thread's stack once the lock is dropped.
+struct Queued {
+	koid: u64,
+	process: u64,
+	label: ProcessLabel,
+	ran: RunRecord,
+	resumes: Option<u64>,
+	ticks: TickRecord,
+	thread: Arc<Thread>,
+}
+
+// Where the ticks found a listed thread, said as a reader needs it: the latest with its link register and stack
+// pointer, and the instructions the three before it interrupted.
+struct TicksSeen(TickRecord);
+
+impl core::fmt::Display for TicksSeen {
+	fn fmt(&self, out: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+		let record = &self.0;
+		if record.count == 0 {
+			return write!(out, "no tick found it running");
+		}
+		write!(out, "{} tick(s) found it running; the last in {} at {:#x}", record.count, if record.user { "userspace" } else { "the kernel" }, record.at[0])?;
+		if record.link != 0 {
+			write!(out, ", link {:#x}", record.link)?;
+		}
+		write!(out, ", stack {:#x}", record.sp)?;
+		let shown = record.count.min(4) as usize;
+		for (back, at) in record.at[1..shown].iter().enumerate() {
+			write!(out, "{}{at:#x}", if back == 0 { "; the ones before at " } else { ", " })?;
+		}
+		Ok(())
+	}
+}
+
+// The system calls a core dispatched and the last one's number (`syscalls_on`), said only when there were any.
+struct SyscallsSeen((u64, u64));
+
+impl core::fmt::Display for SyscallsSeen {
+	fn fmt(&self, out: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+		match self.0 {
+			(0, _) => Ok(()),
+			(calls, last) => write!(out, "; {calls} system call(s) dispatched here, the last number {last}"),
+		}
+	}
+}
+
+// The code addresses `callers_of` found, said as a reader needs them.
+struct Callers<'a>(&'a [u64], bool);
+
+impl core::fmt::Display for Callers<'_> {
+	fn fmt(&self, out: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+		let stack = if self.1 { "user" } else { "kernel" };
+		if self.0.is_empty() {
+			return write!(out, "no code address on its {stack} stack above that point");
+		}
+		write!(out, "code addresses on its {stack} stack above that point, nearest first:")?;
+		for (at, address) in self.0.iter().enumerate() {
+			write!(out, "{}{address:#x}", if at == 0 { " " } else { ", " })?;
+		}
+		Ok(())
+	}
+}
+
+// THE CALLS A THREAD WAS INSIDE when the tick that took it off its core interrupted it: the code addresses on its stack
+// above the stack pointer the tick found, nearest first - return addresses, as a rule (2026-11-15). This kernel keeps
+// no frame pointers, so the stack is read rather than walked, and a word is listed when it is code: on a kernel stack,
+// an address in the kernel's text; on a user stack, one that lands on a page userspace may read and not write. Nothing
+// is read unless the record says the latest tick is what took the thread off its core and no core has switched to it
+// since, which is when the stack above that point still holds what the tick interrupted. Answers how many it found.
+pub fn callers_of(thread: &Thread, record: &TickRecord, out: &mut [u64]) -> usize {
+	if !record.preempted || record.sp % 8 != 0 {
+		return 0;
+	}
+	if record.user { user_callers(thread, record.sp, out) } else { kernel_callers(thread, record.sp, out) }
+}
+
+// How far above the interrupted stack pointer `callers_of` reads: an unoptimised build's frames are deep - a volatile
+// read alone was five calls in a development SystemManager - and the list should still reach the code that looped.
+const CALLERS_SCAN_BYTES: u64 = 2048;
+
+// A kernel stack is the thread's own, mapped for as long as the thread lives, and read in place - within its bounds.
+fn kernel_callers(thread: &Thread, sp: u64, out: &mut [u64]) -> usize {
+	unsafe extern "C" {
+		// The first byte of the kernel's code and the byte after its last (the linker scripts).
+		static __kernel_image_start: u8;
+		static __kernel_text_end: u8;
+	}
+	let text = (&raw const __kernel_image_start as u64)..(&raw const __kernel_text_end as u64);
+	let (base, bytes) = thread.kstack_region();
+	let top = base + bytes as u64;
+	if sp < base || sp >= top {
+		return 0;
+	}
+	let mut found = 0;
+	let mut at = sp;
+	while at < top && at - sp < CALLERS_SCAN_BYTES && found < out.len() {
+		// SAFETY: inside the thread's own kernel stack, which the caller's handle keeps mapped.
+		let word = unsafe { (at as *const u64).read_volatile() };
+		if text.contains(&word) {
+			out[found] = word;
+			found += 1;
+		}
+		at += 8;
+	}
+	found
+}
+
+// A user stack is the thread's process's, so it is read in that address space - which this core takes on for the copy
+// alone, with interrupts off so nothing runs in it meanwhile, and gives back - through the faultable copy every system
+// call uses: a page that is not there ends the read, not the dump.
+fn user_callers(thread: &Thread, sp: u64, out: &mut [u64]) -> usize {
+	const WORDS: usize = (CALLERS_SCAN_BYTES / 8) as usize;
+	let end = crate::memlayout::USER_VA_END;
+	if sp >= end {
+		return 0;
+	}
+	let mut words = [0u64; WORDS];
+	let len = (end - sp).min(CALLERS_SCAN_BYTES) as usize;
+	let resume_if = arch::interrupts_enabled();
+	arch::disable_interrupts();
+	let previous = arch::context::read_cr3();
+	switch_address_space(thread.address_space().cr3());
+	// SAFETY: `words` is a kernel buffer of `len` bytes or more; the user address is the copy's to be wrong about.
+	let read = arch::paging::user_access(|| unsafe { arch::usercopy::copy_from_user(words.as_mut_ptr().cast::<u8>(), sp, len) });
+	let mut found = 0;
+	for &word in &words[..read / 8] {
+		if found == out.len() {
+			break;
+		}
+		// Asked while the thread's address space is the one this core translates through.
+		if word < end && arch::paging::translate_flags(word).is_some_and(|flags| flags & arch::paging::USER != 0 && flags & arch::paging::WRITABLE == 0) {
+			out[found] = word;
+			found += 1;
+		}
+	}
+	switch_address_space(previous);
+	restore_interrupts(resume_if);
+	found
+}
+
+// THE SYSTEM CALLS EACH CORE DISPATCHED, and the number of the last (2026-11-15), for the list of a boot that stopped: a
+// thread going round system calls that return at once - a wait that never waits - is told from one going round its
+// own code by this count, and the number names the call. A slot a core to itself, a cache line each, so the dispatch
+// path's two stores never contend.
+#[repr(align(64))]
+struct CoreCalls {
+	count: AtomicU64,
+	last: AtomicU64,
+}
+
+static CORE_CALLS: [CoreCalls; crate::smp::MAX_CPUS] = [const { CoreCalls { count: AtomicU64::new(0), last: AtomicU64::new(0) } }; crate::smp::MAX_CPUS];
+
+// A system call numbered `number` is being dispatched on this core.
+pub fn note_syscall(number: u64) {
+	if let Some(calls) = CORE_CALLS.get(current_cpu_id()) {
+		calls.count.store(calls.count.load(Ordering::Relaxed) + 1, Ordering::Relaxed);
+		calls.last.store(number, Ordering::Relaxed);
+	}
+}
+
+// How many system calls core `cpu` dispatched, and the number of the last.
+pub fn syscalls_on(cpu: usize) -> (u64, u64) {
+	CORE_CALLS.get(cpu).map_or((0, 0), |calls| (calls.count.load(Ordering::Relaxed), calls.last.load(Ordering::Relaxed)))
 }
 
 // How a listed thread has run, said as a reader needs it: never, or how often and when last.
@@ -1338,29 +1519,36 @@ pub fn unstarted_threads(out: &mut [u64]) -> usize {
 	count
 }
 
-// One Domain's processes and then its children's, to a bounded depth - a Domain tree deeper than any this system
-// builds is cut there rather than followed.
+// The threads of every process under `domain` that were created and never started.
 fn unstarted_in(domain: &Arc<Domain>, depth: usize, found: &mut dyn FnMut(u64, u64, &ProcessLabel)) {
+	each_process(domain, depth, &mut |_, process| {
+		let mut from = 0;
+		loop {
+			let mut threads: [Option<Arc<Thread>>; 8] = [const { None }; 8];
+			let (count, after) = process.live_threads_from(from, &mut threads);
+			for thread in threads.iter().flatten() {
+				if !thread.is_started() {
+					found(thread.header().koid(), process.header().koid(), &ProcessLabel::of(thread));
+				}
+			}
+			if count == 0 && after == from {
+				break;
+			}
+			from = after;
+		}
+	});
+}
+
+// One Domain's processes and then its children's, to a bounded depth - a Domain tree deeper than any this system
+// builds is cut there rather than followed. Walked in fixed batches, nothing allocated.
+fn each_process(domain: &Arc<Domain>, depth: usize, found: &mut dyn FnMut(&Arc<Domain>, &Arc<Process>)) {
 	const DEEPEST: usize = 8;
 	let mut at = 0;
 	loop {
 		let mut batch: [Option<Arc<Process>>; 8] = [const { None }; 8];
 		let (written, next) = domain.processes_from(at, &mut batch);
 		for process in batch.iter().flatten() {
-			let mut from = 0;
-			loop {
-				let mut threads: [Option<Arc<Thread>>; 8] = [const { None }; 8];
-				let (count, after) = process.live_threads_from(from, &mut threads);
-				for thread in threads.iter().flatten() {
-					if !thread.is_started() {
-						found(thread.header().koid(), process.header().koid(), &ProcessLabel::of(thread));
-					}
-				}
-				if count == 0 && after == from {
-					break;
-				}
-				from = after;
-			}
+			found(domain, process);
 		}
 		if written == 0 && next == at {
 			break;
@@ -1375,13 +1563,49 @@ fn unstarted_in(domain: &Arc<Domain>, depth: usize, found: &mut dyn FnMut(u64, u
 		let mut children: [Option<Arc<Domain>>; 8] = [const { None }; 8];
 		let (written, next) = domain.children_from(at, &mut children);
 		for child in children.iter().flatten() {
-			unstarted_in(child, depth + 1, found);
+			each_process(child, depth + 1, found);
 		}
 		if written == 0 && next == at {
 			break;
 		}
 		at = next;
 	}
+}
+
+// EVERY PROCESS BY ITS DOMAIN, WITH HOW MANY THREADS IT HAS (2026-11-15). A process is made, loaded and given its first
+// thread as separate steps, and one stopped between them has no thread for any other list to name: the sixth aarch64
+// stall's SystemManager may have made ServiceManager's Domain and process and not got as far as its thread, and nothing
+// said whether it had. Printed after the parked threads, because a boot further on has many processes and the
+// console's ring keeps the head of a burst - so what a long list loses is this list's tail. Answers how many it named.
+pub fn dump_processes(reason: &str) -> usize {
+	const SHOWN: usize = 32;
+	crate::serial_println!("sched: processes by Domain ({reason}):");
+	let mut named = 0;
+	each_process(&root_domain(), 0, &mut |domain, process| {
+		if named < SHOWN {
+			let label = ProcessLabel::of_process(process);
+			crate::serial_println!("sched:   Domain {}: process {} ({}) - {} thread(s){}", domain.header().koid(), process.header().koid(), label.as_str(), process.live_thread_count(), if process.is_terminated() { ", terminated" } else { "" });
+		}
+		named += 1;
+	});
+	match named {
+		0 => crate::serial_println!("sched:   none"),
+		named if named > SHOWN => crate::serial_println!("sched:   and {} more", named - SHOWN),
+		_ => {}
+	}
+	named
+}
+
+// How many threads the walk `dump_processes` prints for the process `koid` - None when the walk does not reach it.
+#[cfg(test)]
+pub fn process_listed(koid: u64) -> Option<usize> {
+	let mut threads = None;
+	each_process(&root_domain(), 0, &mut |_, process| {
+		if process.header().koid() == koid {
+			threads = Some(process.live_thread_count());
+		}
+	});
+	threads
 }
 
 // How many times `dump_blocked` has run. Read by the test that asks whether a boot window that
@@ -1402,8 +1626,12 @@ struct ProcessLabel {
 
 impl ProcessLabel {
 	fn of(thread: &Thread) -> Self {
+		Self::of_process(thread.process())
+	}
+
+	fn of_process(process: &Process) -> Self {
 		let mut bytes = [0u8; 32];
-		match thread.process().header().try_copy_name(&mut bytes) {
+		match process.header().try_copy_name(&mut bytes) {
 			Some(len) => Self { bytes, len, busy: false },
 			None => Self { bytes, len: 0, busy: true },
 		}
@@ -1634,6 +1862,16 @@ fn reap(sched: &CpuSched) {
 	drop(dead);
 }
 
+// WHERE A TICK INTERRUPTED THE THREAD IT FOUND, as each port's timer entry reads it off its trap frame: the instruction,
+// the link register (aarch64's x30, riscv64's ra; x86_64 has none and says zero), and the stack pointer it was
+// interrupted at - the user stack's for a thread in userspace, the kernel stack's for one in the kernel.
+#[derive(Clone, Copy)]
+pub struct Interrupted {
+	pub pc: u64,
+	pub link: u64,
+	pub sp: u64,
+}
+
 // Preempt the running thread when its time slice expires, rotating to the next
 // ready thread on this core. Called from the timer ISR (interrupts disabled, EOI
 // already sent). A no-op in the idle context (no current thread) or when no other
@@ -1645,7 +1883,7 @@ fn reap(sched: &CpuSched) {
 // interrupted ring 3: user code holds no kernel locks, so a thread whose process
 // was killed while it spun in ring 3 is retired right here - the one kill point a
 // never-syscalling loop cannot dodge.
-pub fn on_timer_preempt(from_user: bool) {
+pub fn on_timer_preempt(from_user: bool, at: Interrupted) {
 	// EVERY CORE ANSWERS A SHOOTDOWN ON ITS OWN TICK, whatever it is running.
 	//
 	// The wake IPI was the only thing that could make a BUSY core look, and `mem::tlb` already says
@@ -1676,6 +1914,10 @@ pub fn on_timer_preempt(from_user: bool) {
 	}
 	crate::mem::tlb::service_pending();
 	let sched = cpu_sched(current_cpu_id());
+	// WHERE THIS TICK FOUND THE THREAD, for the list of a boot that stopped (see `Thread::note_interrupted`).
+	if let Some(thread) = sched.inner.lock().current.as_ref() {
+		thread.note_interrupted(at.pc, at.link, at.sp, from_user);
+	}
 	if from_user {
 		// No Arc is held across the never-returning Retire (the closure yields a
 		// plain bool), and the lock guard drops at the end of the statement.
@@ -1832,6 +2074,10 @@ fn reschedule_as(disp: Disposition, why: u8) {
 	let injecting = injecting(current_cpu_id()).is_some();
 	if matches!(disp, Disposition::Requeue) && guard.current.is_some() && (sched.drain_expired() || boot_core_owed || injecting) {
 		let prev = guard.current.take().expect("checked on the line above");
+		// THE TICK IS WHAT TOOK IT OFF THIS CORE, for the list of a boot that stopped (`Thread::note_preempted`).
+		if why == perfbuf::LEFT_PREEMPTED {
+			prev.note_preempted();
+		}
 		let old_sp = prev.kstack_ptr_addr();
 		prev.set_state(ThreadState::Ready);
 		if crate::perf::armed() {
@@ -1858,6 +2104,12 @@ fn reschedule_as(disp: Disposition, why: u8) {
 			// THE FRAME ACCOUNT'S SWITCH RECORD, before the outgoing thread is stashed away.
 			if crate::perf::armed() {
 				crate::perf::switch(prev.as_deref(), Some(&next), why);
+			}
+			// As above: the tick is what took it off this core.
+			if why == perfbuf::LEFT_PREEMPTED
+				&& let Some(prev) = prev.as_ref()
+			{
+				prev.note_preempted();
 			}
 			let old_sp = stash_prev(&mut guard, sched, prev, disp);
 			next.set_state(ThreadState::Running);

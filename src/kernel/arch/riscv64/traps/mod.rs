@@ -289,7 +289,10 @@ extern "C" fn riscv64_trap(scause: u64, stval: u64, frame: *mut u64) {
 			crate::idle::timer_interrupt();
 			super::apic::on_timer_tick();
 			let from_user = unsafe { *frame.add(FRAME_SSTATUS) } & SSTATUS_SPP == 0;
-			crate::sched::on_timer_preempt(from_user);
+			// Where the tick found what it interrupted, for its record (`sched::Interrupted`): SEPC, ra in slot 1, and in
+			// slot 2 the stack pointer the trap came from - the user's for U-mode, the kernel's for S-mode.
+			let at = unsafe { crate::sched::Interrupted { pc: *frame.add(FRAME_SEPC), link: *frame.add(1), sp: *frame.add(2) } };
+			crate::sched::on_timer_preempt(from_user, at);
 		} else if code == 1 {
 			// S-mode software interrupt: a cross-hart wake IPI. Clear the pending bit
 			// (SIP.SSIP); the hart is now awake and will re-check the run queue.

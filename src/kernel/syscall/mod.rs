@@ -515,6 +515,8 @@ fn write_user<T>(ptr: u64, value: T) -> Result<(), i64> {
 // the meaning of the arguments and the return value is per-syscall.
 #[unsafe(no_mangle)]
 pub extern "C" fn syscall_dispatch(num: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> u64 {
+	// Counted on this core for the list of a boot that stopped (`sched::note_syscall`).
+	crate::sched::note_syscall(num);
 	let result: i64 = match num {
 		SYS_DEBUG_NOOP => a0 as i64,
 		SYS_CLOCK_GET => arch::apic::ticks() as i64,

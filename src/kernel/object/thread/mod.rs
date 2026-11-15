@@ -8,7 +8,7 @@
 
 use alloc::sync::Arc;
 use core::any::Any;
-use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use super::address_space::AddressSpace;
 use super::domain::Domain;
@@ -111,6 +111,33 @@ pub struct Thread {
 	// SystemManager thread queued on the boot core for 40000 ticks, and the list could not say which.
 	runs: AtomicU64,
 	last_ran: AtomicU64,
+	// AND WHERE THE TICK FOUND IT, for the same list (2026-11-15). The sixth aarch64 stall's SystemManager thread was
+	// switched to 38912 times in a 40000-tick window and got nowhere without once waiting: the list could say that much,
+	// and not where it went round. Every tick that finds this thread running writes the instruction it interrupted into
+	// a ring of the last four, with the link register and the stack pointer it was interrupted at, and whether it was
+	// in userspace; a tick that then takes it off its core says so (`preempted_in`, the run it ended), so the stack above
+	// that point is known to be as the tick left it until a core switches to the thread again. Written only by the core
+	// running the thread, from its tick, so plain relaxed stores - a few a tick.
+	interrupted_at: [AtomicU64; 4],
+	interrupted: AtomicU64,
+	interrupted_link: AtomicU64,
+	interrupted_sp: AtomicU64,
+	interrupted_user: AtomicBool,
+	preempted_in: AtomicU64,
+}
+
+// Where the ticks found a thread, as `Thread::tick_record` reads it back: how many found it running, the instructions
+// the last four interrupted (latest first, zero past `count`), the link register and the stack pointer of the latest,
+// whether that one was in userspace, and whether the latest tick is also what took the thread off its core and no core
+// has switched to it since - only then does the stack above `sp` still hold what the tick interrupted.
+#[derive(Clone, Copy)]
+pub struct TickRecord {
+	pub count: u64,
+	pub at: [u64; 4],
+	pub link: u64,
+	pub sp: u64,
+	pub user: bool,
+	pub preempted: bool,
 }
 
 // A kernel thread's stack, in its own virtual range with an unmapped page below it.
@@ -381,6 +408,12 @@ impl Thread {
 			perf_window: AtomicU64::new(0),
 			runs: AtomicU64::new(0),
 			last_ran: AtomicU64::new(0),
+			interrupted_at: [const { AtomicU64::new(0) }; 4],
+			interrupted: AtomicU64::new(0),
+			interrupted_link: AtomicU64::new(0),
+			interrupted_sp: AtomicU64::new(0),
+			interrupted_user: AtomicBool::new(false),
+			preempted_in: AtomicU64::new(0),
 		})?;
 		// Forward-link the thread to its process so signal delivery can reach it - and refuse to
 		// build the thread at all if the process is already tearing down. A thread that cannot be
@@ -451,6 +484,33 @@ impl Thread {
 	// How often a core switched to this thread, and the tick of the last time - (0, 0) for one that never ran.
 	pub fn run_record(&self) -> (u64, u64) {
 		(self.runs.load(Ordering::Relaxed), self.last_ran.load(Ordering::Relaxed))
+	}
+
+	// A tick found this thread running and interrupted it at `pc`, with `link` in its link register (zero where the
+	// architecture has none) and its stack pointer at `sp` - the user stack's when `user`. Called by the core running it.
+	pub fn note_interrupted(&self, pc: u64, link: u64, sp: u64, user: bool) {
+		let count = self.interrupted.load(Ordering::Relaxed);
+		self.interrupted_at[(count % 4) as usize].store(pc, Ordering::Relaxed);
+		self.interrupted_link.store(link, Ordering::Relaxed);
+		self.interrupted_sp.store(sp, Ordering::Relaxed);
+		self.interrupted_user.store(user, Ordering::Relaxed);
+		self.interrupted.store(count + 1, Ordering::Relaxed);
+	}
+
+	// And the tick that interrupted it last is taking it off its core. Called with the thread still current.
+	pub fn note_preempted(&self) {
+		self.preempted_in.store(self.runs.load(Ordering::Relaxed), Ordering::Relaxed);
+	}
+
+	// Where the ticks found this thread - see `TickRecord`.
+	pub fn tick_record(&self) -> TickRecord {
+		let count = self.interrupted.load(Ordering::Relaxed);
+		let mut at = [0u64; 4];
+		for (back, slot) in at.iter_mut().enumerate().take(count.min(4) as usize) {
+			*slot = self.interrupted_at[((count - 1 - back as u64) % 4) as usize].load(Ordering::Relaxed);
+		}
+		let runs = self.runs.load(Ordering::Relaxed);
+		TickRecord { count, at, link: self.interrupted_link.load(Ordering::Relaxed), sp: self.interrupted_sp.load(Ordering::Relaxed), user: self.interrupted_user.load(Ordering::Relaxed), preempted: count > 0 && runs > 0 && self.preempted_in.load(Ordering::Relaxed) == runs }
 	}
 
 	// Whether the thread has been started - put on a run queue for the first time. A suspended thread

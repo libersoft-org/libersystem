@@ -585,6 +585,8 @@ fn watch_for_a_shell(now: u64) -> Option<u64> {
 	// Then the threads neither list can name - created and never let run.
 	sched::dump_unstarted("no shell a whole window after the boot window");
 	sched::dump_blocked("no shell a whole window after the boot window");
+	// And every process by its Domain - last, so a ring that cuts a long list cuts this one.
+	sched::dump_processes("no shell a whole window after the boot window");
 	None
 }
 
@@ -1256,6 +1258,7 @@ fn supervise(crash_rx: &object::channel::Channel, max_restarts: u32, window_tick
 			sched::dump_cores("the boot chain was silent for its whole window");
 			sched::dump_unstarted("the boot chain was silent for its whole window");
 			sched::dump_blocked("the boot chain was silent for its whole window");
+			sched::dump_processes("the boot chain was silent for its whole window");
 		}
 		// A LIVE CONTROL PLANE IS NOT A FAILED BOOT, and treating it as one reboots a working
 		// machine.

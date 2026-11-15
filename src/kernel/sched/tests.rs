@@ -455,3 +455,106 @@ fn a_listed_thread_says_whether_it_ran_and_where_it_resumes() {
 	STOP.store(true, Ordering::SeqCst);
 	sched::run_until_idle();
 }
+
+// A LOOP A TICK CAN BE FOUND IN, with its bounds: `tick_probe_spin(flag)` goes round while the word at `flag` is zero.
+// Assembly, so the loop is these instructions whatever the build's optimisation: the test kernel is unoptimised, and a
+// loop written in Rust would spend its time in calls, where the tick would find it instead.
+#[cfg(target_arch = "aarch64")]
+core::arch::global_asm!(".section .text.tick_probe_spin, \"ax\"", ".balign 4", ".global tick_probe_spin", "tick_probe_spin:", "1:", "ldr x1, [x0]", "cbz x1, 1b", "ret", ".global tick_probe_spin_end", "tick_probe_spin_end:", ".previous");
+#[cfg(target_arch = "riscv64")]
+core::arch::global_asm!(".section .text.tick_probe_spin, \"ax\"", ".balign 4", ".global tick_probe_spin", "tick_probe_spin:", "1:", "ld t0, 0(a0)", "beqz t0, 1b", "ret", ".global tick_probe_spin_end", "tick_probe_spin_end:", ".previous");
+#[cfg(target_arch = "x86_64")]
+core::arch::global_asm!(".section .text.tick_probe_spin, \"ax\"", ".balign 16", ".global tick_probe_spin", "tick_probe_spin:", "2:", "pause", "cmp qword ptr [rdi], 0", "je 2b", "ret", ".global tick_probe_spin_end", "tick_probe_spin_end:", ".previous");
+
+unsafe extern "C" {
+	fn tick_probe_spin(flag: *const u64);
+	static tick_probe_spin_end: u8;
+}
+
+crate::tagged_test!(a_listed_thread_says_where_the_tick_found_it, [Scheduler, Kernel], id = "kernel.sched.a_listed_thread_says_where_the_tick_found_it", covers = ["kernel"]);
+fn a_listed_thread_says_where_the_tick_found_it() {
+	// WHERE A THREAD THAT GOT NOWHERE WENT ROUND, asked of a thread whose loop is known (2026-11-15).
+	//
+	// The sixth aarch64 stall's list said SystemManager's thread was switched to 38912 times in its window and never
+	// waited, and could not say where it went round. Now each listed thread says where the ticks found it - the last
+	// four instructions, the link register, the stack pointer - and, for one a tick took off its core, the code on its
+	// stack above that point; each core says how many system calls it dispatched and the last one's number; and every
+	// process is listed by its Domain with its threads, so one stopped before its first thread is named. Each is asked
+	// here: of a kernel thread going round a loop of known bounds, called through two known functions, in a process of a
+	// child Domain beside a process given no thread at all.
+	use crate::object::KernelObject;
+	use crate::object::address_space::AddressSpace;
+	use crate::object::domain::Domain;
+	use crate::object::process::Process;
+	use core::sync::atomic::{AtomicU64, Ordering};
+	static RELEASE: AtomicU64 = AtomicU64::new(0);
+	static ROUNDS: AtomicU64 = AtomicU64::new(0);
+	extern "C" fn spinner(_arg: u64) {
+		// TWO KILOBYTES OF STACK between the thread's first frames and the loop, so the code on the stack nearest the
+		// loop - the return into this function, which `near` keeps - lies far below the stack's top: a read begun
+		// anywhere but at the stack pointer the tick found would meet the bootstrap's frames there instead.
+		let pad = core::hint::black_box([0u8; 2048]);
+		near(RELEASE.as_ptr());
+		core::hint::black_box(&pad);
+		ROUNDS.fetch_add(1, Ordering::SeqCst);
+	}
+	extern "C" fn near(flag: *const u64) {
+		// SAFETY: the flag is a static, read by the loop until the test releases it.
+		unsafe { tick_probe_spin(flag) };
+		// After the loop, so the call above is no tail call: this frame keeps its return into the spinner.
+		ROUNDS.fetch_add(0, Ordering::SeqCst);
+	}
+	RELEASE.store(0, Ordering::SeqCst);
+	ROUNDS.store(0, Ordering::SeqCst);
+	let domain = Domain::new_child(&sched::root_domain(), 64 << 20, 64, 8).expect("a child Domain");
+	let process = Process::new(AddressSpace::kernel(), domain.clone()).expect("a test process");
+	let empty = Process::new(AddressSpace::kernel(), domain).expect("a process with no thread");
+	let thread = sched::thread_create_suspended(process.clone(), spinner, 0).expect("a suspended thread");
+
+	assert_eq!(sched::process_listed(process.header().koid()), Some(1), "a process in a child Domain is listed with its one thread");
+	assert_eq!(sched::process_listed(empty.header().koid()), Some(0), "and a process given no thread is listed with none");
+
+	assert!(sched::thread_start(thread.clone()), "started");
+	// Until the ticks have found it going round, and one of them took it off this core.
+	let mut drains = 0;
+	while !(thread.tick_record().preempted && thread.tick_record().count >= 2) {
+		sched::run_until_idle_until(arch::apic::ticks() + 3);
+		drains += 1;
+		assert!(drains < 100, "no tick found the spinner and took it off its core in {drains} drains");
+	}
+	let record = thread.tick_record();
+	let start = tick_probe_spin as *const () as usize as u64;
+	let end = &raw const tick_probe_spin_end as u64;
+	assert!(!record.user, "a kernel thread is found in the kernel");
+	assert!((start..end).contains(&record.at[0]) && (start..end).contains(&record.at[1]), "the last two ticks found it in its loop ({start:#x}..{end:#x}): {:#x}, {:#x}", record.at[0], record.at[1]);
+	#[cfg(not(target_arch = "x86_64"))]
+	{
+		let caller = near as *const () as usize as u64;
+		assert!((caller..caller + 256).contains(&record.link), "its link register holds the return into the function that called the loop ({caller:#x}): {:#x}", record.link);
+	}
+	// The code on its stack above the loop names the spinner, two kilobytes below the stack's top: the return `near`
+	// keeps, which only a read from the stack pointer the tick found reaches.
+	let mut callers = [0u64; 8];
+	let found = sched::callers_of(&thread, &record, &mut callers);
+	let caller = spinner as *const () as usize as u64;
+	let (base, bytes) = thread.kstack_region();
+	assert!(record.sp + 2048 <= base + bytes as u64, "the loop runs two kilobytes below the top of the stack: {:#x} in {base:#x}..{:#x}", record.sp, base + bytes as u64);
+	assert!(callers[..found].iter().any(|at| (caller..caller + 1024).contains(at)), "the code on its stack above the loop names the spinner that called it through `near` ({caller:#x}): {:x?}", &callers[..found]);
+
+	// And a core counts the system calls it dispatches, and keeps the last one's number.
+	let cpu = sched::current_cpu_id();
+	let (before, _) = sched::syscalls_on(cpu);
+	// SAFETY: SYS_CLOCK_MONO_NS takes no argument and answers the clock - a call whose number is not zero, which an
+	// unrecorded number would read as.
+	unsafe { arch::syscall::invoke(crate::syscall::SYS_CLOCK_MONO_NS, 0, 0, 0, 0) };
+	let (after, last) = sched::syscalls_on(cpu);
+	assert_eq!((after - before, last), (1, crate::syscall::SYS_CLOCK_MONO_NS), "a system call dispatched on this core is counted on it, with its number");
+
+	// And the lists themselves, as a boot that stopped prints them - for the log, not asserted here.
+	sched::dump_cores("the tick-record test");
+	sched::dump_processes("the tick-record test");
+
+	RELEASE.store(1, Ordering::SeqCst);
+	sched::run_until_idle();
+	assert_eq!(ROUNDS.load(Ordering::SeqCst), 1, "the spinner left its loop once released");
+}

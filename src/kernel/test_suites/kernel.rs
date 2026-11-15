@@ -289,6 +289,94 @@ fn a_cpu_bound_ring3_thread_is_preempted() {
 	assert!(SPIN_DONE.load(Ordering::SeqCst), "the ring-3 spinner never finished: ring 3 was not preempted");
 }
 
+tagged_test!(a_listed_ring3_thread_says_where_the_tick_found_it, [Scheduler, Process], id = "kernel.kernel.a_listed_ring3_thread_says_where_the_tick_found_it", covers = ["kernel"]);
+fn a_listed_ring3_thread_says_where_the_tick_found_it() {
+	// AND A THREAD THE TICK FOUND IN USERSPACE (2026-11-15), which is where the sixth aarch64 stall's SystemManager thread
+	// must have been going round: a system call runs with interrupts masked on every port, so a tick finds a program's
+	// thread only in the program's own code. The scheduler's list must say where in it, and read the user stack - in the
+	// thread's own address space - for the code above that point. Asked of the ring-3 spinner the preemption test runs,
+	// in a process with an address space of its own, which the list reads from this one; and given a stack pointer below
+	// four planted words: a number, an address on the stack itself, the address of one of the program's own instructions
+	// and a number again - of which only the third is code.
+	use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+	use mem::frame::{self, PAGE_SIZE};
+	use object::address_space::AddressSpace;
+	use object::process::Process;
+	const SPIN_FLAG_VA: u64 = 0x0000_0000_4000_2000;
+	const PLANTED: u64 = USER_STACK_VA + PAGE_SIZE - 64;
+	static DATA_PHYS: AtomicU64 = AtomicU64::new(0);
+	static DONE: AtomicBool = AtomicBool::new(false);
+	extern "C" fn spinner_body(_arg: u64) {
+		let code = frame::allocate().expect("user code frame");
+		let stack = frame::allocate().expect("user stack frame");
+		let data = frame::allocate().expect("user data frame");
+		let hhdm = mem::hhdm_offset();
+		// SAFETY: three frames just allocated, written through the kernel's direct map - zeroed first, since a recycled
+		// frame is not, and a stale word on the stack page could look like code.
+		unsafe {
+			core::ptr::write_bytes((hhdm + data) as *mut u8, 0, PAGE_SIZE as usize);
+			core::ptr::write_bytes((hhdm + stack) as *mut u8, 0, PAGE_SIZE as usize);
+			let words = (hhdm + stack + PAGE_SIZE - 64) as *mut u64;
+			for (at, word) in [0x1234, USER_STACK_VA + 8, USER_CODE_VA + 4, 0x5678].into_iter().enumerate() {
+				words.add(at).write_volatile(word);
+			}
+		}
+		let flags = arch::paging::PRESENT | arch::paging::WRITABLE | arch::paging::USER;
+		arch::paging::map_page(USER_CODE_VA, code, flags);
+		arch::paging::map_page(USER_STACK_VA, stack, flags | arch::paging::NO_EXECUTE);
+		arch::paging::map_page(SPIN_FLAG_VA, data, flags | arch::paging::NO_EXECUTE);
+		unsafe { arch::paging::copy_to_user_page(USER_CODE_VA, arch::usermode::program_spin_bytes()) };
+		// AND THEN READ-ONLY, as a loaded program's code is: the list names a word on a user stack as code by that.
+		arch::paging::unmap_page(USER_CODE_VA);
+		arch::paging::map_page(USER_CODE_VA, code, arch::paging::PRESENT | arch::paging::USER);
+		DATA_PHYS.store(data, Ordering::SeqCst);
+		unsafe { arch::usermode::enter(USER_CODE_VA, PLANTED, SPIN_FLAG_VA) };
+		arch::paging::unmap_page(USER_CODE_VA);
+		arch::paging::unmap_page(USER_STACK_VA);
+		arch::paging::unmap_page(SPIN_FLAG_VA);
+		unsafe { frame::deallocate(code) };
+		unsafe { frame::deallocate(stack) };
+		unsafe { frame::deallocate(data) };
+		DONE.store(true, Ordering::SeqCst);
+	}
+	DATA_PHYS.store(0, Ordering::SeqCst);
+	DONE.store(false, Ordering::SeqCst);
+	// Its own address space: the pages the spinner maps are in it and not in the one this test reads from.
+	let process = Process::new(AddressSpace::create().expect("an address space of its own"), sched::root_domain()).expect("a test process");
+	let thread = sched::thread_create_suspended(process, spinner_body, 0).expect("a suspended thread");
+	assert!(sched::thread_start(thread.clone()), "started");
+	// Until the program goes round - its counter, at the data page's second word, moving - and a tick took it off this
+	// core in userspace.
+	let rounds = || match DATA_PHYS.load(Ordering::SeqCst) {
+		0 => 0,
+		// SAFETY: the data frame the spinner published, read through the direct map.
+		data => unsafe { ((mem::hhdm_offset() + data + 8) as *const u64).read_volatile() },
+	};
+	let mut drains = 0;
+	loop {
+		sched::run_until_idle_until(arch::apic::ticks() + 3);
+		let record = thread.tick_record();
+		if rounds() > 0 && record.preempted && record.user {
+			break;
+		}
+		drains += 1;
+		assert!(drains < 200, "no tick took the ring-3 spinner off its core in userspace in {drains} drains");
+	}
+	let record = thread.tick_record();
+	let program = arch::usermode::program_spin_bytes().len() as u64;
+	assert!((USER_CODE_VA..USER_CODE_VA + program).contains(&record.at[0]), "the tick found it in its program ({USER_CODE_VA:#x}..{:#x}): {:#x}", USER_CODE_VA + program, record.at[0]);
+	assert_eq!(record.sp, PLANTED, "at the stack pointer it was given");
+	let mut callers = [0u64; 8];
+	let found = sched::callers_of(&thread, &record, &mut callers);
+	assert_eq!(&callers[..found], &[USER_CODE_VA + 4], "of the planted words, the one that is the program's code - and only that one");
+	// And the list itself, as a boot that stopped prints it - for the log, not asserted here.
+	sched::dump_cores("the ring-3 tick-record test");
+	// SAFETY: as above - the published data frame; its first word is the program's stop flag.
+	unsafe { ((mem::hhdm_offset() + DATA_PHYS.load(Ordering::SeqCst)) as *mut u64).write_volatile(1) };
+	sched::run_until_idle();
+	assert!(DONE.load(Ordering::SeqCst), "the spinner left ring 3 once released");
+}
+
 tagged_test!(process_isolation_and_per_process_tables, [Process, Memory], id = "kernel.kernel.process_isolation_and_per_process_tables", covers = ["kernel"]);
 fn process_isolation_and_per_process_tables() {
 	use core::sync::atomic::{AtomicU64, Ordering};

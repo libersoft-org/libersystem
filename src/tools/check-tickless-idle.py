@@ -360,7 +360,17 @@ def sleep_clock_gap(rows, entered, resumed, reported_ms, margin_ms=IDLE_MARGIN_M
 	# place where boot-minus-monotonic moved to a new level and held it - `clock_levels`.
 	ordered = sorted(rows, key=lambda row: row[2])
 	at, before, after = clock_levels([row[4] - row[3] for row in ordered])
-	left, right = ordered[at], ordered[at + 1]
+	# A COUNT TORN ACROSS THE SLEEP stands above the level after it: its monotonic clock read before the freeze and its
+	# boot-time clock after the thaw, so the split before it and the split after it rise alike and the first is taken -
+	# but on the monotonic clock the sleep lies after it (the system-suspend gate, riscv64, 2026-11-14: counts 56 and 57
+	# 95 ms apart, 57 and 58 2253 ms). A count read late only by a preemption after the sleep stands above that level
+	# the same way, with the sleep before it. So among the split and the late counts after it, the pair the monotonic
+	# clock spans is the one furthest apart on it - the first such, which is the split itself when nothing is late.
+	last = at + 1
+	while last + 1 < len(ordered) and ordered[last][4] - ordered[last][3] - after > CLOCK_READ_JITTER_MS:
+		last += 1
+	pair = max(range(at, last), key=lambda split: ordered[split + 1][3] - ordered[split][3])
+	left, right = ordered[pair], ordered[pair + 1]
 	# WHAT THE WIRE STILL PROVES, which is one direction: a sample that counts the sleep was taken after it, so it
 	# cannot have reached the line before the kernel said it resumed. (A sample from before can arrive any time.)
 	early = [row for row in ordered[at + 1:] if row[0] < resumed_at]
@@ -418,6 +428,18 @@ def clock_self_test():
 		left, right, _, boot = sleep_clock_gap(run(offsets, 6), (6, 0.6, 10), (7, 5.6, 10), 5000)
 		if (left[2], right[2]) != (6, 7) or abs(boot - (right[3] - left[3]) - 5000) > 1:
 			raise GateError(f'the clock oracle took a preempted read {name} for part of the sleep')
+	# A COUNT TORN ACROSS THE SLEEP (the system-suspend gate, riscv64, 2026-11-14): count 3 read its monotonic clock
+	# before the freeze and its boot-time clock after the thaw. The pair that spans the freeze is 3 and 4; a count read
+	# late only by a preemption after the sleep keeps the pair before it.
+	around = (2, 0.2, 10), (3, 5.2, 10)
+	torn = [(0, 0.0, 1, 0, 0), (1, 0.1, 2, 100, 100), (4, 5.3, 3, 195, 195 + 5000 + 2228), (5, 5.4, 4, 2448, 7448), (6, 5.5, 5, 2548, 7548)]
+	left, right, mono, _ = sleep_clock_gap(torn, *around, 5000, frozen=(10, 224))
+	if (left[2], right[2], mono) != (3, 4, 2253):
+		raise GateError(f'the clock oracle did not take the pair after a count torn across the sleep: {left[2]} and {right[2]}, {mono} ms')
+	preempted = [(0, 0.0, 1, 0, 0), (1, 0.1, 2, 100, 100), (4, 5.3, 3, 2253, 2253 + 5000 + 150), (5, 5.4, 4, 2353, 7353), (6, 5.5, 5, 2453, 7453)]
+	left, right, mono, _ = sleep_clock_gap(preempted, *around, 5000, frozen=(10, 224))
+	if (left[2], right[2], mono) != (2, 3, 2153):
+		raise GateError(f'the clock oracle moved the pair past a count read late after the sleep: {left[2]} and {right[2]}, {mono} ms')
 	early = (2, 0.1, 10), (3, 5.1, 10)
 	cases = [
 		('missing rebase', [ordinary[0], (3, 5.2, 2, 5200, 10200)], (entered, (2, 5.1, 510)), None),
@@ -432,6 +454,7 @@ def clock_self_test():
 		('a level held before the sleep', run([0] * 4 + [700] * 4 + slept, 8), ((8, 0.8, 10), (9, 5.8, 10)), None),
 		('a sample counting the sleep before the resume', [(0, 0.0, 1, 0, 0), (1, 0.05, 2, 200, 5200), (4, 5.2, 3, 300, 5300)], early, None),
 		('a pair that does not span the freeze', ordinary, (entered, resumed), (10, 100)),
+		('a torn count and no pair that spans the freeze', [(0, 0.0, 1, 0, 0), (1, 0.1, 2, 100, 100), (4, 5.3, 3, 195, 7423), (5, 5.4, 4, 290, 5290), (6, 5.5, 5, 390, 5390)], ((2, 0.2, 10), (3, 5.2, 10)), (10, 224)),
 	]
 	for name, rows, (entry, resume), frozen in cases:
 		try:
@@ -458,7 +481,7 @@ def clock_self_test():
 		except GateError:
 			continue
 		raise GateError(f'the freeze window accepted {name}')
-	note('clock oracle self-test PASS (ten positive cases, twelve rejected false outcomes, cut counter lines rejoined and two unrejoinable ones refused, the freeze window read and two malformed ones refused)')
+	note('clock oracle self-test PASS (twelve positive cases, thirteen rejected false outcomes, cut counter lines rejoined and two unrejoinable ones refused, the freeze window read and two malformed ones refused)')
 
 
 def suspend_to_idle(target, serial, scale):
