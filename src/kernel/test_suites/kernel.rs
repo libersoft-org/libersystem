@@ -1133,13 +1133,13 @@ fn writable_pages_are_not_executable() {
 }
 
 tagged_test!(
-	#[cfg(target_arch = "aarch64")]
+	#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
 	a_fresh_user_context_carries_no_kernel_register_state_either_way,
-	[Kernel, ArchAarch64],
+	[Kernel, ArchAarch64, ArchRiscv64],
 	id = "kernel.kernel.a_fresh_user_context_carries_no_kernel_register_state_either_way",
 	covers = ["kernel"]
 );
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
 fn a_fresh_user_context_carries_no_kernel_register_state_either_way() {
 	use core::sync::atomic::Ordering;
 	use object::domain::Domain;
@@ -1155,14 +1155,70 @@ fn a_fresh_user_context_carries_no_kernel_register_state_either_way() {
 	// only - so a user program writing to them, which it is entitled to do, corrupted the kernel's
 	// own callee-saved state on the way out. The probe leaves canaries there and the program
 	// deliberately clobbers all eight.
+	//
+	// RISCV64 THE SAME, REGISTER BY REGISTER. Its way into U-mode cleared nothing: the program's
+	// first instruction found ra a kernel return address, tp this hart's per-CPU block, a3 the
+	// address of the thread's resume slot, a1 and a2 the stack and the argument again, and the s
+	// registers, the FP file and fcsr whatever the kernel had in them. Its program stores each
+	// register to a word of its own, and the kernel's side plants a canary in every register the way
+	// in does not itself use, so a failure names each register that crossed, and its value, however
+	// the kernel happened to leave it. The way back is fs0..fs11, as d8..d15 are on aarch64.
 	let domain = Domain::new(1 << 20, 8, 4);
 	sched::spawn_in(domain.clone(), user_register_scrub_thread_body, 0).expect("spawn register scrub thread");
 	sched::run_until_idle();
-	let seen = SCRUB_SEEN.load(Ordering::SeqCst);
-	assert_eq!(seen, 0, "ring 3 could see {seen:#x} in registers the kernel handed it");
-	let fp = SCRUB_FP.load(Ordering::SeqCst);
-	assert_eq!(fp, 0, "the excursion did not give back d8..d15 (bit 0 = d8): {fp:#010b}");
+	#[cfg(target_arch = "aarch64")]
+	{
+		let seen = SCRUB_WORDS[0].load(Ordering::SeqCst);
+		assert_eq!(seen, 0, "ring 3 could see {seen:#x} in registers the kernel handed it");
+		let fp = SCRUB_FP.load(Ordering::SeqCst);
+		assert_eq!(fp, 0, "the excursion did not give back d8..d15 (bit 0 = d8): {fp:#010b}");
+	}
+	#[cfg(target_arch = "riscv64")]
+	{
+		let started = RiscvStartRegisters(core::array::from_fn(|at| SCRUB_WORDS[at].load(Ordering::SeqCst)));
+		assert!(started.as_handed_over(), "ring 3 started with {started}");
+		let fp = SCRUB_FP.load(Ordering::SeqCst);
+		assert_eq!(fp, 0, "the excursion did not give back fs0..fs11 (bit 0 = fs0): {fp:#014b}");
+	}
 	assert_eq!(domain.account().threads().used(), 0, "thread slot refunded");
+}
+
+// The register-scrub page as riscv64's program writes it - fcsr at word 0, x<n> at word n, f<n> at
+// word 32 + n - against what each word must hold: the stack and the argument `enter` handed over,
+// and zero in every other. Displayed, it is the registers that crossed, with their values.
+#[cfg(target_arch = "riscv64")]
+struct RiscvStartRegisters([u64; 64]);
+#[cfg(target_arch = "riscv64")]
+impl RiscvStartRegisters {
+	// Word n's name for n below 32: x<n> by its ABI name, and fcsr in the word x0 needs none of.
+	const NAMES: &'static str = "fcsr ra sp gp tp t0 t1 t2 s0 s1 a0 a1 a2 a3 a4 a5 a6 a7 s2 s3 s4 s5 s6 s7 s8 s9 s10 s11 t3 t4 t5 t6";
+
+	fn handed_over(at: usize) -> u64 {
+		match at {
+			2 => USER_STACK_VA + mem::frame::PAGE_SIZE,
+			10 => SCRUB_DATA_VA,
+			_ => 0,
+		}
+	}
+
+	fn as_handed_over(&self) -> bool {
+		(0..64).all(|at| self.0[at] == Self::handed_over(at))
+	}
+}
+#[cfg(target_arch = "riscv64")]
+impl core::fmt::Display for RiscvStartRegisters {
+	fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+		let mut first = true;
+		for at in (0..64).filter(|&at| self.0[at] != Self::handed_over(at)) {
+			f.write_str(if first { "" } else { ", " })?;
+			first = false;
+			match Self::NAMES.split(' ').nth(at) {
+				Some(name) => write!(f, "{name}={:#x}", self.0[at])?,
+				None => write!(f, "f{}={:#x}", at - 32, self.0[at])?,
+			}
+		}
+		Ok(())
+	}
 }
 
 tagged_test!(

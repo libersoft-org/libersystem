@@ -3116,23 +3116,25 @@ extern "C" fn user_stack_probe_thread_body(pages: u64) {
 	}
 }
 
-// Where the register-scrub probe's outcome lands: the OR of every user-visible register the ring-3
-// program could see, and the bitmask of kernel FP canaries the excursion failed to give back.
-#[cfg(target_arch = "aarch64")]
-static SCRUB_SEEN: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(u64::MAX);
-#[cfg(target_arch = "aarch64")]
+// Where the register-scrub probe's outcome lands: the first 64 words of the page the ring-3 program
+// wrote - on aarch64 the first is the OR of every user-visible register it could see, on riscv64 each
+// word is one register - and the bitmask of kernel FP canaries the excursion failed to give back.
+#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+static SCRUB_WORDS: [core::sync::atomic::AtomicU64; 64] = [const { core::sync::atomic::AtomicU64::new(u64::MAX) }; 64];
+#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
 static SCRUB_FP: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(u64::MAX);
+// The page it writes: above the code and stack pages, and clear of the spin probe's flag page.
+#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+const SCRUB_DATA_VA: u64 = 0x0000_0000_4000_3000;
 
 // Kernel-thread body for the register-scrub probe (KERN-ARCH-002). It maps a third page the ring-3
-// program can write its verdict into, enters EL0 with canaries in the kernel's callee-saved FP
+// program can write its verdict into, enters ring 3 with canaries in the kernel's callee-saved FP
 // registers, and records both halves of the measurement: what ring 3 could see of the kernel, and
 // what the kernel got back from ring 3.
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
 extern "C" fn user_register_scrub_thread_body(_arg: u64) {
 	use core::sync::atomic::Ordering;
 	use mem::frame::{self, PAGE_SIZE};
-	// Above the code and stack pages, and clear of the spin probe's flag page.
-	const SCRUB_DATA_VA: u64 = 0x0000_0000_4000_3000;
 	let code = frame::allocate().expect("user code frame");
 	let stack = frame::allocate().expect("user stack frame");
 	let data = frame::allocate().expect("user data frame");
@@ -3147,8 +3149,10 @@ extern "C" fn user_register_scrub_thread_body(_arg: u64) {
 		arch::paging::copy_to_user_page(USER_CODE_VA, program);
 		arch::usermode::enter_measuring_fp(USER_CODE_VA, USER_STACK_VA + PAGE_SIZE, SCRUB_DATA_VA)
 	};
-	let seen = unsafe { core::ptr::read_volatile((mem::hhdm_offset() + data) as *const u64) };
-	SCRUB_SEEN.store(seen, Ordering::SeqCst);
+	let page = (mem::hhdm_offset() + data) as *const u64;
+	for (at, word) in SCRUB_WORDS.iter().enumerate() {
+		word.store(unsafe { core::ptr::read_volatile(page.add(at)) }, Ordering::SeqCst);
+	}
 	SCRUB_FP.store(mismatch, Ordering::SeqCst);
 	arch::paging::unmap_page(USER_CODE_VA);
 	arch::paging::unmap_page(USER_STACK_VA);

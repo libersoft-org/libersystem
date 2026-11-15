@@ -5,7 +5,8 @@
 // resume stack pointer in `*resume_slot` (the calling thread's syscall_rsp slot),
 // points SSCRATCH at the kernel trap stack (so a trap from U-mode switches stacks in
 // `__trap_entry`), sets SEPC / SSTATUS for a return to U-mode with interrupts enabled,
-// and `sret`s down to U-mode with a0 = arg. It does not return here; when the U-mode
+// and `sret`s down to U-mode with a0 = arg, sp = user_sp and every other register, integer
+// and FP, zero - fcsr too. It does not return here; when the U-mode
 // program makes SYS_USER_EXIT, `riscv64_trap` calls `exit_to_kernel`, which reloads
 // the parked block and `ret`s - unwinding straight back into `enter`. The resume
 // state is per-thread (on each thread's own stack, addressed by its own slot), so
@@ -71,6 +72,76 @@ riscv64_enter_umode:                // a0=entry a1=user_sp a2=arg a3=resume_slot
 	csrw    sepc, a0               // U-mode entry pc
 	mv      sp, a1                 // U-mode stack pointer
 	mv      a0, a2                 // arg -> a0
+	// NOTHING BUT a0 AND sp CROSSES INTO U-MODE.
+	//
+	// Every other register reached the program's first instruction holding what the kernel last left in it: ra a
+	// kernel return address, tp this hart's per-CPU block, a3 the address of the thread's resume slot, a1 and a2 the
+	// stack and the argument again, t0 and t1 the sstatus arithmetic above, the s registers whatever the kernel's
+	// caller kept in them, and the whole FP file and fcsr what the kernel last computed. A later return to U-mode
+	// restores the frame its trap saved, so this is the one path that decides what a fresh context starts with. The
+	// kernel's ra, s0..s11 and fs0..fs11 wait on the stack above and its tp below it, so clearing them costs nothing.
+	li      ra,  0
+	li      gp,  0
+	li      tp,  0
+	li      t0,  0
+	li      t1,  0
+	li      t2,  0
+	li      s0,  0
+	li      s1,  0
+	li      a1,  0
+	li      a2,  0
+	li      a3,  0
+	li      a4,  0
+	li      a5,  0
+	li      a6,  0
+	li      a7,  0
+	li      s2,  0
+	li      s3,  0
+	li      s4,  0
+	li      s5,  0
+	li      s6,  0
+	li      s7,  0
+	li      s8,  0
+	li      s9,  0
+	li      s10, 0
+	li      s11, 0
+	li      t3,  0
+	li      t4,  0
+	li      t5,  0
+	li      t6,  0
+	fmv.d.x f0,  zero
+	fmv.d.x f1,  zero
+	fmv.d.x f2,  zero
+	fmv.d.x f3,  zero
+	fmv.d.x f4,  zero
+	fmv.d.x f5,  zero
+	fmv.d.x f6,  zero
+	fmv.d.x f7,  zero
+	fmv.d.x f8,  zero
+	fmv.d.x f9,  zero
+	fmv.d.x f10, zero
+	fmv.d.x f11, zero
+	fmv.d.x f12, zero
+	fmv.d.x f13, zero
+	fmv.d.x f14, zero
+	fmv.d.x f15, zero
+	fmv.d.x f16, zero
+	fmv.d.x f17, zero
+	fmv.d.x f18, zero
+	fmv.d.x f19, zero
+	fmv.d.x f20, zero
+	fmv.d.x f21, zero
+	fmv.d.x f22, zero
+	fmv.d.x f23, zero
+	fmv.d.x f24, zero
+	fmv.d.x f25, zero
+	fmv.d.x f26, zero
+	fmv.d.x f27, zero
+	fmv.d.x f28, zero
+	fmv.d.x f29, zero
+	fmv.d.x f30, zero
+	fmv.d.x f31, zero
+	fscsr   zero
 	sret
 
 .global riscv64_exit_umode
@@ -135,6 +206,157 @@ pub fn exit_to_kernel() -> ! {
 	unsafe { riscv64_exit_umode(resume) }
 }
 
+// `enter`, through the probe below: the bitmask it returns names the kernel's callee-saved FP registers the
+// excursion did not give back (bit 0 = fs0 .. bit 11 = fs11), zero when the ABI holds. Test-only.
+#[cfg(test)]
+pub unsafe fn enter_measuring_fp(entry: u64, user_stack: u64, arg: u64) -> u64 {
+	unsafe extern "C" {
+		fn riscv64_umode_fp_probe(entry: u64, user_sp: u64, arg: u64, resume_slot: *mut u64) -> u64;
+	}
+	let slot = match crate::sched::current_thread() {
+		Some(thread) => thread.syscall_rsp_addr(),
+		None => return u64::MAX,
+	};
+	let mismatch = unsafe { riscv64_umode_fp_probe(entry, user_stack, arg, slot) };
+	super::enable_interrupts();
+	if let Some(thread) = crate::sched::current_thread() {
+		thread.set_syscall_rsp(0);
+	}
+	mismatch
+}
+
+// THE WAY IN AND OUT OF U-MODE, MEASURED.
+//
+// `riscv64_umode_fp_probe(entry, user_sp, arg, resume_slot)` plants a canary in every register
+// `riscv64_enter_umode` does not itself use - x<n> = 0x100 + n, f<n> = 0x200 + n, fcsr every accrued flag and
+// round-towards-zero - makes the same call into U-mode `enter` makes, and on the way back returns a bitmask of
+// fs0..fs11 whose canary did not survive the excursion. The canaries make the other half exact too: a register the
+// way in leaves alone reaches the program holding one of them, where whatever the kernel last left there could have
+// been zero. The caller's own registers wait on this frame and are put back, fcsr with them.
+//
+// In assembly because that is the only way to hold a value in a given register across a call the compiler may also
+// keep values in. Interrupts stay masked from the first canary to `sret`, as `riscv64_enter_umode` masks them.
+#[cfg(test)]
+global_asm!(
+	r#"
+.section .text, "ax"
+.global riscv64_umode_fp_probe
+riscv64_umode_fp_probe:             // a0=entry a1=user_sp a2=arg a3=resume_slot
+	csrci   sstatus, 2
+	addi    sp, sp, -224
+	sd      ra,   0*8(sp)
+	sd      gp,   1*8(sp)
+	sd      s0,   2*8(sp)
+	sd      s1,   3*8(sp)
+	sd      s2,   4*8(sp)
+	sd      s3,   5*8(sp)
+	sd      s4,   6*8(sp)
+	sd      s5,   7*8(sp)
+	sd      s6,   8*8(sp)
+	sd      s7,   9*8(sp)
+	sd      s8,  10*8(sp)
+	sd      s9,  11*8(sp)
+	sd      s10, 12*8(sp)
+	sd      s11, 13*8(sp)
+	fsd     fs0, 14*8(sp)
+	fsd     fs1, 15*8(sp)
+	fsd     fs2, 16*8(sp)
+	fsd     fs3, 17*8(sp)
+	fsd     fs4, 18*8(sp)
+	fsd     fs5, 19*8(sp)
+	fsd     fs6, 20*8(sp)
+	fsd     fs7, 21*8(sp)
+	fsd     fs8, 22*8(sp)
+	fsd     fs9, 23*8(sp)
+	fsd     fs10, 24*8(sp)
+	fsd     fs11, 25*8(sp)
+	frcsr   t0
+	sd      t0,  26*8(sp)
+	li      gp,  0x103
+	li      t2,  0x107
+	li      s0,  0x108
+	li      s1,  0x109
+	li      a4,  0x10e
+	li      a5,  0x10f
+	li      a6,  0x110
+	li      a7,  0x111
+	li      s2,  0x112
+	li      s3,  0x113
+	li      s4,  0x114
+	li      s5,  0x115
+	li      s6,  0x116
+	li      s7,  0x117
+	li      s8,  0x118
+	li      s9,  0x119
+	li      s10, 0x11a
+	li      s11, 0x11b
+	li      t3,  0x11c
+	li      t4,  0x11d
+	li      t5,  0x11e
+	li      t6,  0x11f
+	.irp    n, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31
+	li      t0, 0x200 + \n
+	fmv.d.x f\n, t0
+	.endr
+	li      t0, 0x3f
+	fscsr   t0
+	call    riscv64_enter_umode
+	// Back through `riscv64_exit_umode`. fs0 and fs1 are f8 and f9, fs2..fs11 are f18..f27.
+	li      a0, 0
+	.macro  riscv64_umode_fp_probe_kept reg, canary, bit
+	fmv.x.d t0, \reg
+	li      t1, \canary
+	xor     t0, t0, t1
+	snez    t0, t0
+	slli    t0, t0, \bit
+	or      a0, a0, t0
+	.endm
+	riscv64_umode_fp_probe_kept fs0, 0x208, 0
+	riscv64_umode_fp_probe_kept fs1, 0x209, 1
+	riscv64_umode_fp_probe_kept fs2, 0x212, 2
+	riscv64_umode_fp_probe_kept fs3, 0x213, 3
+	riscv64_umode_fp_probe_kept fs4, 0x214, 4
+	riscv64_umode_fp_probe_kept fs5, 0x215, 5
+	riscv64_umode_fp_probe_kept fs6, 0x216, 6
+	riscv64_umode_fp_probe_kept fs7, 0x217, 7
+	riscv64_umode_fp_probe_kept fs8, 0x218, 8
+	riscv64_umode_fp_probe_kept fs9, 0x219, 9
+	riscv64_umode_fp_probe_kept fs10, 0x21a, 10
+	riscv64_umode_fp_probe_kept fs11, 0x21b, 11
+	.purgem riscv64_umode_fp_probe_kept
+	ld      t0,  26*8(sp)
+	fscsr   t0
+	fld     fs0, 14*8(sp)
+	fld     fs1, 15*8(sp)
+	fld     fs2, 16*8(sp)
+	fld     fs3, 17*8(sp)
+	fld     fs4, 18*8(sp)
+	fld     fs5, 19*8(sp)
+	fld     fs6, 20*8(sp)
+	fld     fs7, 21*8(sp)
+	fld     fs8, 22*8(sp)
+	fld     fs9, 23*8(sp)
+	fld     fs10, 24*8(sp)
+	fld     fs11, 25*8(sp)
+	ld      s0,   2*8(sp)
+	ld      s1,   3*8(sp)
+	ld      s2,   4*8(sp)
+	ld      s3,   5*8(sp)
+	ld      s4,   6*8(sp)
+	ld      s5,   7*8(sp)
+	ld      s6,   8*8(sp)
+	ld      s7,   9*8(sp)
+	ld      s8,  10*8(sp)
+	ld      s9,  11*8(sp)
+	ld      s10, 12*8(sp)
+	ld      s11, 13*8(sp)
+	ld      gp,   1*8(sp)
+	ld      ra,   0*8(sp)
+	addi    sp, sp, 224
+	ret
+"#
+);
+
 // The embedded ring-3 probe programs the kernel test suite runs in U-mode (mirrors the
 // x86_64 / aarch64 usermode probes). Each returns its position-independent RV64GC
 // instruction bytes, copied into a USER page before entering U-mode.
@@ -173,6 +395,10 @@ pub fn program_stack_probe_bytes() -> &'static [u8] {
 #[cfg(test)]
 pub fn program_spin_bytes() -> &'static [u8] {
 	as_bytes(&PROGRAM_SPIN)
+}
+#[cfg(test)]
+pub fn program_register_scrub_bytes() -> &'static [u8] {
+	as_bytes(&PROGRAM_REGISTER_SCRUB)
 }
 
 // Reinterpret a program's 32-bit instruction words as the little-endian byte slice the
@@ -254,6 +480,21 @@ const fn bne(rs1: u32, rs2: u32, off: i32) -> u32 {
 #[cfg(test)]
 const fn beq(rs1: u32, rs2: u32, off: i32) -> u32 {
 	branch(rs1, rs2, off, 0b000)
+}
+#[cfg(test)]
+const fn fsd(rs2: u32, rs1: u32, off: i32) -> u32 {
+	let o = off as u32;
+	((o >> 5 & 0x7f) << 25) | (rs2 << 20) | (rs1 << 15) | (0b011 << 12) | ((o & 0x1f) << 7) | 0x27
+}
+// fmv.d.x rd, rs1 - an integer register's 64 bits into a double register, unchanged.
+#[cfg(test)]
+const fn fmv_d_x(rd: u32, rs1: u32) -> u32 {
+	(0b111_1001 << 25) | (rs1 << 15) | (rd << 7) | 0x53
+}
+// frcsr rd - csrrs rd, fcsr, zero.
+#[cfg(test)]
+const fn frcsr(rd: u32) -> u32 {
+	(0x003 << 20) | (0b010 << 12) | (rd << 7) | 0x73
 }
 #[cfg(test)]
 const ECALL: u32 = 0x0000_0073;
@@ -386,3 +627,46 @@ static PROGRAM_SPIN: [u32; 7] = [
 	li(A7, SYS_USER_EXIT as i32),
 	ECALL,
 ];
+
+// Register-scrub probe: a0 = a shared data page. Stores every register the program started with, before it uses any
+// of them - x1..x31 at [a0 + 8n] (a0 itself among them), f0..f31 at [a0 + 256 + 8n], fcsr at [a0] - then writes
+// garbage into fs0..fs11, which an ordinary program is entitled to do and the kernel's callee-saved FP registers are,
+// and exits. The kernel reads the page back: sp and a0 must be what it handed over, and every other word zero.
+#[cfg(test)]
+const fn register_scrub_program() -> [u32; 81] {
+	let mut out = [J_SELF; 81];
+	let mut at = 0usize;
+	let mut n = 1u32;
+	while n <= 31 {
+		out[at] = sd(n, A0, 8 * n as i32);
+		at += 1;
+		n += 1;
+	}
+	let mut f = 0u32;
+	while f < 32 {
+		out[at] = fsd(f, A0, 256 + 8 * f as i32);
+		at += 1;
+		f += 1;
+	}
+	out[at] = frcsr(T0);
+	at += 1;
+	out[at] = sd(T0, A0, 0);
+	at += 1;
+	out[at] = li(T0, 0x0bad);
+	at += 1;
+	// fs0 and fs1 are f8 and f9, fs2..fs11 are f18..f27.
+	let mut f = 8u32;
+	while f <= 27 {
+		if f <= 9 || f >= 18 {
+			out[at] = fmv_d_x(f, T0);
+			at += 1;
+		}
+		f += 1;
+	}
+	out[at] = li(A7, SYS_USER_EXIT as i32);
+	at += 1;
+	out[at] = ECALL;
+	out
+}
+#[cfg(test)]
+static PROGRAM_REGISTER_SCRUB: [u32; 81] = register_scrub_program();
