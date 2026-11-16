@@ -253,7 +253,8 @@ __trap_return:
 // `aarch64_enter_el0(entry, user_sp, arg, spsr, resume_slot)` saves the kernel's
 // callee-saved registers + LR onto the current (per-thread) kernel stack, parks
 // that resume stack pointer in `*resume_slot` (the calling thread's syscall_rsp
-// slot), sets SP_EL0 / ELR_EL1 / SPSR_EL1, and `eret`s down to EL0 with x0 = arg.
+// slot), masks every asynchronous exception, sets SP_EL0 / ELR_EL1 / SPSR_EL1,
+// and `eret`s down to EL0 with x0 = arg.
 // It does not return here; when the EL0 program makes SYS_USER_EXIT, `aarch64_trap`
 // calls `aarch64_exit_el0(resume_sp)` with the parked value, which reloads the
 // block and `ret`s - unwinding straight back to the caller of `aarch64_enter_el0`.
@@ -264,6 +265,20 @@ global_asm!(
 .section .text, "ax"
 .global aarch64_enter_el0
 aarch64_enter_el0:
+	// EVERY ASYNCHRONOUS EXCEPTION MASKED, FROM HERE TO THE `eret`.
+	//
+	// `eret` takes where to go and what to become from ELR_EL1 and SPSR_EL1, and they are not this
+	// function's to keep: an exception taken at EL1 writes its own return state into them, and the
+	// trap path puts back the state IT saved - the interrupted kernel's. A new thread comes here with
+	// interrupts on, and they were left on. A tick between the two writes below made ring 3 begin at
+	// the kernel instruction after the first, killed there for running kernel text (a "ring-3 page
+	// fault" at an address inside this function); a tick after both made the `eret` return to the
+	// kernel instruction it had interrupted, still at EL1, and go round the rest of this path for
+	// ever - a thread runnable at every tick, never waiting and in no program's code. riscv64's way in
+	// clears SIE for the same reason; x86_64's takes its return state from a frame on the stack, which
+	// an interrupt does not touch. The `eret` sets DAIF from SPSR - zero, so EL0 runs unmasked - and
+	// the way back comes through a trap, which masks them again.
+	msr     daifset, #0xf
 	stp     x19, x20, [sp, #-160]!
 	stp     x21, x22, [sp, #16]
 	stp     x23, x24, [sp, #32]

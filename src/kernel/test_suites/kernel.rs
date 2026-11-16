@@ -377,6 +377,151 @@ fn a_listed_ring3_thread_says_where_the_tick_found_it() {
 	assert!(DONE.load(Ordering::SeqCst), "the spinner left ring 3 once released");
 }
 
+tagged_test!(an_interrupt_on_the_way_into_ring3_cannot_turn_it_aside, [Scheduler, Process], id = "kernel.kernel.an_interrupt_on_the_way_into_ring3_cannot_turn_it_aside", covers = ["kernel"]);
+fn an_interrupt_on_the_way_into_ring3_cannot_turn_it_aside() {
+	// THE WAY INTO RING 3 WITH AN INTERRUPT AT ANY POINT OF IT (2026-11-16), on every port.
+	//
+	// aarch64's `eret` takes where to go and what to become from ELR_EL1 and SPSR_EL1, which an exception taken at EL1
+	// overwrites with its own return state - and the way in wrote them with interrupts on, as a new thread enters. A tick
+	// between the two writes and ring 3 began at the kernel instruction after the first, and was killed for running
+	// kernel text; a tick after both and the `eret` went back to the kernel instruction it had interrupted, at EL1, and
+	// round the rest of the way in for ever: a thread runnable at every tick, never waiting, in no program's code.
+	//
+	// A tick lands there seldom, so this sends interrupts instead, one a round at a point of it that moves. A ring-3
+	// thread on a core of its own enters the spin program again and again - its stop flag already raised, so it counts
+	// once and exits - and after each count this core waits a pseudo-random part of two rounds and sends that core a wake
+	// IPI. PACED, NOT FLAT OUT: a core asked again before it is back from the last interrupt gets nowhere, which would
+	// fail a sound way in as surely as a broken one, and one interrupt a round cannot do that. The round is measured
+	// first, without interrupts, in this loop's own turns, so the waits span a round whatever the machine's speed.
+	//
+	// Every entry has to land in the program and be counted. One that began elsewhere faults there and comes back
+	// uncounted, the fault naming where; one that never comes back stops the count, and its tick record says where the
+	// ticks keep finding its thread.
+	use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+	use mem::frame::{self, PAGE_SIZE};
+	use object::address_space::AddressSpace;
+	use object::process::Process;
+	const DATA_VA: u64 = 0x0000_0000_4000_2000;
+	const ENTRIES: u64 = 10_000;
+	const MEASURED: u64 = 64;
+	static DATA_PHYS: AtomicU64 = AtomicU64::new(0);
+	static UNCOUNTED: AtomicU64 = AtomicU64::new(0);
+	static BEGAN_AT: AtomicU64 = AtomicU64::new(0);
+	static DONE: AtomicBool = AtomicBool::new(false);
+	extern "C" fn entering_body(_arg: u64) {
+		let code = frame::allocate().expect("user code frame");
+		let stack = frame::allocate().expect("user stack frame");
+		let data = frame::allocate().expect("user data frame");
+		let hhdm = mem::hhdm_offset();
+		// SAFETY: a frame just allocated, written through the direct map - zeroed, since a recycled frame is not, and then
+		// the spin program's stop flag raised, so that each entry counts once into the second word and exits.
+		unsafe {
+			core::ptr::write_bytes((hhdm + data) as *mut u8, 0, PAGE_SIZE as usize);
+			((hhdm + data) as *mut u64).write_volatile(1);
+		}
+		let flags = arch::paging::PRESENT | arch::paging::WRITABLE | arch::paging::USER;
+		arch::paging::map_page(USER_CODE_VA, code, flags);
+		arch::paging::map_page(USER_STACK_VA, stack, flags | arch::paging::NO_EXECUTE);
+		arch::paging::map_page(DATA_VA, data, flags | arch::paging::NO_EXECUTE);
+		unsafe { arch::paging::copy_to_user_page(USER_CODE_VA, arch::usermode::program_spin_bytes()) };
+		DATA_PHYS.store(data, Ordering::SeqCst);
+		let counted = (hhdm + data + 8) as *const u64;
+		for entry in 1..=ENTRIES {
+			// WITH INTERRUPTS ON, as a new thread makes its entry. `enter` comes back the way the trap that ended the
+			// excursion left them - masked, on aarch64 - and without this only the first round would be the one tested.
+			arch::enable_interrupts();
+			unsafe { arch::usermode::enter(USER_CODE_VA, USER_STACK_VA + PAGE_SIZE, DATA_VA) };
+			// SAFETY: the data frame above, read through the direct map.
+			if unsafe { counted.read_volatile() } != entry {
+				UNCOUNTED.store(entry, Ordering::SeqCst);
+				let mut info = fault::FaultInfo { kind: 0, error_code: 0, address: 0, instruction_pointer: 0 };
+				// SAFETY: a FaultInfo on this stack, and its own size.
+				unsafe { arch::syscall::invoke(syscall::SYS_FAULT_INFO_GET, &mut info as *mut fault::FaultInfo as u64, core::mem::size_of::<fault::FaultInfo>() as u64, 0, 0) };
+				BEGAN_AT.store(info.instruction_pointer, Ordering::SeqCst);
+				break;
+			}
+		}
+		arch::paging::unmap_page(USER_CODE_VA);
+		arch::paging::unmap_page(USER_STACK_VA);
+		arch::paging::unmap_page(DATA_VA);
+		unsafe { frame::deallocate(code) };
+		unsafe { frame::deallocate(stack) };
+		unsafe { frame::deallocate(data) };
+		DONE.store(true, Ordering::SeqCst);
+	}
+	let here = sched::current_cpu_id();
+	let Some(there) = (0..crate::smp::cpu_count()).rev().find(|&cpu| cpu != here && crate::smp::is_online(cpu)) else {
+		crate::serial_println!("  NOT RUN: one core, and the interrupts need a second to come from");
+		return;
+	};
+	DATA_PHYS.store(0, Ordering::SeqCst);
+	UNCOUNTED.store(0, Ordering::SeqCst);
+	BEGAN_AT.store(0, Ordering::SeqCst);
+	DONE.store(false, Ordering::SeqCst);
+	let process = Process::new(AddressSpace::create().expect("an address space of its own"), sched::root_domain()).expect("a test process");
+	let thread = sched::thread_create_suspended(process, entering_body, 0).expect("a suspended thread");
+	assert!(sched::thread_start_on(thread.clone(), there), "started on core {there}");
+	let counted = || match DATA_PHYS.load(Ordering::SeqCst) {
+		0 => 0,
+		// SAFETY: the data frame the thread published, read through the direct map.
+		data => unsafe { ((mem::hhdm_offset() + data + 8) as *const u64).read_volatile() },
+	};
+	// The turns this loop makes until the count passes `from` or the thread is done - None once it has stood still for
+	// ten seconds, which no entry takes.
+	let still = 10 * u64::from(arch::common::time::TICK_HZ);
+	let next = |from: u64| -> Option<u64> {
+		let since = arch::apic::ticks();
+		let mut turns = 0u64;
+		while counted() <= from && !DONE.load(Ordering::SeqCst) {
+			if arch::apic::ticks() - since > still {
+				return None;
+			}
+			turns += 1;
+			core::hint::spin_loop();
+		}
+		Some(turns)
+	};
+	// The round, measured with nothing but the ordinary tick to interrupt it - from the first count on, since the thread's
+	// own setup comes before that one.
+	let mut stood_still = next(0).is_none();
+	let first = counted();
+	let mut round = 0;
+	while !stood_still && counted() < first + MEASURED && !DONE.load(Ordering::SeqCst) {
+		match next(counted()) {
+			Some(turns) => round += turns,
+			None => stood_still = true,
+		}
+	}
+	let span = (2 * round / MEASURED).max(1);
+	// And the interrupts, one a count. The seed is fixed, so a failure repeats the same waits.
+	let mut seed: u64 = 0x2545_f491_4f6c_dd1d;
+	let mut sent = 0u64;
+	while !stood_still && !DONE.load(Ordering::SeqCst) {
+		let from = counted();
+		seed ^= seed << 13;
+		seed ^= seed >> 7;
+		seed ^= seed << 17;
+		for _ in 0..seed % span {
+			core::hint::spin_loop();
+		}
+		arch::apic::send_wake_ipi(crate::smp::lapic_id(there));
+		sent += 1;
+		stood_still = next(from).is_none();
+	}
+	let uncounted = UNCOUNTED.load(Ordering::SeqCst);
+	if stood_still {
+		let record = thread.tick_record();
+		sched::dump_cores("the way-in interrupt test");
+		let [latest, before, earlier, earliest] = record.at;
+		let after = if uncounted == 0 { "" } else { ", after an entry that began ring 3 outside its program" };
+		panic!("entry {} of {ENTRIES} never reached ring 3 and never came back, {sent} interrupt(s) in: the last ticks found its thread at {latest:#x} ({}), {before:#x}, {earlier:#x} and {earliest:#x}, {} tick(s) in all{after}", counted() + 1, if record.user { "in ring 3" } else { "in the kernel" }, record.count);
+	}
+	assert_eq!(uncounted, 0, "entry {uncounted} of {ENTRIES} began ring 3 at {:#x}, not in its program, {sent} interrupt(s) in", BEGAN_AT.load(Ordering::SeqCst));
+	assert_eq!(counted(), ENTRIES, "every entry counted once");
+	sched::run_until_idle();
+	crate::serial_println!("  {ENTRIES} entries into ring 3 on core {there}, and {sent} interrupt(s) sent at them, each after up to {span} turn(s)");
+}
+
 tagged_test!(process_isolation_and_per_process_tables, [Process, Memory], id = "kernel.kernel.process_isolation_and_per_process_tables", covers = ["kernel"]);
 fn process_isolation_and_per_process_tables() {
 	use core::sync::atomic::{AtomicU64, Ordering};
