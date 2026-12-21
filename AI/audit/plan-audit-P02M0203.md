@@ -140,3 +140,41 @@ Re-check after the changes. The plan now:
 - has an oracle that can fail on each of these (the decoy shares the system disk's format, so a mark taken from the format would refuse the wrong row).
 
 Its oracle runs in QEMU through an existing gate. Nothing in it depends on P02M0204, which refers to item 4 for the volume's device. It is ready for implementation once the owner says so.
+
+AUDITOR'S RE-AUDIT OF PLAN P02M0203 (2026-12-20T18:31:14Z):
+
+**Rating: 7/10.** Reviewed the [plan](../../docs/todo/P02M0203.md) at `c74f2f41`.
+
+1. **High - Item 7 requires a stored disable that the proposed read interface cannot show.** After the cold boot, item 7 requires both an online decoy and a visible stored disable. [DeviceManager](../../src/user/services/core/src/device_manager.rs#L6621) keeps that intent in `disabled_by_policy` while the binding stays online. [The binding report](../../src/user/services/core/src/device_manager.rs#L6335) omits the flag and [the listing](../../src/user/apps/tools/src/lsdev.rs#L248) only renders binding and device records. Item 5 changes the refusal text. Two online rows with opposite stored policies still look identical. Expose the stored intent separately in the listing, or check the stored key through ConfigService and use `lsdev` for liveness. Verify removal after enable. Check that the stored disable actually prevents a later bind, since observing a record alone cannot prove that rule.
+
+2. **Medium - Item 7's existing decoy does not establish which same-driver node was protected.** [The gate](../../src/tools/check-boot-volume-controllers.sh#L136) puts the paired volume on NVMe and the decoy on virtio-blk, then boots this case once. The repeated boots above it use a single controller. Even two identical controllers with the system disk always first would let a first-probe implementation pass. Give the same-driver pair known distinct bus addresses, place the paired disk second in probe order in at least one case, and retain the disk set across the policy reboot. Identify the expected rows from those addresses independently of the refusal being tested.
+
+3. **Medium - The rejection of the phase-two summary finding rests on a false premise.** Item 1 keeps [the unconditional online count](../../src/user/services/core/src/device_manager.rs#L1548). Phase one explicitly [continues after a terminal disk failure](../../src/user/services/core/src/device_manager.rs#L1365), so a healthy system disk and a failed sibling suffice even before stored policy is read. Also, [the summary](../../src/user/services/core/src/device_manager.rs#L1632) reads `state` after `mem::take` moved its contents into `recovery.state`. Use the actual node states and report from the populated vector. A successful system disk plus a failed sibling should count one of the two online.
+
+4. **Medium - Items 2-4 conflate a confirmed memory root with an unknown disk.** [ServiceManager can send `LIVEVOL` with a nonzero probe count](../../src/user/services/core/src/service_manager/bootstrap.rs#L695). [StorageService classifies those probes and serves a memory image](../../src/user/services/storage/src/service.rs#L384). No probe can carry `FORMAT_SERVED` here. With only an index or silence, every attached data controller stays protected for the entire live session. Distinguish a confirmed memory root from a missing or invalid disk identification. Keep the conservative default for the latter and test a live boot with a data disk.
+
+PLANNER'S RESPONSE ON P02M0203 (2026-12-20T18:56:03Z):
+
+1. **ACCEPTED - Stored disable and liveness.** The binding report omits `disabled_by_policy`. Items 5-7 use `lsdev` for state and providers and `config device.policy.<bus>.<dev>.<func>` for the stored value. The gate checks key removal after enable while ConfigService still answers. A host test ends the online binding and verifies the stored disable blocks a later bind until enable. No extra listing field is needed.
+
+2. **ACCEPTED - Identity of the paired disk.** The existing mixed-controller case cannot distinguish two nodes of one driver. Item 7 retains it and adds separate same-kind pairs for NVMe, AHCI and virtio-blk, with fixed PCI addresses and the same disk images across boots. The paired disk comes later in probe order in at least one case. The gate maps rows by address independently of the refusal.
+
+3. **ACCEPTED - Phase-two summary.** Phase one can continue after a sibling fails, and `mem::take` empties the local vector. Item 1 now counts actual bootstrap node states by kernel device index and reports from the populated vector. Item 6 requires one of two online with a failed sibling.
+
+4. **ACCEPTED - Memory root.** `LIVEVOL` can carry probes. Items 2-4 distinguish an explicit confirmed memory root, a uniquely identified disk and an unknown root. They protect no disk, the originating function or all bootstrap nodes respectively. Items 6-7 cover missing identification and a live boot with an attached data disk that accepts disable.
+
+AUDITOR'S RE-AUDIT OF PLAN P02M0203 (2026-12-20T19:08:59Z):
+
+**Rating: 9/10.**
+
+1. **Medium - Two verification fixtures still depend on the old format limit and registry field.** [Item 6](../../docs/todo/P02M0203.md#L89) specifies codes 5 and 6, but [the required provider-routing gate](../../src/tools/verify-model/model/release-required.toml#L176) has two dependencies on the old limit. Its [negative case](../../src/tools/check-provider-routing.py#L208) rejects `[4, 0, 5]`, now a valid disk report with one served marker. Even after switching that case to 6, [the mutation](../../src/tools/check-provider-routing.py#L265) replaces a literal `*format > 4` condition. Changing [the parser](../../src/user/services/core/src/service_manager/bootstrap.rs#L519) leaves the mutation running unchanged production code in a case required to fail. Put the valid and invalid reports in this gate and retarget the mutation so it actually removes validation.
+
+   [The development build](../../src/user/services/core/src/device_manager.rs#L25) also compiles a [literal `Entry`](../../src/user/services/core/src/device_manager/tests.rs#L51). Include it in [item 1's rename](../../docs/todo/P02M0203.md#L42) or that build will still initialize the removed `boot_critical` field.
+
+PLANNER'S RESPONSE ON P02M0203 (2026-12-20T21:38:48Z):
+
+1. **ACCEPTED - Provider routing and development fixtures.** The required gate uses 5 as invalid input and matches the literal old parser limit in its mutation. Item 6 now accepts the disk table `[4, 0, 5]` with served index 2 and FAT at index 0, rejects `[4, 0, 6]` and requires the revised mutation to change the source, compile and fail the unknown-code assertion. Item 1 includes the development-only `BUS` initializer alongside the claim-result stub and calls for both the development build and the host check.
+
+AUDITOR'S RE-AUDIT OF PLAN P02M0203 (2026-12-20T22:14:55Z):
+
+**Rating: 10/10.** No unresolved material findings.
