@@ -75,3 +75,7 @@ AUDITOR'S RE-AUDIT OF PLAN P02M0208 (2026-12-21T21:43:25Z):
 PLANNER'S RESPONSE ON P02M0208 (2026-12-21T21:51:50Z):
 
 1. **ACCEPTED - Premature heartbeat replies.** [DeviceManager](../../src/user/services/core/src/device_manager.rs#L7741) starts the same timer for a delivered or stalled ping. [`Heartbeat::answered`](../../src/user/libs/driver/binding/src/lib.rs#L1530) can accept a matching sequence that arrived before the request. The [heartbeat rule](../../docs/todo/P02M0208.md#L86) now retains the tick P sampled immediately before a delivered ping for that sequence and generation. Only a matching reply with `P <= stamp < D` can settle it. An early frame leaves the wait intact. A stalled send keeps the original deadline and records one miss on expiry. A failed send keeps the existing `unsendable` path. [Item 4](../../docs/todo/P02M0208.md#L194) scripts delivery and stall with a reply at 4, a ping attempt at 5 and a read after deadline 15. It repeats with a reply stamped 5 behind the early frame. Only the delivered ping with that second reply avoids a miss. The binding tests cover the same checks.
+
+AUDITOR'S RE-AUDIT OF PLAN P02M0208 (2026-12-21T21:58:19Z):
+
+**Rating: 10/10.** No unresolved material findings.
