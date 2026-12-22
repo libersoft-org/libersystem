@@ -701,7 +701,7 @@ impl Supervisor {
 	}
 
 	// THE END OF THE BOOT WHILE THE BOOT LASTS, and 0 afterwards: until every service is accounted for or the window has
-	// closed. Every start made in that time ends by it, and none moves it.
+	// closed. Every start made in that time that can be made again ends by it, and none moves it.
 	fn boot_deadline(&self) -> u64 {
 		if self.announced || clock() >= self.boot.deadline { 0 } else { self.boot.deadline }
 	}

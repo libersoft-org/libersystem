@@ -226,7 +226,7 @@ impl PartialOrd for Step {
 impl Supervisor {
 	// WHEN A START THAT BEGINS NOW IS OVER, and never past the end of the boot while the boot lasts.
 	pub(super) fn start_deadline(&self, now: u64) -> u64 {
-		let until = now.saturating_add(START_TICKS.saturating_mul(machine_scale()));
+		let until = now.saturating_add(start_time());
 		match self.boot_deadline() {
 			0 => until,
 			end => until.min(end),
@@ -236,7 +236,10 @@ impl Supervisor {
 	// BEGIN ONE. What cannot be launched at all has failed before it began, and ends the same way as one that fails later.
 	pub(super) fn begin_start(&mut self, idx: usize, why: Why) {
 		let now = clock();
-		let deadline = self.start_deadline(now);
+		// ONE THAT CANNOT BE MADE AGAIN HAS ITS OWN TIME, whenever the boot ends. Ended by that, a service that was coming up
+		// is gone until the next boot, and what needs it is never started: a machine slower than its window would have no
+		// shell where it has a late one.
+		let deadline = if stop::repeatable(idx) { self.start_deadline(now) } else { now.saturating_add(start_time()) };
 		let from = self.set.rows[idx].state;
 		self.set.rows[idx].state = State::Starting;
 		self.set.rows[idx].retry = false;
@@ -768,6 +771,11 @@ impl Supervisor {
 		self.set.rows[idx].spent |= taken && !stop::repeatable(idx);
 		Some((attempt.why, (Abandoned { task: attempt.task, domain: attempt.domain, running: attempt.running }, taken)))
 	}
+}
+
+// A start's own time, on this machine.
+fn start_time() -> u64 {
+	START_TICKS.saturating_mul(machine_scale())
 }
 
 // The ticks the kernel's boot window is written against, as DeviceManager's `BASELINE_BOOT_WINDOW`.

@@ -213,6 +213,7 @@ MUTATIONS = [
     ("a child whose release nobody answered for is taken for one that never ran", "start.rs", "(Step::Release, Ended::Unanswered) => {\n\t\t\t\tattempt.running = true;", "(Step::Release, Ended::Unanswered) => {\n\t\t\t\tattempt.running = false;", "starts::a_release_nobody_answered_is_ended_by_its_task"),
     ("a service is started over one that has not ended", "stop.rs", "pending: row.state == state && row.reap.is_none(),", "pending: row.state == state,", "starts::nothing_is_started_over_what_has_not_ended"),
     ("a start waits without a bound", "start.rs", "if now >= attempt.deadline {", "if now >= attempt.deadline && false {", "starts::roles_that_are_not_taken_end_the_start"),
+    ("the end of the boot ends the only start there is", "start.rs", "let deadline = if stop::repeatable(idx) {", "let deadline = if true {", "starts::the_end_of_the_boot_does_not_end_a_start_that_is_the_only_one"),
     ("a directory refused for one service is refused for all three", "phase.rs", "self.scopes.refuse(scope);", "self.reservations.over = true;", "starts::a_directory_that_is_refused_fails_its_service_alone"),
     ("a service without its directory is given the whole volume", "roles.rs", '0 => Fill::Fails(StartFailure::permanent(alloc::format!("{}: no client of {} could be opened", text(tag), scope.path()))),', '0 => connect(tag, self.kept.end_of(b"storage_service", CAP_SERVE), Some(CLIENT_RIGHTS), false),', "starts::a_directory_that_is_refused_fails_its_service_alone"),
     # ---- the manager and the probe

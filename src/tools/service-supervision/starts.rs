@@ -53,6 +53,25 @@ fn one_that_never_reports_ends_failed_after_its_attempts() {
 	assert!(!bed.announced);
 }
 
+// THE BOOT'S TIME RUNS OUT UNDER ONE THAT CANNOT BE MADE AGAIN: it has the whole of its own, and what needs it comes up
+// late and not never.
+#[test]
+fn the_end_of_the_boot_does_not_end_a_start_that_is_the_only_one() {
+	world(|w| {
+		w.once("camera_service", Script::reports(Report::In(1_400)));
+		w.once("config_service", Script::reports(Report::In(900)));
+		w.once("permission_manager", Script::reports(Report::In(1_400)));
+	});
+	let begun = clock();
+	let mut bed = boot();
+	bed.wait_until(5_000, "permission_manager", State::Ready);
+	let launched = all("launch permission_manager");
+	assert_eq!(launched.len(), 1);
+	assert!(launched[0] < begun + 3_000 && clock() > begun + 3_000, "it was not being started as the boot ended");
+	bed.wait_until(500, "shell", State::Ready);
+	assert_eq!(said("FAILED"), 0);
+}
+
 // WHATEVER IS MISSING, NOTHING IS LEFT BEHIND: every way a start can stop short, each followed by one that succeeds, and
 // this supervisor holds as much afterwards as before.
 #[test]
