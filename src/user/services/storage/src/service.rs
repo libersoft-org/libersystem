@@ -2831,13 +2831,14 @@ impl Volume {
 		self.fs.stat_entry(name).is_ok()
 	}
 
-	// A FILE THAT OPENS AND CANNOT BE MAPPED, for as long as a gate keeps one named `<file>.unmapped` beside it: the buffer
-	// goes out without the right to map it, and its reader meets a mapping that fails. In a development build alone - a
-	// mapping fails for want of memory, which no gate can bring about for this one read and take back when it has seen
-	// what it came to see.
+	// A CONFIGURATION TREE THAT OPENS AND CANNOT BE MAPPED, for as long as a gate keeps a file named `config.tree.unmapped`
+	// beside it: the buffer goes out without the right to map it, and its reader meets a mapping that fails. In a
+	// development build alone - a mapping fails for want of memory, which no gate can bring about for this one read and take
+	// back when it has seen what it came to see. Of that file alone, here and below: asked of every one, each library a
+	// program is loaded with would cost another walk of its directory.
 	#[cfg(feature = "development")]
 	fn held_unmapped(&mut self, name: &[u8], handle: u64) -> Result<u64, Error> {
-		if !self.exists(&[name, b".unmapped"].concat()) {
+		if !name.ends_with(FAULTED) || !self.exists(&[name, b".unmapped"].concat()) {
 			return Ok(handle);
 		}
 		let bare: i64 = duplicate(handle, RIGHT_READ | RIGHT_TRANSFER);
@@ -2845,15 +2846,19 @@ impl Volume {
 		if bare > 0 { Ok(bare as u64) } else { Err(Error::Again) }
 	}
 
-	// A WRITE WHOSE COMMIT NOBODY CAN BE SURE OF, while a gate keeps a file named `<file>.uncommitted` beside it: the device
+	// A WRITE WHOSE COMMIT NOBODY CAN BE SURE OF, while a gate keeps `config.tree.uncommitted` beside that file: the device
 	// refuses the superblock write that ends it, as one that is failing would, and the filesystem does what it does then.
 	#[cfg(feature = "development")]
 	fn lose_the_commit(&mut self, name: &[u8]) {
-		if self.exists(&[name, b".uncommitted"].concat()) {
+		if name.ends_with(FAULTED) && self.exists(&[name, b".uncommitted"].concat()) {
 			SUPERBLOCK_LOST.store(true, core::sync::atomic::Ordering::Relaxed);
 		}
 	}
 }
+
+// The file a gate can have a fault of.
+#[cfg(feature = "development")]
+const FAULTED: &[u8] = b"/config.tree";
 
 // Whether the next superblock write of a volume on a disk fails - see `Volume::lose_the_commit`.
 #[cfg(feature = "development")]

@@ -60,6 +60,8 @@ PORT_LATE = 190
 # little before the tick it is written down as launched at.
 START = 1500
 LOADING = 30
+# And the boot's, from its first event, by which every start that is made in it ends.
+WINDOW = 3000
 SHIPPED = [100, 200, 400, 800, 1600]
 WATCHDOG = ['-device', 'i6300esb']
 # The functions whose drivers are killed here.
@@ -340,8 +342,12 @@ def retried(events, source, delays, what):
 	need(len(waits) == len(delays) and all(delay <= wait <= delay + SLACK * scale for wait, delay in zip(waits, delays)), f'{what}: {source} was launched again {waits} ticks after its failures, and {delays} were wanted')
 
 
-def given_up_in_time(launched, failed):
-	return START - LOADING <= failed.tick - launched.tick <= START + SLACK
+# `events` is the whole boot's.
+def given_up_in_time(events, launched, failed):
+	due, end = launched.tick + START, events[0].tick + WINDOW
+	if launched.tick < end:
+		due = min(due, end)
+	return due - LOADING <= failed.tick <= due + SLACK
 
 
 def before(events, first, second, what):
@@ -377,7 +383,7 @@ def first_boot(guest):
 	manager = [event for event in events if event.source == 'device_manager']
 	need(steps(events, 'device_manager')[:7] == ['launched', 'reported', 'failed', 'gone', 'launched', 'reported', 'ready'], f'the device manager did not fail once and come up: {manager}')
 	launched, _, failed = manager[:3]
-	need(given_up_in_time(launched, failed), f'the device manager was given up {failed.tick - launched.tick} ticks after its launch and not at its deadline of {START}')
+	need(given_up_in_time(events, launched, failed), f'the device manager was given up {failed.tick - launched.tick} ticks after its launch and not at its deadline of {START}')
 	retried(events, 'device_manager', [100], 'the device manager')
 	ready = of(events, 'device_manager', 'ready')[0]
 	early = [event for event in events[:events.index(ready)] if event.what.startswith('launched') and event.source not in ('log_service', 'device_manager', 'ram_storage', 'tmp_storage')]
@@ -518,7 +524,7 @@ def silent_among_its_proofs(guest):
 	guest.alive(asked=False)
 	events = guest.events()
 	launched, failed = of(events, 'permission_manager', 'launched'), of(events, 'permission_manager', 'failed')
-	need(len(launched) == 1 and len(failed) == 1 and given_up_in_time(launched[0], failed[0]), f'one start, given up at its deadline: {launched} {failed}')
+	need(len(launched) == 1 and len(failed) == 1 and given_up_in_time(events, launched[0], failed[0]), f'one start, given up at its deadline: {launched} {failed}')
 	need(not of(events, 'permission_manager', 'ready') and not of(events, 'shell', 'launched') and not of(events, 'console_service', 'launched'), 'something went on without its proofs')
 
 
@@ -567,6 +573,11 @@ def no_disk(guest):
 @boot('trace alive', extra=WATCHDOG)
 def device_service_goes(guest):
 	guest.to_shell()
+	# A BOOT WITH NOTHING WRONG IN IT starts every service at the first try, and inside the time a boot is given: a start that
+	# is caught by its end is given up, and one that cannot be made again is gone.
+	failed = [event for event in guest.events() if event.what.startswith('failed') and not event.source.startswith('driver.')]
+	late = [line for line in guest.lines() if 'no interactive shell' in line]
+	need(not failed and not late, f'a boot with nothing wrong in it did not come up at the first try, in time: {failed} {late}')
 	guest.line('watchdog', 60)
 	guest.change('set --drivers delay 20s max-delay 20s')
 	guest.change('set --service device_service attempts 4 delay 3s backoff 1')
@@ -784,7 +795,7 @@ def silent_probe(guest):
 	events = guest.events(mark)
 	retried(events, 'device_service', [800], 'with a probe that says nothing')
 	launched, failed = of(events, 'watchdog_probe', 'launched'), of(events, 'watchdog_probe', 'failed')
-	need(len(launched) == 1 and len(failed) == 1 and given_up_in_time(launched[0], failed[0]), f'one replacement, given up at its deadline: {of(events, "watchdog_probe")}')
+	need(len(launched) == 1 and len(failed) == 1 and given_up_in_time(guest.events(), launched[0], failed[0]), f'one replacement, given up at its deadline: {of(events, "watchdog_probe")}')
 	need(not [line for line in guest.lines(mark) if 'watchdog_probe' in line and 'restarted' in line], 'a probe that never spoke was said to have been restarted')
 	guest.alive()
 	guest.running()
@@ -1002,6 +1013,61 @@ def drivers_under_an_operator(guest):
 	guest.running()
 	for name in ('driver.hda', 'driver.nvdimm', 'driver.virtio_net', ''):
 		guest.change(f'reset {name}'.strip())
+	guest.off()
+
+
+# A DRIVER'S RETRIES ARE NOT ENDED BY THE TIME ONE RECOVERY IS GIVEN, which is ten seconds here: one that is due after it
+# is made when it is due, and one without a limit is made for as long as it takes, each no sooner than its wait. What was
+# spent stays spent until the driver has been well for long enough, and then its next failure begins a count of its own.
+@boot('trace alive bind=hda:2:9', extra=WATCHDOG)
+def drivers_past_a_recovery(guest):
+	guest.to_shell()
+
+	def audio():
+		return guest.show('driver.hda')['devices']['rows'][0]
+	index = of(guest.events(), 'driver.hda', 'bound')[0].what.split(' at ')[1]
+	# `failures` in a row, the first of them this kill, and the binds after them the last of which lives.
+	def killed(failures, wait, spent):
+		mark = guest.size()
+		guest.kill_driver('hda')
+		guest.wait(lambda: len(of(guest.events(mark), 'driver.hda', 'bound')) == failures and audio()['state'] == 'online', 20 + 3 * failures, f'the driver after {failures} failures', mark)
+		waits, binds, failed = bound_again(guest.events(mark), 'driver.hda', index)
+		need(waits == [wait] * failures and len(binds) == len(failed) == failures, f'{failures} binds, each {wait} ticks after a failure, were wanted: {waits}, {binds}, {failed}')
+		need(audio()['spent'] == spent, f'{spent} binds are spent, and shown is {audio()}')
+	guest.change('set --driver hda attempts 3 delay 12s backoff 1 max-delay 12s')
+	killed(1, 1200, 2)
+	guest.change('set --driver hda attempts unlimited delay 2s max-delay 2s')
+	killed(10, 200, 12)
+	guest.alive()
+	guest.change('set --driver hda delay 200ms max-delay 200ms reset-after 5s')
+	guest.wait(lambda: audio()['spent'] == 0, 20, 'the count to be cleared')
+	killed(1, 20, 1)
+	guest.running()
+	guest.off()
+
+
+# AND THE BOOT DOES NOT WAIT FOR ONE THAT IS NEVER GIVEN UP and never lives: the machine is up in half as long again as with
+# every driver well, which is forty seconds under this trace, and this one is still being tried. A limit set then ends it.
+@boot('trace alive bind=hda:0:100000', extra=WATCHDOG)
+def a_driver_without_an_end(guest):
+	guest.to_shell()
+	events = guest.events()
+	up = of(events, 'shell', 'ready')[0].tick - events[0].tick
+	need(up <= 6000, f'the shell was {up} ticks in coming')
+	mark = guest.size()
+	guest.event('driver.hda', 'failed', 20, mark, 5)
+	events = guest.events()
+	index = of(events, 'driver.hda', 'bound')[0].what.split(' at ')[1]
+	bound_again(events, 'driver.hda', index)
+	need(len(of(events, 'driver.hda', 'failed')) > 5, f'the driver was given up: {of(events, "driver.hda")}')
+	guest.alive()
+	guest.change('set --driver hda attempts 3')
+	mark = guest.size()
+	time.sleep(2)
+	row = guest.show('driver.hda')['devices']['rows'][0]
+	need(row['state'] == 'failed' and row['due-ms'] is None and not of(guest.events(mark), 'driver.hda', 'bound'), f'a limit far below what is spent did not end it: {row}')
+	guest.change('reset driver.hda')
+	guest.running()
 	guest.off()
 
 
