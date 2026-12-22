@@ -297,6 +297,22 @@ def self_test():
 	preempted = quiet[:4] + [(5, 500, 1100)] + quiet[5:] + after
 	if across_the_time_off(preempted, 400000, slept)[:2] != (10, 11):
 		raise GateError('the clock oracle took a preempted read for part of the sleep')
+	# THE LEVELS' OWN CASES, the suspend gates' offsets over this gate's time off: a rise of 200 ms is inside the RTC's
+	# second, so here it is the level check alone that refuses it.
+	for name, offsets, count in tickless.LEVEL_CASES:
+		rows = [(at + 1, 300 * at, 300 * at + offset) for at, offset in enumerate(offsets)]
+		try:
+			before, after_count, mono, boot = across_the_time_off(rows, tickless.LEVEL_SLEPT_MS, tickless.LEVEL_SLEPT_MS)
+		except GateError as error:
+			if count is not None:
+				raise GateError(f'the clock oracle refused {name}: {error}') from error
+			if 'at more than one point' not in str(error):
+				raise GateError(f'the clock oracle refused {name} for another reason: {error}') from error
+			continue
+		if count is None:
+			raise GateError(f'the clock oracle accepted {name}')
+		if (before, after_count) != (count, count + 1) or abs(boot - mono - tickless.LEVEL_SLEPT_MS) > 1:
+			raise GateError(f'the clock oracle put {name} between counts {before} and {after_count}, {boot - mono} ms')
 	cases = [
 		('a step of the wrong size', quiet + [(count, mono, boot + 2000) for count, mono, boot in after], 400000),
 		('a boot-time step under the time off', quiet + after, slept + 100000),

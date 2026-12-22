@@ -210,6 +210,9 @@ pub enum Capability {
 	/// `volumes` bundle every tool is handed - granted to `share` alone, which exists only in a development image.
 	/// Appended last.
 	HostShare = 61,
+	/// THE RESTART SETTINGS, CHANGED: a fresh `restart-policy` connection, asked of the supervisor for one launch. Granted
+	/// to `restartctl` alone. Appended last.
+	RestartPolicy = 62,
 }
 
 impl Capability {
@@ -314,6 +317,7 @@ impl Capability {
 			59 => Some(Capability::AudioVoice),
 			60 => Some(Capability::BluetoothSerial),
 			61 => Some(Capability::HostShare),
+			62 => Some(Capability::RestartPolicy),
 			_ => None,
 		}
 	}
@@ -1493,6 +1497,7 @@ impl Capability {
 			Capability::AudioVoice => out.push_str("\"audio-voice\""),
 			Capability::BluetoothSerial => out.push_str("\"bluetooth-serial\""),
 			Capability::HostShare => out.push_str("\"host-share\""),
+			Capability::RestartPolicy => out.push_str("\"restart-policy\""),
 		}
 	}
 	pub fn to_text_into(&self, out: &mut String) {
@@ -1559,6 +1564,7 @@ impl Capability {
 			Capability::AudioVoice => out.push_str("audio-voice"),
 			Capability::BluetoothSerial => out.push_str("bluetooth-serial"),
 			Capability::HostShare => out.push_str("host-share"),
+			Capability::RestartPolicy => out.push_str("restart-policy"),
 		}
 	}
 	pub fn to_cbor_into(&self, out: &mut Vec<u8>) {
@@ -1625,6 +1631,7 @@ impl Capability {
 			Capability::AudioVoice => crate::codec::cbor::text(out, "audio-voice"),
 			Capability::BluetoothSerial => crate::codec::cbor::text(out, "bluetooth-serial"),
 			Capability::HostShare => crate::codec::cbor::text(out, "host-share"),
+			Capability::RestartPolicy => crate::codec::cbor::text(out, "restart-policy"),
 		}
 	}
 }

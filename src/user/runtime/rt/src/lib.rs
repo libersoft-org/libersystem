@@ -1498,6 +1498,42 @@ pub fn try_recv_caps(channel: u64, buf: &mut [u8]) -> PolledCaps {
 	}
 }
 
+// What a poll that also asks WHEN THE MESSAGE ARRIVED answers.
+pub enum PolledStamped {
+	// `arrived` is the tick the kernel queued the message at, on the clock `clock` reads.
+	Message { len: usize, handles: wire::Handles, arrived: u64 },
+	Empty,
+	Closed,
+}
+
+// `try_recv_caps` that says when the message arrived.
+//
+// For a supervisor that holds its peers to deadlines and has other work to do between its reads. Its
+// own clock says when it got round to reading; an answer given in time and read late is an answer
+// given in time.
+pub fn try_recv_caps_stamped(channel: u64, buf: &mut [u8]) -> PolledStamped {
+	let mut packed = [0u64; RECV_CAPS_STAMP_WORD + 1];
+	let len = unsafe { syscall(SYS_CHANNEL_RECV_CAPS_STAMPED, channel, buf.as_mut_ptr() as u64, buf.len() as u64, packed.as_mut_ptr() as u64) as i64 };
+	if len == ERR_WOULD_BLOCK {
+		return PolledStamped::Empty;
+	}
+	if len < 0 {
+		return PolledStamped::Closed;
+	}
+	let count = (packed[0] as usize).min(MAX_MESSAGE_CAPS);
+	let mut raw = [0u64; MAX_MESSAGE_CAPS];
+	raw[..count].copy_from_slice(&packed[1..=count]);
+	match wire::Handles::try_from_array(&raw, count) {
+		Some(handles) => PolledStamped::Message { len: len as usize, handles, arrived: packed[RECV_CAPS_STAMP_WORD] },
+		None => {
+			for &handle in raw[..count].iter() {
+				close(handle);
+			}
+			PolledStamped::Closed
+		}
+	}
+}
+
 // Send `bytes` (and optionally one transferred handle) to the peer, blocking in
 // `wait` (WAIT_WRITABLE) while the queue is full - real backpressure, not a yield
 // spin. Returns true on delivery. A handle without the WAIT right (an attenuated
@@ -1648,11 +1684,9 @@ pub fn channel_with_depth(depth: u64) -> Option<(u64, u64)> {
 // does not get.
 pub const BOOTSTRAP_READY: &[u8] = b"READY";
 
-// The bootstrap failure report tag: a child that cannot complete a bootstrap step
-// sends this - the failing step and the reason - on its bootstrap channel before it
-// exits, so the supervisor records why it went down instead of seeing an unexplained
-// peer-close. Read by ServiceManager in place of the service's "online" report.
-pub const BOOTSTRAP_FAILURE: &[u8] = b"BOOTFAIL";
+// Whether a start that failed can end differently when it is made again: what every
+// `fail_bootstrap` says of its own cause.
+pub use abi::boot_report::FailureClass;
 
 // The capability tags of the CapSet bootstrap handshakes, shared by both ends so the
 // granting side (ServiceManager's bootstrap sequence) and the receiving side (the
@@ -1874,6 +1908,15 @@ impl RoleError {
 		}
 	}
 
+	/// A PEER THAT CLOSED IS THE ONE CAUSE THAT IS NOT IN THE ROLES. Every other refusal is a sender
+	/// that sends the wrong thing, and it sends the same thing the next time.
+	pub const fn class(self) -> FailureClass {
+		match self {
+			RoleError::Missing(_) => FailureClass::Transient,
+			_ => FailureClass::Permanent,
+		}
+	}
+
 	pub const fn reason(self) -> &'static [u8] {
 		match self {
 			RoleError::Missing(_) => b"role never arrived",
@@ -1972,6 +2015,8 @@ fn close_taken(into: &mut [u64], taken: usize) {
 // the set drops, so an unused grant never lingers as an open handle.
 pub struct CapSet {
 	entries: alloc::vec::Vec<(alloc::vec::Vec<u8>, u64)>,
+	// The sender finished the set, rather than closing in the middle of it.
+	complete: bool,
 }
 
 impl CapSet {
@@ -1981,6 +2026,16 @@ impl CapSet {
 		match self.entries.iter().position(|(n, _)| n == name) {
 			Some(i) => self.entries.swap_remove(i).1,
 			None => 0,
+		}
+	}
+
+	// Take a capability the program cannot run without. One missing from a set the sender
+	// finished is not going to be in the next one either; one missing because the sender
+	// went away may be.
+	pub fn require(&mut self, bootstrap: u64, name: &'static [u8]) -> u64 {
+		match self.take(name) {
+			0 => refuse_role(bootstrap, if self.complete { RoleError::NoHandle(name) } else { RoleError::Missing(name) }),
+			handle => handle,
 		}
 	}
 }
@@ -2000,19 +2055,19 @@ impl Drop for CapSet {
 pub fn recv_caps(bootstrap: u64) -> CapSet {
 	let mut entries: alloc::vec::Vec<(alloc::vec::Vec<u8>, u64)> = alloc::vec::Vec::new();
 	let mut buf: [u8; 64] = [0u8; 64];
-	loop {
+	let complete = loop {
 		match recv_blocking(bootstrap, &mut buf) {
 			Received::Message { len, handle } => {
 				let name: &[u8] = &buf[..len];
 				if name == BOOTSTRAP_READY {
-					break;
+					break true;
 				}
 				entries.push((name.to_vec(), handle));
 			}
-			Received::Closed => break,
+			Received::Closed => break false,
 		}
-	}
-	CapSet { entries }
+	};
+	CapSet { entries, complete }
 }
 
 // End a bootstrap capability handshake: the child's recv_caps returns once this
@@ -2021,22 +2076,44 @@ pub fn send_ready(bootstrap: u64) -> bool {
 	send_blocking(bootstrap, BOOTSTRAP_READY, 0)
 }
 
-// Report a failed bootstrap step and terminate: send BOOTSTRAP_FAILURE with the failing
-// step and the reason (rendered as `step: reason`) on the bootstrap channel, then exit.
-// A service calls this in place of a bare exit() when a required capability or archive is
-// missing, so the supervisor logs the reason and folds it into the service's status
-// instead of recording a silent peer-close.
-pub fn fail_bootstrap(bootstrap: u64, step: &[u8], reason: &[u8]) -> ! {
-	let mut buf: [u8; 128] = [0u8; 128];
-	let mut n: usize = 0;
-	let parts: [&[u8]; 5] = [BOOTSTRAP_FAILURE, b" ", step, b": ", reason];
-	for part in parts {
-		let copy: usize = part.len().min(buf.len() - n);
-		buf[n..n + copy].copy_from_slice(&part[..copy]);
-		n += copy;
-	}
-	send_blocking(bootstrap, &buf[..n], 0);
+// Report a failed bootstrap step and terminate: send its class, the step and the reason
+// (see `abi::boot_report`) on the bootstrap channel, then exit. A service calls this in
+// place of a bare exit() when something it needs is missing, so the supervisor knows
+// whether to start it again and what to say instead of recording a silent peer-close.
+pub fn fail_bootstrap(bootstrap: u64, class: FailureClass, step: &[u8], reason: &[u8]) -> ! {
+	let mut buf = [0u8; abi::boot_report::FAILURE_BYTES];
+	let length = abi::boot_report::write_failure(&mut buf, class, step, reason);
+	send_blocking(bootstrap, &buf[..length], 0);
 	exit();
+}
+
+// Refuse the bootstrap over a role: the class, the step and the reason are the error's own.
+pub fn refuse_role(bootstrap: u64, error: RoleError) -> ! {
+	fail_bootstrap(bootstrap, error.class(), error.tag(), error.reason())
+}
+
+// Receive the message a hand-fed bootstrap expects next and return its handle, which is
+// zero where the sender had none to give. A peer that closed and a message that is not
+// this one end the bootstrap, each with its own class.
+pub fn expect_tagged(bootstrap: u64, buf: &mut [u8], tag: &'static [u8]) -> u64 {
+	match recv_blocking(bootstrap, buf) {
+		Received::Message { len, handle } if len >= tag.len() && &buf[..tag.len()] == tag => handle,
+		Received::Message { handle, .. } => {
+			if handle != 0 {
+				close(handle);
+			}
+			refuse_role(bootstrap, RoleError::Unexpected(tag))
+		}
+		Received::Closed => refuse_role(bootstrap, RoleError::Missing(tag)),
+	}
+}
+
+// The same for a capability the program cannot run without.
+pub fn require_tagged(bootstrap: u64, buf: &mut [u8], tag: &'static [u8]) -> u64 {
+	match expect_tagged(bootstrap, buf, tag) {
+		0 => refuse_role(bootstrap, RoleError::NoHandle(tag)),
+		handle => handle,
+	}
 }
 
 // Receive one message and, if its payload begins with `tag` and it carried a
@@ -2074,24 +2151,24 @@ pub fn granted_capability(bootstrap: u64, attached: u64, tag: &[u8], buf: &mut [
 // transferred MemoryObject holding a PKGARCH1 archive - then map the object and
 // return its kept handle plus the mapped archive bytes. The archive stays mapped
 // for the life of the process (these consumers never unmap it), so the slice is
-// handed back with a 'static lifetime. None if the message is not a well-formed
-// PACKAGE or the mapping fails.
+// handed back with a 'static lifetime. An error says whether the same exchange could end
+// differently: a message that is not a well-formed PACKAGE cannot, a sender that closed or
+// a mapping that found no room can.
 //
 // # Safety
 // The returned slice is a view over a mapping, given a `'static` lifetime this function cannot
 // justify: the caller must keep the returned handle for as long as it reads the archive, and must
 // never unmap the object. That is the contract these consumers hold by never unmapping it.
-pub unsafe fn recv_package(channel: u64, buf: &mut [u8]) -> Option<(u64, &'static [u8])> {
-	unsafe {
-		match recv_blocking(channel, buf) {
-			Received::Message { len, handle } if handle != 0 && len >= 7 + 8 && &buf[..7] == b"PACKAGE" => {
-				let length: usize = u64::from_le_bytes([buf[7], buf[8], buf[9], buf[10], buf[11], buf[12], buf[13], buf[14]]) as usize;
-				let base: u64 = map_object(handle)?;
-				let archive: &'static [u8] = core::slice::from_raw_parts(base as *const u8, length);
-				Some((handle, archive))
-			}
-			_ => None,
+pub unsafe fn recv_package(channel: u64, buf: &mut [u8]) -> Result<(u64, &'static [u8]), (FailureClass, &'static [u8])> {
+	match recv_blocking(channel, buf) {
+		Received::Message { len, handle } if handle != 0 && len >= 7 + 8 && &buf[..7] == b"PACKAGE" => {
+			let length: usize = u64::from_le_bytes([buf[7], buf[8], buf[9], buf[10], buf[11], buf[12], buf[13], buf[14]]) as usize;
+			let base: u64 = unsafe { map_object(handle) }.ok_or((FailureClass::Transient, &b"init package could not be mapped"[..]))?;
+			let archive: &'static [u8] = unsafe { core::slice::from_raw_parts(base as *const u8, length) };
+			Ok((handle, archive))
 		}
+		Received::Message { .. } => Err((FailureClass::Permanent, b"init package not delivered")),
+		Received::Closed => Err((FailureClass::Transient, b"the sender closed before the init package")),
 	}
 }
 
@@ -2662,6 +2739,13 @@ pub fn boot_id() -> u64 {
 // what happens to be attached.
 pub fn boot_profile(name: &mut [u8]) -> usize {
 	let written: i64 = unsafe { syscall(SYS_BOOT_PROFILE, name.as_mut_ptr() as u64, name.len() as u64, 0, 0) as i64 };
+	if written > 0 { written as usize } else { 0 }
+}
+
+// The words the harness named for this boot's drill, as many as fit: how many bytes they are, and 0 on any boot but a
+// development build's that was given some.
+pub fn boot_drill(words: &mut [u8]) -> usize {
+	let written: i64 = unsafe { syscall(SYS_BOOT_PROFILE, words.as_mut_ptr() as u64, words.len() as u64, BOOT_PROFILE_DRILL, 0) as i64 };
 	if written > 0 { written as usize } else { 0 }
 }
 
@@ -3640,8 +3724,8 @@ pub fn process_release(thread: u64) -> i64 {
 // Process handle, or a negative error.
 pub fn spawn_in(elf: &[u8], bootstrap: u64, domain: u64) -> i64 {
 	let (process, thread) = match spawn_prepared_in(elf, bootstrap, domain) {
-		Some(pair) => pair,
-		None => return -1,
+		Ok(pair) => pair,
+		Err(refused) => return refused,
 	};
 	let started = process_release(thread);
 	if started < 0 {
@@ -3654,24 +3738,25 @@ pub fn spawn_in(elf: &[u8], bootstrap: u64, domain: u64) -> i64 {
 // Load a static program into a Domain and leave it STOPPED, returning its process and the
 // token that starts it. `spawn_in` is this followed by a release, which keeps the two paths
 // from diverging in how a process is built - the same reason the dynamic loader prepares and
-// lets its caller decide.
-pub fn spawn_prepared_in(elf: &[u8], bootstrap: u64, domain: u64) -> Option<(u64, u64)> {
+// lets its caller decide. A refusal is the kernel's own code, because whether to try again
+// is a question about which step refused and why; the bootstrap is then still the caller's.
+pub fn spawn_prepared_in(elf: &[u8], bootstrap: u64, domain: u64) -> Result<(u64, u64), i64> {
 	let process = process_create(domain);
 	if process < 0 {
-		return None;
+		return Err(process);
 	}
 	let process = process as u64;
 	let entry = process_load_main(process, elf);
 	if entry < 0 {
 		close(process);
-		return None;
+		return Err(entry);
 	}
 	let thread = process_prepare(process, entry as u64, bootstrap);
 	if thread < 0 {
 		close(process);
-		return None;
+		return Err(thread);
 	}
-	Some((process, thread as u64))
+	Ok((process, thread as u64))
 }
 
 // Create a child Domain of the caller's Domain with the given resource caps (memory

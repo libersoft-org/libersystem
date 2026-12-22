@@ -607,13 +607,10 @@ pub enum ProgramRole {
 	Helper,
 }
 
-// What kind of thing a driver binds to, which decides how it is supervised and when it is started.
+// What kind of thing a driver binds to. Where it is staged and when it is started is `stage`'s to say.
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 pub enum DriverLifecycle {
-	// Needed to mount the system volume, so it is staged in `init.pkg` and started before there is
-	// a volume to load anything from.
-	BootCritical,
 	// Owns a bus or controller: it discovers children and stays online with none.
 	Controller,
 	// One PCI function or standalone platform device.
@@ -1937,14 +1934,11 @@ fn validate_program_shape(raw: &RawProgram, name: &Name, destination: &RelativeP
 		if driver.rules.iter().any(|rule| *rule == RawMatchRule::default()) {
 			push_error(errors, format!("{location}.driver.match"), "a rule with no predicates selects EVERY device");
 		}
-		// A BOOT-CRITICAL DRIVER MUST BE IN `init.pkg`, which is the self-hosting cycle stated as a
-		// rule rather than checked by one special case: a driver needed to reach the system volume
-		// cannot be loaded from the system volume.
-		if driver.lifecycle == DriverLifecycle::BootCritical && raw.stage != Stage::Pinned {
-			push_error(errors, format!("{location}.driver.lifecycle"), "a boot-critical driver is needed to mount the system volume, so it cannot be staged on it - pin it into init.pkg");
-		}
-		if driver.lifecycle != DriverLifecycle::BootCritical && raw.stage == Stage::Pinned {
-			push_error(errors, format!("{location}.stage"), "only a boot-critical driver belongs in init.pkg; everything else loads from the system volume");
+		// A PINNED DRIVER PROVIDES `block`. Providing a disk the system volume may be on is the only reason
+		// to bind before there is a volume to load from, and everything in `init.pkg` is read on every
+		// boot. A block provider on the volume stays allowed: that is a disk the system does not boot from.
+		if raw.stage == Stage::Pinned && !driver.provides.iter().any(|provided| provided.kind == ProviderKindName::Block) {
+			push_error(errors, format!("{location}.stage"), "only a driver that provides `block` belongs in init.pkg; everything else loads from the system volume");
 		}
 		// THE KEYS HAVE RELATIONS, AND A CLOSED SET IS NOT A COHERENT ONE.
 		//

@@ -1435,7 +1435,7 @@ pub extern "C" fn __user_main(bootstrap: u64) -> ! {
 	// 1. the serve channel clients reach us on, and the raw pointer-event channels the
 	//    pointer drivers feed us ("INPUT" = the virtio pointer, "INPUT2" = the xhci
 	//    driver's USB pointer; a handle is 0 when that source is absent).
-	let service: u64 = recv_tagged(bootstrap, &mut buf, b"SERVE").unwrap_or_else(|| fail_bootstrap(bootstrap, b"serve", b"missing serve channel"));
+	let service: u64 = require_tagged(bootstrap, &mut buf, b"SERVE");
 	// ConsoleService's pointer sink: we forward every raw event to it so it can drive
 	// selection, scrollback, and mouse reports (handle 0 = no console this boot).
 	let forward: u64 = match recv_blocking(bootstrap, &mut buf) {

@@ -412,11 +412,11 @@ fn receive_mode(bootstrap: u64) -> wl::BootMode {
 		close(handle);
 	}
 	if len < tag.len() || &buf[..tag.len()] != tag {
-		fail_bootstrap(bootstrap, tag, b"the mode payload did not arrive where the plan puts it");
+		fail_bootstrap(bootstrap, FailureClass::Permanent, tag, b"the mode payload did not arrive where the plan puts it");
 	}
 	match wl::BootMode::from_payload(&buf[tag.len()..len]) {
 		Some(mode) => mode,
-		None => fail_bootstrap(bootstrap, tag, b"a mode payload with no mode - the policy's default cannot be chosen"),
+		None => fail_bootstrap(bootstrap, FailureClass::Permanent, tag, b"a mode payload with no mode - the policy's default cannot be chosen"),
 	}
 }
 
@@ -426,7 +426,7 @@ pub extern "C" fn __user_main(bootstrap: u64) -> ! {
 	// mode's bytes - the last two ServiceManager's own to fill.
 	let mut roles: [u64; PLANNED_ROLES] = [0; PLANNED_ROLES];
 	if let Err(error) = receive_roles(bootstrap, &BOOTSTRAP_ROLES[..PLANNED_ROLES], &mut roles) {
-		fail_bootstrap(bootstrap, error.tag(), error.reason());
+		refuse_role(bootstrap, error);
 	}
 	let (catalogue, config_client, liveness) = (roles[0], roles[1], roles[2]);
 	let mode = receive_mode(bootstrap);

@@ -32,11 +32,19 @@ mod proto { pub mod system {
 const MAX_CATALOGUE_CLIENTS: usize = 8;
 const MAX_SUBSCRIBERS: usize = MAX_CATALOGUE_CLIENTS;
 const CONNECT_OP: u16 = 0xff00;
+// A FULL TABLE AS THE PROGRAM SIZES ITS REPLY FOR ONE, with names of this length.
+const NAME: usize = 31;
+const TABLE: usize = 128;
+mod restarts { pub const SNAPSHOT_BYTES: usize = service_logic::binding_rows::reply_bytes(super::TABLE, super::NAME); }
+fn longest_row() -> proto::system::BindingRecord {
+    use service_logic::{binding_rows::MAY_HOLD_THE_VOLUME, restart_policy::RECORD_BYTES};
+    proto::system::BindingRecord { index: 1, bus: 1, dev: 1, func: 1, generation: 1, state: proto::system::BindingState::Backoff, cause: proto::system::FailureCause::None, attempts: 1, artifact: "n".repeat(NAME), rule: 1, providers: 1, resources: 1, platform: Some(1), memory_used: 1, memory_peak: 1, dma_used: 1, policy: "p".repeat(RECORD_BYTES), exemption: MAY_HOLD_THE_VOLUME.into(), spent: 1, due_ms: Some(1) }
+}
 const HEARTBEAT_OP: u16 = 0xff01;
 #[derive(Default)]
 struct Runtime {
     next: u64, live: HashSet<u64>, peers: HashMap<u64, u64>, closed: Vec<u64>,
-    request: Vec<u8>, delivered: Vec<u64>, fail_reply: bool, connected: Vec<(u16, u64)>,
+    request: Vec<u8>, delivered: Vec<u64>, replied: usize, rows: usize, fail_reply: bool, connected: Vec<(u16, u64)>,
 }
 thread_local! { static RT: RefCell<Runtime> = RefCell::new(Runtime::default()); }
 fn print(_: &[u8]) {}
@@ -52,8 +60,9 @@ fn close(handle: u64) { RT.with_borrow_mut(|rt| {
 fn send_blocking(handle: u64, bytes: &[u8], transfer: u64) -> bool {
     send_caps_blocking(handle, bytes, if transfer == 0 { &[] } else { std::slice::from_ref(&transfer) })
 }
-fn send_caps_blocking(_: u64, _: &[u8], handles: &[u64]) -> bool { RT.with_borrow_mut(|rt| {
+fn send_caps_blocking(_: u64, bytes: &[u8], handles: &[u64]) -> bool { RT.with_borrow_mut(|rt| {
     if rt.fail_reply { return false; }
+    rt.replied += bytes.len();
     for handle in handles { assert!(rt.live.remove(handle)); rt.delivered.push(*handle); }
     true
 }) }
@@ -97,7 +106,7 @@ struct Node { id: BindingId, binding: Option<Binding>, declared: &'static Entry 
 impl Node { fn entry(&self) -> Option<&'static Entry> { Some(self.declared) } }
 struct CatalogueView<'a> { catalogue: &'a mut Catalogue, nodes: &'a [Node], scope: Scope }
 impl Service for CatalogueView<'_> {
-    fn bindings(&mut self) -> Vec<proto::system::BindingRecord> { vec![] }
+    fn bindings(&mut self) -> Vec<proto::system::BindingRecord> { vec![longest_row(); RT.with_borrow(|rt| rt.rows)] }
     fn subscribe(&mut self, _: proto::system::ProviderKind) -> Vec<proto::system::ProviderInfo> { vec![] }
     OPEN_METHOD
 }
@@ -125,6 +134,18 @@ fn serve(catalogue: &mut Catalogue, nodes: &[Node], clients: &mut CatalogueClien
 fn refund_departure(catalogue: &mut Catalogue, id: BindingId, token: u16, client: u64) {
     assert!(RT.with_borrow(|rt| rt.closed.contains(&client)), "the driver can observe departure only after the manager closes the undelivered client");
     catalogue.disconnected(id, token);
+}
+#[test]
+fn a_binding_snapshot_is_answered_whole_or_its_reader_is_let_go() {
+    for (rows, answered) in [(0, true), (TABLE, true), (TABLE + 1, false)] {
+        let mut request = proto::system::provider_catalogue::OP_BINDINGS.to_le_bytes().to_vec();
+        request.extend_from_slice(&7u32.to_le_bytes());
+        RT.with_borrow_mut(|rt| *rt = Runtime { request, rows, ..Runtime::default() });
+        let kept = serve_catalogue_once(1, false, Scope::inventory(), &mut CatalogueClients::new(), &mut Catalogue::new(), &[], &mut [0; 512]);
+        assert_eq!(kept, answered, "a snapshot nobody can be sent lets its reader go, and any other keeps it");
+        let length = service_logic::binding_rows::reply_bytes(rows, NAME);
+        assert_eq!(RT.with_borrow(|rt| rt.replied), if answered { length } else { 0 }, "every row is in the answer");
+    }
 }
 #[test]
 fn failed_offered_and_minted_replies_return_the_concurrent_allowance() {
@@ -308,6 +329,8 @@ def main() -> None:
     # longer carries. A mutation that matches nothing is a defect this gate claims to reject and
     # does not, so the locators are the source as it stands rather than as it once was.
     mutations = {
+        "a snapshot cut to a page": program.replace("if snapshot { restarts::SNAPSHOT_BYTES } else { 4096 }", "4096"),
+        "an unanswered snapshot keeps its reader": program.replace("if snapshot && written.is_none() {", "if false {"),
         "unclosed factory reply": program.replace("for &handle in reply_handles.as_slice() {\n\t\tclose(handle);", "for &handle in reply_handles.as_slice() {"),
         "unretired root connection": program.replace("clients.retire(clients.count - 1);", ""),
         "duplicate handshake token": program.replace(" || self.tokens[..self.count].contains(&token)", ""),
@@ -324,9 +347,9 @@ def main() -> None:
         command = ["cargo", "test", "--offline", "--quiet", "--manifest-path", str(path / "Cargo.toml"), "--lib"]
         (path / "tests.rs").write_text(program)
         result = subprocess.run(command, cwd=ROOT, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-        if result.returncode or "8 passed" not in result.stdout:
+        if result.returncode or "9 passed" not in result.stdout:
             raise SystemExit(result.stdout)
-        print("provider-catalogue: 8 production delivery and publication regressions passed")
+        print("provider-catalogue: 9 production delivery and publication regressions passed")
         for name, mutant in mutations.items():
             if mutant == program:
                 raise ValueError(f"{name}: mutation did not change code")

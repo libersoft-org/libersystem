@@ -18,8 +18,15 @@ extern crate alloc;
 use abi::*;
 use driver_binding::{BindingId, BindingRecord as ActualBindingRecord, BindingState, BindingQueue, FailureCause, Heartbeat};
 use std::{cell::RefCell, collections::VecDeque};
-const MAX_AUTOMATIC_ATTEMPTS:u32=3;
-const BACKOFF_TICKS:[u64;2]=[10,20];
+// HOW OFTEN AND HOW SOON is the program's own module, compiled whole.
+mod restarts { RESTARTS }
+#[path = "DEVICE_REPLY"] mod device_reply;
+use restarts::{Further, Retries};
+const TICKS_PER_SECOND:u64=100;
+const CLAIM_RECHECK_TICKS:u64=10;
+const MAX_NODES_IN_FLIGHT:usize=128;
+fn say_line(parts:&[&[u8]]) { for part in parts { print(part); } }
+fn driver_text(name:&[u8])->Vec<u8> {name.to_vec()}
 const STATE_DRIVER_MISSING:u8=1;
 #[derive(Default)] struct Runtime {
     snapshots:VecDeque<Option<DeviceClaimSnapshot>>, errno:i64, claims:usize,
@@ -50,6 +57,9 @@ fn print(bytes:&[u8]) { RT.with_borrow_mut(|rt|rt.logs.extend_from_slice(bytes))
 fn print_driver_name(bytes:&[u8]) { print(bytes); }
 fn signal(handle:u64,_:u64) { RT.with_borrow_mut(|rt|rt.effects.push(("kill",handle))); }
 fn close(handle:u64) { RT.with_borrow_mut(|rt|rt.effects.push(("close",handle))); }
+// Everything here is confirmed as it is released: nothing is left on a handle to be looked for.
+fn poll_ready(_:u64)->bool { false }
+fn settled_claim(_:u64)->Option<u32> { None }
 fn device_release(handle:u64)->i64 { RT.with_borrow_mut(|rt|rt.effects.push(("release",handle))); CLAIM_STATE_FREE as i64 }
 fn domain_kill(handle:u64) { RT.with_borrow_mut(|rt|rt.effects.push(("domain",handle))); }
 fn device_claim_snapshot(_:u64,_:u64)->Option<DeviceClaimSnapshot> {
@@ -61,10 +71,11 @@ fn device_claim(_:u64,_:u64,_:&[u8])->Result<ClaimGrant,i64> { RT.with_borrow_mu
 }) }
 struct Offers;
 impl Offers { fn new()->Self {Self} fn close_all(&mut self) {} }
-struct Entry { name:&'static [u8], artifact:&'static [u8], boot_critical:bool }
-static ENTRY:Entry=Entry { name:b"fixture", artifact:b"fixture", boot_critical:false };
+struct Entry { name:&'static [u8], artifact:&'static [u8], bootstrap:bool }
+static ENTRY:Entry=Entry { name:b"fixture", artifact:b"fixture", bootstrap:false };
+const DRIVER_REGISTRY:[Entry;1]=[Entry { name:b"fixture", artifact:b"fixture", bootstrap:false }];
 struct Incident { opened:bool,deadline:u64,teardown_reserve:u64 }
-impl Incident { fn open()->Self { Self {opened:true,deadline:1000,teardown_reserve:100} }
+impl Incident { fn open(_:driver_binding::Chain)->Self { Self {opened:true,deadline:1000,teardown_reserve:100} }
     fn allows_backoff(&self,delay:u64)->bool {clock()+delay<self.deadline.saturating_sub(self.teardown_reserve)} }
 #[derive(Clone,Copy)] struct Diagnostic;
 fn capture(_:&Node,_:FailureCause)->Diagnostic { Diagnostic }
@@ -72,7 +83,6 @@ fn report_incident(_:&[u8],_:&Diagnostic) {}
 struct Catalogue;
 impl Catalogue { fn retire_binding(&mut self,_:BindingId) {} }
 fn gate_on_requirements(_:&mut Node,_:&'static Entry,_:&Catalogue)->bool {true}
-fn back_off_until(_:&Incident,_:u32)->u64 {panic!("quarantine cannot back off")}
 static IMAGE:[u8;1]=[0];
 fn read_driver(_:u64,_:&[u8])->Option<(u64,u64,usize)> { Some((77,IMAGE.as_ptr() as u64,1)) }
 fn unmap_object(handle:u64) { RT.with_borrow_mut(|rt|rt.effects.push(("unmap",handle))); }
@@ -95,10 +105,10 @@ struct Syscalls;
 PRODUCTION_FUNCTIONS
 // Only the claim stage is under test: keep its actual pre-observation, admission, match and
 // successful ownership statements. ELF parsing and later channel/spawn effects are outside it.
-unsafe fn begin_bind(node:&mut Node,info:&DeviceInfo,elf:&[u8],driver_name:&[u8],key_producer:u64,power:u64,console_input:u64,device_privilege:u64,_children:Option<(&mut Catalogue,&[Publisher])>)->BindStart {
+fn open_bind(node:&mut Node,info:&DeviceInfo,elf:&[u8],driver_name:&[u8],key_producer:u64,power:u64,console_input:u64,device_privilege:u64,_children:Option<(&mut Catalogue,&[Publisher])>)->BindStart {
     unsafe {
         let teardown_deadline=1000;
-        let attempts_left=!node.retry_once && may_try_again(&node.incident,node.attempt);
+        let further=node.further(node.failures(clock()).saturating_add(1),clock());
         CLAIM_STAGE
         RT.with_borrow_mut(|rt|rt.granted=Some(txn.held));
         BindStart::Opened
@@ -117,10 +127,15 @@ fn snapshot(state:u32)->DeviceClaimSnapshot {
         mmio_windows:charged,irq_vectors:2*charged,iommu_grants:3*charged,iommu_quarantined:charged,iommu_faults:0,
     }
 }
+'''
+
+TESTS = r'''
 fn setup(pre:Option<u32>,post:Option<u32>,errno:i64,prior:u32,manual:bool,count:usize)->Node {
     RT.with_borrow_mut(|rt|*rt=Runtime { snapshots:VecDeque::from([pre.map(snapshot),post.map(snapshot)]),errno,..Runtime::default() });
     let mut node=Node::new(0,&DeviceInfo::default(),vec![&ENTRY;count]);
-    node.incident=Incident::open(); node.attempt=prior;node.retry_once=manual;node.retry_pending=manual;
+    node.incident=Incident::open(driver_binding::Chain::BringUp);
+    for _ in 0..prior {node.retries.streak.charge();}
+    node.retry_once=manual;node.retry_pending=manual;
     node
 }
 fn start(node:&mut Node,standing:bool) {
@@ -136,7 +151,7 @@ fn quarantine_after_refusal_is_terminal_across_callers_and_budgets() {
         assert!(node.record.failure==Some(FailureCause::TeardownUnconfirmed));
         assert_eq!((node.id.generation,node.record.generation),(9,9),"adopt actual attempted generation");
         assert_eq!(node.granted_resources,6);
-        assert_eq!((node.attempt,node.record.attempts),(prior,0),"refund only this unclaimed reservation");
+        assert_eq!((node.spent(10),node.record.attempts),(prior,0),"refund only this unclaimed reservation");
         assert_eq!(node.retry_pending,manual);
         assert!(node.teardown.is_some(),"caller must defer candidate progression until settlement");
         assert!(matches!(unsafe {settle_node(&mut node,&mut Catalogue)},Step::Done),"quarantine must stop candidate progression");
@@ -144,7 +159,7 @@ fn quarantine_after_refusal_is_terminal_across_callers_and_budgets() {
         assert!(unsafe {resolve_teardown(&mut node,b"fixture",10)}.is_none());
         assert!(matches!(unsafe {settle_node(&mut node,&mut Catalogue)},Step::Waiting));
         assert_eq!(node.candidate,0);
-        assert_eq!(decide_policy(&node,proto::system::PolicyVerb::Retry,"").outcome,proto::system::PolicyOutcome::Quarantined,"operator cannot retry quarantine");
+        assert_eq!(decide_policy(&node,proto::system::PolicyVerb::Retry,"",false).outcome,proto::system::PolicyOutcome::Quarantined,"operator cannot retry quarantine");
         RT.with_borrow(|rt| {
             assert_eq!(rt.claims,1);
             assert!(rt.transitions.iter().all(|(from,_,_)|*from!=BindingState::Quarantined),"quarantine must not attempt another transition");
@@ -160,7 +175,7 @@ fn preexisting_quarantine_and_non_unsupported_error_adopt_the_same_snapshot() {
         start(&mut node,false);
         assert!(matches!(unsafe {settle_node(&mut node,&mut Catalogue)},Step::Done));
         assert!(node.record.state==BindingState::Quarantined);
-        assert_eq!((node.attempt,node.id.generation,node.record.generation),(2,9,9));
+        assert_eq!((node.spent(10),node.id.generation,node.record.generation),(2,9,9));
         RT.with_borrow(|rt|assert_eq!(rt.claims,claims));
     }
 }
@@ -171,7 +186,7 @@ fn ordinary_refusals_stay_distinct_and_do_not_invent_quarantine() {
             let mut node=setup(Some(CLAIM_STATE_FREE),post,errno,1,false,1);start(&mut node,false);
             assert!(matches!(unsafe {settle_node(&mut node,&mut Catalogue)},Step::NextCandidate));
             assert!(node.record.state==BindingState::Failed && node.record.failure==Some(cause));
-            assert_eq!(node.attempt,1);
+            assert_eq!(node.spent(10),1);
         }
     }
 }
@@ -179,39 +194,94 @@ fn ordinary_refusals_stay_distinct_and_do_not_invent_quarantine() {
 fn releasing_claim_is_parked_and_a_successful_grant_is_owned() {
     let mut node=setup(Some(CLAIM_STATE_RELEASING),None,ERR_UNSUPPORTED,1,false,2);start(&mut node,true);
     assert!(node.record.state==BindingState::Backoff && node.waiting_for_claim);
-    assert!(node.teardown.is_none());assert_eq!(node.candidate,0);assert_eq!(node.attempt,1);
+    assert!(node.teardown.is_none());assert_eq!(node.candidate,0);assert_eq!(node.spent(10),1);
     RT.with_borrow(|rt|assert_eq!(rt.claims,0));
     let mut node=setup(None,None,0,1,false,1);start(&mut node,false);
     assert!(node.record.state==BindingState::Binding && node.teardown.is_none());
-    assert_eq!((node.attempt,node.record.attempts,node.record.generation),(2,1,9));
+    assert_eq!((node.spent(10),node.record.attempts,node.record.generation),(2,1,9));
     RT.with_borrow(|rt| {let held=rt.granted.as_ref().unwrap();assert_eq!(held.claim,21);assert_eq!(held.resources(),&[(driver_protocol::ResourceKind::Device as u16,20)]);assert_eq!(rt.snapshots.len(),1);});
+}
+// A DEVICE A SLEEP TOOK, with every attempt of its policy spent: the claim is what uses the sleep's one bind up, and
+// nothing before it does.
+fn lost(pre:Option<u32>,errno:i64)->Node {
+    let mut node=setup(pre,Some(CLAIM_STATE_FREE),errno,3,false,1);
+    node.retries.lost_at=Some(5);
+    node
+}
+#[test]
+fn a_sleeps_rebind_is_admitted_beside_the_count_and_used_up_by_the_claim() {
+    let mut node=lost(None,0);
+    assert!(node.further(1,10)!=Further::No,"the grant is there until it is claimed");
+    start(&mut node,false);
+    assert!(node.record.state==BindingState::Binding);
+    assert_eq!((node.spent(10),node.record.attempts),(3,1),"a sleep's bind is charged to nobody");
+    assert!(node.retries.lost_at.is_none() && node.allowance(10).is_none(),"there is one of it");
+    assert!(node.further(1,10)==Further::No,"what follows its failure is what the policy has left");
+}
+#[test]
+fn a_rebind_that_claimed_nothing_keeps_the_grant_and_the_count() {
+    // Somebody else is still giving the device back: nothing is claimed, and the grant waits with the node.
+    let mut node=lost(Some(CLAIM_STATE_RELEASING),0);start(&mut node,true);
+    assert!(node.record.state==BindingState::Backoff && node.waiting_for_claim);
+    assert!(node.retries.lost_at==Some(5),"a parked bind keeps the grant");
+    assert_eq!((node.spent(10),node.record.attempts),(3,0));
+    // And a claim that was refused gives back nothing it did not take.
+    let mut node=lost(Some(CLAIM_STATE_FREE),ERR_UNSUPPORTED);start(&mut node,false);
+    assert_eq!((node.spent(10),node.record.attempts),(3,0),"a refused claim of a sleep's bind gives back no charge");
+    assert!(node.retries.lost_at==Some(5));
+    RT.with_borrow(|rt|assert_eq!(rt.claims,1));
+}
+#[test]
+fn after_a_free_rebind_the_next_retry_is_charged() {
+    let mut node=setup(None,None,0,0,false,1);node.retries.lost_at=Some(5);
+    start(&mut node,false);
+    assert_eq!((node.spent(10),node.record.attempts),(0,1));
+    // What ran it failed, and the bind that follows is the policy's.
+    assert!(node.record.move_to(BindingState::Stopping,Some(FailureCause::DriverExited)) && node.record.move_to(BindingState::Backoff,Some(FailureCause::DriverExited)));
+    RT.with_borrow_mut(|rt|rt.snapshots=VecDeque::from([None]));
+    start(&mut node,false);
+    assert_eq!((node.spent(10),node.record.attempts),(1,2),"the retry after a sleep's bind is charged");
+}
+#[test]
+fn a_bind_the_chain_has_no_time_for_is_carried_and_not_charged() {
+    for grant in [None,Some(5)] {
+        let mut node=setup(None,None,0,1,false,1);node.retries.lost_at=grant;node.incident.deadline=105;
+        start(&mut node,false);
+        assert!(node.record.state==BindingState::Backoff && node.retries.carried && !node.incident.opened,"no time is not no attempt");
+        assert_eq!((node.spent(10),node.record.attempts),(1,0));
+        assert!(node.retries.lost_at==grant && node.retry_due()!=0 && node.retry_due_in_this_pass()==0);
+        RT.with_borrow(|rt|assert_eq!(rt.claims,0));
+    }
 }
 '''
 
 
-def fixture(source):
+def fixture(source, support=FIXTURE, tests=TESTS, more_functions=(), more_methods=()):
+    source, module = progress.split_source(source)
     types = ['struct Node {', 'struct Binding {', 'struct Attempt {', 'struct Teardown {', 'enum ClaimReadiness {', 'enum BindStart {', 'enum Step {', 'struct PolicyDecision {', 'enum PolicySlot {']
     # THE ANCHORS LOST THEIR `unsafe` WITH THE SOURCE (P02M0178 removed propagated unsafe from the
     # runtime wrappers), and the two guards below lost a tab with the block that wrapped them. What
     # each names is unchanged. `start_candidate` is still unsafe and still spelled that way.
     # `resolve_teardown` SAYS HOW MUCH OF ITS CHAIN'S WINDOW IS LEFT when it restarts a driver, in the program's own
     # `decimal` - taken with it, so the line the fixture prints is the one the program prints.
-    functions = ['impl driver_binding::Closes for Syscalls', 'fn give_up_retryable(', 'fn give_up_with_budget(', 'fn resolve_teardown(', 'fn decimal(', 'fn observe_claim(', 'fn observe_claim_snapshot(', 'fn bind_start_of(', 'fn may_try_again(', 'unsafe fn start_candidate(', 'fn decide_policy(']
-    methods = ['fn new(index: u64, info:', 'fn has_bind_allowance(', 'fn admit_bind_attempt(', 'fn refund_unclaimed_attempt(', 'fn claim_admitted(']
-    begin = source.index('let mut txn = Attempt::new();', source.index('fn begin_bind('))
+    functions = ['impl driver_binding::Closes for Syscalls', 'fn give_up_retryable(', 'fn give_up_with_budget(', 'fn resolve_teardown(', 'fn decimal(', 'fn observe_claim(', 'fn observe_claim_snapshot(', 'fn bind_start_of(', 'fn begin_bind(', 'fn spend_candidate(', 'fn retry_or_quarantine(', 'unsafe fn start_candidate(', 'fn decide_policy(', *more_functions]
+    methods = ['fn new(index: u64, info:', 'fn keep_incident(', 'fn protected(', 'fn driver_name(', 'fn entry(&self)', *more_methods]
+    begin = source.index('let mut txn = Attempt::new();', source.index('fn open_bind('))
     end = source.index('let (dm_side, driver_side):', begin)
     advance = item(source, 'fn advance(')
     settlement = item(advance, 'if node.teardown.is_some() {')
-    return (FIXTURE.replace('PRODUCTION_TYPES', '\n'.join(item(source, name) for name in types))
-            .replace('NODE_METHODS', '\n'.join(item(source, name) for name in methods))
+    # What a binding was asked, which every node carries: its derives stand outside the braces `item` cuts at.
+    exchange = '#[derive(Clone, Copy, Default)]\n' + item(source, 'struct Exchange {') + '\n'
+    return ((support + tests).replace('RESTARTS', module).replace('DEVICE_REPLY"', str(ROOT / 'src/user/services/core/src/device_reply.rs') + '"').replace('PRODUCTION_TYPES', exchange + '\n'.join(item(source, name) for name in types))
+            .replace('NODE_METHODS', '\n'.join(item(source, name) for name in dict.fromkeys(methods)))
             .replace('BEGIN_TEARDOWN', item(source, 'fn begin_teardown(&mut self'))
-            .replace('PRODUCTION_FUNCTIONS', '\n'.join(item(source, name) for name in functions))
+            .replace('PRODUCTION_FUNCTIONS', '\n'.join(item(source, name) for name in dict.fromkeys(functions)))
             .replace('CLAIM_STAGE', source[begin:end])
             .replace('SETTLEMENT', settlement))
 
 
 def main():
-    source = (ROOT / 'src/user/services/core/src/device_manager.rs').read_text()
+    source = progress.production()
     variants = [('production', source, None)]
     old = 'Some(snapshot) if snapshot.state == CLAIM_STATE_QUARANTINED => {'
     assert source.count(old) == 1
@@ -224,22 +294,41 @@ def main():
     generation = '\t\t\tnode.record.generation = snapshot.generation;\n\t\t\tnode.id = node.id.rebound(snapshot.generation);'
     assert source.count(generation) == 1
     variants.append(('lost attempted generation', source.replace(generation, '', 1), 'adopt actual attempted generation'))
-    with tempfile.TemporaryDirectory(prefix='liber-claim-result-') as directory:
+    charge = '\t\tif admitted == Admission::Automatic {\n\t\t\tself.retries.streak.charge();\n\t\t}'
+    assert source.count(charge) == 1
+    variants.append(("a sleep's rebind is charged", source.replace(charge, '\t\tself.retries.streak.charge();', 1), "a sleep's bind is charged to nobody"))
+    refund = '\t\tif admitted == Admission::Automatic {\n\t\t\tself.retries.streak.refund();\n\t\t}'
+    assert source.count(refund) == 1
+    variants.append(("a refused claim of a sleep's rebind refunds a charge nobody made", source.replace(refund, '\t\tself.retries.streak.refund();', 1), "a refused claim of a sleep's bind gives back no charge"))
+    variants.append(('a refused claim is not refunded', source.replace(refund, '', 1), 'refund only this unclaimed reservation'))
+    used = '\t\tself.retries.lost_at = None;\n\t\tself.record.attempts'
+    assert source.count(used) == 1
+    variants.append(("a sleep's rebind is not used up by its claim", source.replace(used, '\t\tself.record.attempts', 1), 'there is one of it'))
+    timed = '\t\tif node.allowance(clock()).is_some() {\n\t\t\tnode.record.move_to(BindingState::Backoff, None);'
+    assert source.count(timed) == 1
+    variants.append(('a chain without the time ends the device', source.replace(timed, '\t\tif false {\n\t\t\tnode.record.move_to(BindingState::Backoff, None);', 1), 'no time is not no attempt'))
+    run('device-claim-result', [(label, fixture(variant), assertion) for label, variant, assertion in variants])
+
+
+def run(name, variants, crates=()):
+    """Each variant's tests: the production one passes, and every other fails at the assertion it names. `crates` are what
+    its fixture needs beside the three every one does."""
+    with tempfile.TemporaryDirectory(prefix=f'liber-{name}-') as directory:
         path = Path(directory)
         (path / 'src').mkdir()
-        manifest = '[package]\nname="claim-result-check"\nversion="0.0.0"\nedition="2024"\n[dependencies]\n'
-        for name, location in [('driver-binding','src/user/libs/driver/binding'),('driver-protocol','src/user/libs/driver/protocol'),('abi','src/abi')]:
-            manifest += f'{name}={{path="{ROOT / location}"}}\n'
+        manifest = f'[package]\nname="{name}"\nversion="0.0.0"\nedition="2024"\n[features]\ndevelopment=[]\n[dependencies]\n'
+        for crate, location in [('driver-binding','src/user/libs/driver/binding'),('driver-protocol','src/user/libs/driver/protocol'),('service-logic','src/user/services/logic'),('abi','src/abi'),*crates]:
+            manifest += f'{crate}={{path="{ROOT / location}"}}\n'
         (path / 'Cargo.toml').write_text(manifest)
         env = {**os.environ, 'CARGO_TARGET_DIR': str(path / 'target')}
-        for label, variant, assertion in variants:
-            (path / 'src/lib.rs').write_text(fixture(variant))
+        for label, body, assertion in variants:
+            (path / 'src/lib.rs').write_text(body)
             result = subprocess.run(['cargo','test','--offline','--quiet','--manifest-path',str(path/'Cargo.toml')],env=env,text=True,stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
             if assertion is None:
                 if result.returncode != 0: raise SystemExit(result.stdout)
             elif result.returncode == 0 or assertion not in result.stdout or 'panicked at' not in result.stdout:
                 raise SystemExit(f'{label}: expected named assertion, not build failure\n{result.stdout}')
-            print(f'device-claim-result: {label} {"passed" if assertion is None else "rejected"}')
+            print(f'{name}: {label} {"passed" if assertion is None else "rejected"}')
 
 
 if __name__ == '__main__':

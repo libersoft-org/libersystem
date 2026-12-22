@@ -201,36 +201,33 @@ fn a_disable_uses_the_teardown_wherever_there_is_one_to_use() {
 
 #[test]
 fn an_operators_one_attempt_is_not_turned_back_into_the_automatic_budget() {
-	use crate::budget_after_nothing_ran;
-	// A GRANTED RETRY IS `MAX - 1` WITH A FLAG, so any code that "resets the counter because nothing
-	// ran" hands the operator the whole budget the grant exists to withhold. Three places reach this
-	// - a missing artifact, a candidate that could not be started, and a parked node whose
-	// requirement has arrived - and the third was doing the reset unconditionally.
-	assert_eq!(budget_after_nothing_ran(false, 2), 2, "a missing candidate preserves the automatic attempts already spent");
-	assert_eq!(budget_after_nothing_ran(true, 2), 2, "with one, the counter it was set to is kept");
-	assert_eq!(budget_after_nothing_ran(true, 0), 0, "and it is the counter that is kept, not a floor");
+	use crate::{Admission, admission};
+	// WHILE THE OPERATOR'S CHAIN RUNS, WHAT THE POLICY HAS LEFT IS NOT ASKED ABOUT, in either direction: the grant is
+	// there with every automatic attempt spent, and once it is claimed nothing follows it however many are left.
+	for within_limit in [false, true] {
+		assert_eq!(admission(Some(true), false, within_limit), Some(Admission::Operator));
+		assert_eq!(admission(Some(false), false, within_limit), None, "the operator's one attempt is claimed, and there is no second");
+	}
+	assert_eq!(admission(None, false, true), Some(Admission::Automatic));
+	assert_eq!(admission(None, false, false), None);
 }
 
 #[test]
 fn a_device_lost_to_a_sleep_is_bound_again_however_many_sleeps_the_boot_has() {
-	use crate::{admit_attempt, budget_for_a_sleep_rebind};
-	// THE BOOT'S THREE ATTEMPTS ALL SPENT on its bring-up, then ten sleeps that each lose the device: every rebind is
-	// admitted, and the count stays where the bring-up left it.
-	let mut spent = 3;
+	use crate::{Admission, admission, admit_attempt};
+	// EVERY ATTEMPT THE POLICY ALLOWS IS SPENT, then ten sleeps that each lose the device: every rebind is admitted, on an
+	// account of its own.
 	for sleep in 0..10 {
-		spent = budget_for_a_sleep_rebind(false, spent);
-		assert!(admit_attempt(&mut spent, 3, 100, 0, 0), "sleep {sleep}'s rebind was refused");
-		assert_eq!(spent, 3, "sleep {sleep}'s rebind spent the budget");
+		assert_eq!(admit_attempt(admission(None, true, false), 100, 0, 0), Some(Admission::FreeRebind), "sleep {sleep}'s rebind was refused");
 	}
-	// A REBIND THAT THEN FAILS spends like any attempt: nothing is left after it.
-	assert!(!admit_attempt(&mut spent, 3, 100, 0, 0), "an attempt after the rebind is charged");
-	// One spent at bring-up: after the sleep's rebind it is still one, not two.
-	let mut spent = budget_for_a_sleep_rebind(false, 1);
-	assert!(admit_attempt(&mut spent, 3, 100, 0, 0));
-	assert_eq!(spent, 1);
-	// AN OPERATOR'S ONE ATTEMPT is not the automatic budget, and is left as it is; and nothing goes below zero.
-	assert_eq!(budget_for_a_sleep_rebind(true, 2), 2);
-	assert_eq!(budget_for_a_sleep_rebind(false, 0), 0);
+	// NOR IS IT CHARGED WHERE THE POLICY WOULD HAVE ALLOWED ONE.
+	assert_eq!(admission(None, true, true), Some(Admission::FreeRebind));
+	// A REBIND THAT THEN FAILS is over: what follows it is the policy's to allow.
+	assert_eq!(admission(None, false, false), None, "an attempt after the rebind is charged");
+	// ONLY THE COUNT IS PASSED OVER. A chain with no time left for a bind has none left for this one either.
+	assert_eq!(admit_attempt(admission(None, true, false), 250, 300, 50), None, "a free rebind cannot spend the teardown reserve");
+	// AN OPERATOR'S ONE ATTEMPT is neither.
+	assert_eq!(admission(Some(true), true, false), Some(Admission::Operator));
 }
 
 #[test]
@@ -396,12 +393,15 @@ fn a_full_queue_refuses_the_newest_rather_than_forgetting_its_oldest() {
 	// is a different story from an exit after it, and the story is the whole reason to keep them
 	// in order.
 	let mut queue = BindingQueue::new();
-	for _ in 0..MAX_NODE_EVENTS {
+	for taken in 0..MAX_NODE_EVENTS {
+		assert_eq!(queue.room(), MAX_NODE_EVENTS - taken, "what is left is known before a frame is taken for it");
 		assert!(queue.push(BindingEvent::Offered { generation: 1 }));
 	}
+	assert_eq!(queue.room(), 0);
 	assert!(!queue.push(BindingEvent::Ready { generation: 1 }), "past the bound is a refusal");
 	assert!(queue.len() == MAX_NODE_EVENTS);
 	assert!(queue.pop(1) == Some(BindingEvent::Offered { generation: 1 }), "and the oldest is still the oldest");
+	assert_eq!(queue.room(), 1);
 }
 
 #[test]
@@ -942,8 +942,7 @@ fn a_stopped_that_arrives_after_the_deadline_does_not_turn_a_forced_teardown_bac
 // higher index, and the park that follows a retry reset the counter the retry had just set.
 #[test]
 fn a_selection_and_a_granted_attempt_survive_the_sequences_that_used_to_spend_them() {
-	use super::{BindingState, RetryVerdict, budget_after_nothing_ran, cursor_after_an_attempt, decide_retry, one_more_attempt, selected_candidate};
-	const MAX_ATTEMPTS: u32 = 3;
+	use super::{Admission, BindingState, RetryVerdict, admission, admit_attempt, cursor_after_an_attempt, cursor_for_a_retry, decide_retry, selected_candidate};
 	let names: [&[u8]; 3] = [b"virtio_gpu", b"vga", b"bochs"];
 
 	// A LIVE `select` LEAVES THE RUNNING BINDING RUNNING AND TAKES EFFECT AT THE NEXT BIND.
@@ -972,21 +971,18 @@ fn a_selection_and_a_granted_attempt_survive_the_sequences_that_used_to_spend_th
 	// A RETRY THROUGH A STILL-MISSING REQUIREMENT LANDS IN `DependencyPending` WITH EXACTLY ONE
 	// ATTEMPT.
 	//
-	// The node has exhausted its list and is `Failed`. The retry is granted, sets the counter one
-	// below the bound and rewinds the cursor to the operator's choice; the bind it asks for finds a
-	// requirement missing and parks. NOTHING RAN, so the budget rule applies - and it is the seam
-	// that was wrong: an unconditional reset there turned the operator's single attempt into the
-	// whole automatic budget, which is three.
+	// The node has exhausted its list and is `Failed`. The retry is granted and rewinds the cursor to
+	// the operator's choice; the bind it asks for finds a requirement missing and parks. NOTHING RAN,
+	// so the grant is still there when the requirement arrives - and it is still one: the park must
+	// not turn the operator's single attempt into the automatic ones.
 	let mut exhausted = BindingRecord::new();
 	assert!(exhausted.move_to(BindingState::Binding, None));
 	assert!(exhausted.move_to(BindingState::Failed, Some(FailureCause::DriverMissing)));
 	assert_eq!(decide_retry(exhausted.state, false), RetryVerdict::Grant, "a failed binding is what retry is for");
-	let granted = one_more_attempt(names.len(), names.len(), Some(chosen), MAX_ATTEMPTS);
-	assert_eq!(granted.candidate, chosen, "the rewind goes to the operator's choice");
+	assert_eq!(cursor_for_a_retry(names.len(), names.len(), Some(chosen)), chosen, "the rewind goes to the operator's choice");
 	assert!(exhausted.move_to(BindingState::DependencyPending, None), "the bind the retry asked for finds the requirement missing and parks");
-	let after_the_park = budget_after_nothing_ran(true, granted.attempt);
-	assert_eq!(after_the_park, MAX_ATTEMPTS - 1, "the park did not give the automatic budget back");
-	assert_eq!(MAX_ATTEMPTS - after_the_park, 1, "so exactly one attempt is left, which is what the operator asked for");
+	assert_eq!(admit_attempt(admission(Some(true), false, false), 100, 0, 0), Some(Admission::Operator), "the park did not spend the operator's attempt");
+	assert_eq!(admission(Some(false), false, true), None, "and there is exactly one, which is what the operator asked for");
 	// AND THE REQUIREMENT ARRIVING IS THE ONLY WAY OUT, onto the one edge the table leaves open.
 	assert!(BindingState::DependencyPending.may_move_to(BindingState::Binding));
 	assert!(!BindingState::DependencyPending.may_move_to(BindingState::Unbound), "a node waiting for a provider does not go back to where a bind begins");
@@ -1023,8 +1019,7 @@ fn a_selection_and_a_granted_attempt_survive_the_sequences_that_used_to_spend_th
 // rewound the cursor to the registry order rather than to the operator's stored choice.
 #[test]
 fn an_operator_retry_grants_exactly_one_attempt_and_a_quarantine_refuses_it() {
-	use super::{BindingState, RetryVerdict, decide_retry, one_more_attempt, selected_candidate};
-	const MAX_ATTEMPTS: u32 = 3;
+	use super::{BindingState, RetryVerdict, cursor_for_a_retry, decide_retry, selected_candidate};
 
 	// THE THREE STATES WHERE AN ATTEMPT HAS ENDED WITHOUT A BINDING, and nothing else.
 	for (state, name) in [(BindingState::Failed, "Failed"), (BindingState::Backoff, "Backoff"), (BindingState::Unbound, "Unbound")] {
@@ -1046,31 +1041,20 @@ fn an_operator_retry_grants_exactly_one_attempt_and_a_quarantine_refuses_it() {
 	] {
 		assert_eq!(decide_retry(state, false), RetryVerdict::Busy, "{name} has a binding to speak of, so retry is not the verb");
 	}
-	// A BOOT-CRITICAL BINDING TAKES NO POLICY AT ALL, whatever state it is in: the record would live
-	// on a volume that is not mounted when those bindings are made.
-	assert_eq!(decide_retry(BindingState::Failed, true), RetryVerdict::Refused, "a boot-critical node refuses policy before its state is even consulted");
+	// THE DEVICE THAT HOLDS THE SYSTEM VOLUME TAKES NO POLICY AT ALL, whatever state it is in.
+	assert_eq!(decide_retry(BindingState::Failed, true), RetryVerdict::Refused, "a protected node refuses policy before its state is even consulted");
 	assert_eq!(decide_retry(BindingState::Quarantined, true), RetryVerdict::Refused, "and the refusal outranks the quarantine answer");
-
-	// EXACTLY ONE FURTHER ATTEMPT, FROM WHEREVER THE COUNTER HAPPENS TO BE. The counter is at ZERO on
-	// the case this verb exists for, so a decrement would have granted the whole budget again.
-	for counted in [0, 1, MAX_ATTEMPTS - 1, MAX_ATTEMPTS, MAX_ATTEMPTS + 7] {
-		let _ = counted;
-		let granted = one_more_attempt(0, 2, None, MAX_ATTEMPTS);
-		assert_eq!(granted.attempt, MAX_ATTEMPTS - 1, "one below the bound leaves exactly one attempt, whatever the node had counted");
-	}
-	// AND THE BUDGET IS NOT RESET: one below the bound is one attempt, not `MAX_ATTEMPTS` of them.
-	assert!(one_more_attempt(0, 2, None, MAX_ATTEMPTS).attempt + 1 == MAX_ATTEMPTS, "a retry does not hand the automatic budget back");
 
 	// THE CURSOR IS REWOUND ONLY WHEN THERE IS NOTHING LEFT TO TRY. A cursor past the end is how a
 	// node records "every candidate has been tried", and a retry that left it there asks the standing
 	// loop to start nothing at all - which is the one outcome a policy verb may not produce.
-	assert_eq!(one_more_attempt(2, 2, None, MAX_ATTEMPTS).candidate, 0, "an exhausted cursor rewinds to the registry order when nothing was selected");
-	assert_eq!(one_more_attempt(2, 2, Some(1), MAX_ATTEMPTS).candidate, 1, "and to the operator's own choice where there is one");
+	assert_eq!(cursor_for_a_retry(2, 2, None), 0, "an exhausted cursor rewinds to the registry order when nothing was selected");
+	assert_eq!(cursor_for_a_retry(2, 2, Some(1)), 1, "and to the operator's own choice where there is one");
 	// A CURSOR THAT IS STILL INSIDE THE LIST IS LEFT ALONE - the node has candidates it has not
 	// tried, and rewinding would re-run one it already spent.
-	assert_eq!(one_more_attempt(1, 3, Some(0), MAX_ATTEMPTS).candidate, 1, "a cursor with entries left is not disturbed by a retry");
+	assert_eq!(cursor_for_a_retry(1, 3, Some(0)), 1, "a cursor with entries left is not disturbed by a retry");
 	// AND A NODE WITH NO CANDIDATES AT ALL DOES NOT INDEX PAST NOTHING.
-	assert_eq!(one_more_attempt(0, 0, None, MAX_ATTEMPTS).candidate, 0, "a node with no candidates rewinds to zero rather than staying past the end");
+	assert_eq!(cursor_for_a_retry(0, 0, None), 0, "a node with no candidates rewinds to zero rather than staying past the end");
 
 	// POLICY NARROWS AND NEVER WIDENS. An artifact the image never declared for this device is
 	// refused rather than obeyed, which is the whole point of bounding a preference by the list.
@@ -1083,7 +1067,7 @@ fn an_operator_retry_grants_exactly_one_attempt_and_a_quarantine_refuses_it() {
 	// AND THE ANSWER IS A CURSOR THE RETRY CAN USE: selecting entry 1 and then exhausting the list
 	// brings a retry back to entry 1, which is the operator's choice surviving the exhaustion.
 	let chosen = selected_candidate(&names, b"vga").expect("declared");
-	assert_eq!(one_more_attempt(names.len(), names.len(), Some(chosen), MAX_ATTEMPTS).candidate, chosen, "the selection outlives the exhaustion that follows it");
+	assert_eq!(cursor_for_a_retry(names.len(), names.len(), Some(chosen)), chosen, "the selection outlives the exhaustion that follows it");
 }
 
 // ONE ATTEMPT THAT REACHED THE FAR SIDE OF A BIND, for a race test to tear down. The numbers are a
@@ -1478,7 +1462,7 @@ fn a_release_that_does_not_reach_free_is_unconfirmed_however_promptly_it_answers
 // what this milestone exists to have stopped. The decisions are drivable now, so the refusals are
 // asserted against the thing that makes them.
 
-use super::{Beat, Heartbeat};
+use super::{Beat, Heartbeat, answers_in_time, window_closed};
 
 // The cadence the entry's deadline implies. Passed in rather than computed here so the arithmetic
 // stays in `driver-protocol`, where it is tested against the deadline bounds.
@@ -1496,7 +1480,7 @@ fn a_pong_carrying_a_sequence_nobody_asked_with_does_not_reset_the_watchdog() {
 	let mut beat = armed(0);
 	assert_eq!(beat.tick(4), Beat::Idle, "nothing is due before the period is up");
 	assert_eq!(beat.tick(5), Beat::Ask(1), "and then one ping goes out");
-	beat.asked(5);
+	beat.asked(5, Some(5));
 
 	// EVERY WAY OF ANSWERING WRONG, and none of them counts.
 	assert!(!beat.answered(2, 6, PERIOD), "a sequence that was never asked with");
@@ -1516,9 +1500,11 @@ fn a_pong_carrying_a_sequence_nobody_asked_with_does_not_reset_the_watchdog() {
 fn a_ping_that_is_not_answered_inside_its_deadline_wedges_once_and_not_repeatedly() {
 	let mut beat = armed(0);
 	assert_eq!(beat.tick(5), Beat::Ask(1));
-	beat.asked(5);
-	assert_eq!(beat.tick(14), Beat::Idle, "inside the deadline there is nothing to say");
-	assert_eq!(beat.tick(15), Beat::Wedged, "at it, the driver is wedged");
+	beat.asked(5, Some(5));
+	assert!(!beat.expire(14), "a poll that found nothing inside the deadline says nothing yet");
+	assert_eq!(beat.tick(14), Beat::Idle);
+	assert!(beat.expire(15), "one that found nothing at it does");
+	assert_eq!(beat.tick(15), Beat::Wedged, "and the driver is wedged");
 	beat.expiry_queued();
 	// ONCE. A node stays wedged for as long as its teardown takes, and a supervisor that queued the
 	// verdict on every pass would queue one per tick of that teardown.
@@ -1537,7 +1523,7 @@ fn first_pong_receipt_must_precede_expiry_without_a_timer_tick() {
 	for received_at in [14, 15, 16] {
 		let mut beat = armed(0);
 		assert_eq!(beat.tick(5), Beat::Ask(1));
-		beat.asked(5);
+		beat.asked(5, Some(5));
 		assert_eq!(beat.answered(1, received_at, PERIOD), received_at < 15);
 		if received_at < 15 {
 			assert_eq!(beat.tick(16), Beat::Idle);
@@ -1555,16 +1541,133 @@ fn first_pong_receipt_must_precede_expiry_without_a_timer_tick() {
 		beat.arm(Some(DEADLINE), 200, PERIOD);
 		assert!(!beat.expire(205), "expiry inspection never schedules a PING");
 		assert_eq!(beat.tick(205), Beat::Ask(1));
-		beat.asked(205);
+		beat.asked(205, Some(205));
 		assert!(beat.answered(1, 206, PERIOD));
 	}
+}
+
+// THE CLOCK ALONE IS NOT SILENCE. The supervisor may be hours past the deadline with the answer waiting unread, so the
+// schedule goes quiet and stays answerable until somebody brings evidence - and an answer that ARRIVED in time is one
+// however late it is read, with the next ping due a period after it came.
+#[test]
+fn a_clock_past_the_deadline_neither_wedges_nor_asks_again() {
+	let mut beat = armed(0);
+	assert_eq!(beat.tick(5), Beat::Ask(1));
+	beat.asked(5, Some(5));
+	for now in [14, 15, 16, 10_000] {
+		assert_eq!(beat.tick(now), Beat::Idle, "at {now} nobody has looked");
+		assert!(beat.awaiting());
+		assert_eq!(beat.wake_at(), 15, "and the wait still comes back for the look");
+	}
+	assert!(beat.answered(1, 14, PERIOD), "the pong that arrived a tick inside the deadline");
+	assert_eq!(beat.wake_at(), 14 + PERIOD as u64);
+	assert_eq!(beat.tick(10_000), Beat::Ask(2), "and the beat goes on");
+}
+
+// A PONG THAT WAS ON ITS WAY BEFORE THE PING. The number is the next one, which a driver can guess, and by the time both
+// are read nothing about the frame looks wrong: only its arrival tells it from an answer.
+#[test]
+fn a_pong_queued_before_its_ping_was_sent_settles_nothing() {
+	for answered in [false, true] {
+		let mut beat = armed(0);
+		assert_eq!(beat.tick(5), Beat::Ask(1));
+		beat.asked(5, Some(5));
+		assert!(!beat.answered(1, 4, PERIOD), "it came the tick before the question");
+		assert!(beat.awaiting(), "and the question is still open");
+		assert_eq!(beat.wake_at(), 15, "on the deadline it had");
+		if answered {
+			assert!(beat.answered(1, 5, PERIOD), "the answer behind it, in the tick the ping was sent in");
+			assert_eq!(beat.missed(), 0);
+			assert_eq!(beat.tick(10), Beat::Ask(2));
+		} else {
+			assert!(beat.expire(15));
+			assert_eq!(beat.tick(15), Beat::Wedged);
+			beat.expiry_queued();
+			assert_eq!(beat.resume(15, PERIOD), 1, "one miss");
+		}
+	}
+	// TICK ZERO IS A TICK: "sent at 0" is not "never sent".
+	let mut beat = Heartbeat::default();
+	beat.arm(Some(DEADLINE), 0, 0);
+	assert_eq!(beat.tick(0), Beat::Ask(1));
+	beat.asked(0, Some(0));
+	assert!(beat.answered(1, 0, PERIOD));
+}
+
+// A PING THE DRIVER'S QUEUE HAD NO ROOM FOR. It was never asked, so no number it says answers - and it is held to the same
+// deadline as one that was, because a driver whose queue stays full is not one that is being served.
+#[test]
+fn a_stalled_ping_is_settled_by_its_deadline_and_by_nothing_the_driver_says() {
+	let mut beat = armed(0);
+	assert_eq!(beat.tick(5), Beat::Ask(1));
+	beat.asked(5, None);
+	for arrived in [0, 4, 5, 6, 14] {
+		assert!(!beat.answered(1, arrived, PERIOD), "nothing sent at {arrived} answers it");
+	}
+	assert!(beat.awaiting());
+	assert_eq!(beat.wake_at(), 15, "the original deadline, with nobody asking again before it");
+	assert!(beat.expire(15));
+	beat.expiry_queued();
+	assert_eq!(beat.resume(15, PERIOD), 1, "one miss, and the driver is asked again");
+	assert_eq!(beat.tick(20), Beat::Ask(2));
+	beat.asked(20, Some(20));
+	assert!(beat.answered(2, 21, PERIOD), "and this one can be answered");
+	assert_eq!(beat.missed(), 1);
+}
+
+// WHEN A PING WENT OUT BELONGS TO THAT PING. A sleep, a miss that was forgiven and a new binding each end the question, and
+// a tick left behind would let the old driver's last pong answer the new one's first ping.
+#[test]
+fn a_new_question_does_not_inherit_when_the_last_one_was_sent() {
+	for reset in [0, 1, 2] {
+		let mut beat = armed(0);
+		assert_eq!(beat.tick(5), Beat::Ask(1));
+		beat.asked(5, Some(5));
+		let next: u32 = match reset {
+			0 => {
+				beat.restart(6, PERIOD);
+				2
+			}
+			1 => {
+				assert!(beat.expire(15));
+				beat.expiry_queued();
+				beat.resume(15, PERIOD);
+				2
+			}
+			_ => {
+				beat.arm(Some(DEADLINE), 15, PERIOD);
+				1
+			}
+		};
+		assert_eq!(beat.tick(20), Beat::Ask(next));
+		beat.asked(20, None);
+		assert!(!beat.answered(next, 21, PERIOD), "reset {reset}: this ping was never delivered");
+	}
+}
+
+// THE BOUNDARY, ONCE FOR EVERY WINDOW: the deadline itself is late, a deadline of zero is no window, and an answer in the
+// tick of the question is an answer.
+#[test]
+fn a_window_closes_on_evidence_at_its_deadline_and_an_answer_is_inside_it() {
+	assert!(!window_closed(100, 99));
+	assert!(window_closed(100, 100));
+	assert!(window_closed(100, 101));
+	assert!(!window_closed(0, u64::MAX), "nothing was asked, so nothing can run out");
+
+	assert!(answers_in_time(Some(99), 100, 99), "asked and answered in one tick");
+	assert!(!answers_in_time(Some(99), 100, 98), "on its way before it was asked");
+	assert!(!answers_in_time(Some(99), 100, 100), "at the deadline");
+	assert!(!answers_in_time(Some(99), 100, 101));
+	assert!(!answers_in_time(None, 100, 99), "nobody asked");
+	assert!(answers_in_time(Some(0), 100, 0), "the first tick is a tick");
 }
 
 #[test]
 fn a_watchdog_expiry_stays_pending_until_its_event_is_queued() {
 	let mut beat = armed(0);
 	assert_eq!(beat.tick(5), Beat::Ask(1));
-	beat.asked(5);
+	beat.asked(5, Some(5));
+	assert!(beat.expire(15));
 	assert_eq!(beat.tick(15), Beat::Wedged);
 	assert_eq!(beat.wake_at(), 15, "the refused verdict must remain runnable");
 	assert!(!beat.answered(1, 16, PERIOD), "a reply cannot cancel a pending expiry");
@@ -1610,7 +1713,7 @@ fn the_wait_comes_back_for_whichever_of_the_two_deadlines_is_next() {
 	let mut beat = armed(100);
 	assert_eq!(beat.wake_at(), 105, "with nothing outstanding, the next ping is what to wake for");
 	assert_eq!(beat.tick(105), Beat::Ask(1));
-	beat.asked(105);
+	beat.asked(105, Some(105));
 	assert_eq!(beat.wake_at(), 115, "with one outstanding, its expiry is");
 }
 
@@ -1829,19 +1932,15 @@ fn disk_probes_and_role_handoff_name_the_same_provider_at_every_index() {
 
 #[test]
 fn fallback_candidates_share_one_attempt_and_time_budget() {
-	let mut spent = 0;
-	for now in [10, 30, 60] {
-		assert!(crate::admit_attempt(&mut spent, 3, now, 300, 50));
+	use crate::{Admission, admission, admit_attempt};
+	// The count is one for the node: what the policy says about it is the same whichever candidate is asked for.
+	assert_eq!(admit_attempt(admission(None, false, true), 60, 300, 50), Some(Admission::Automatic));
+	assert_eq!(admit_attempt(admission(None, false, false), 80, 300, 50), None, "another candidate cannot restore an exhausted node");
+	for whose in [admission(None, false, true), admission(None, true, false), admission(Some(true), false, false)] {
+		assert!(admit_attempt(whose, 249, 300, 50).is_some());
+		assert_eq!(admit_attempt(whose, 250, 300, 50), None, "the teardown reserve cannot be spent by another candidate");
+		assert!(admit_attempt(whose, u64::MAX, 0, 50).is_some(), "a chain with no deadline ends on none");
 	}
-	assert!(!crate::admit_attempt(&mut spent, 3, 80, 300, 50));
-	spent = crate::budget_after_nothing_ran(false, spent);
-	assert!(!crate::admit_attempt(&mut spent, 3, 90, 300, 50), "a missing fallback cannot restore an exhausted node");
-	let mut spent = 1;
-	assert!(!crate::admit_attempt(&mut spent, 3, 250, 300, 50), "the teardown reserve cannot be spent by another candidate");
-	assert_eq!(spent, 1);
-	let mut retry = crate::one_more_attempt(0, 1, None, 3).attempt;
-	assert!(crate::admit_attempt(&mut retry, 3, 400, 600, 50));
-	assert!(!crate::admit_attempt(&mut retry, 3, 410, 600, 50));
 }
 
 #[test]
@@ -1971,8 +2070,9 @@ fn a_device_that_reported_a_fatal_error_is_quarantined_even_when_the_teardown_is
 fn wedged(now: u64) -> Heartbeat {
 	let mut beat = armed(0);
 	assert_eq!(beat.tick(PERIOD as u64), Beat::Ask(1));
-	beat.asked(PERIOD as u64);
-	assert_eq!(beat.tick(now), Beat::Wedged, "the deadline passed with the ping unanswered");
+	beat.asked(PERIOD as u64, Some(PERIOD as u64));
+	assert!(beat.expire(now), "the deadline passed with the ping unanswered");
+	assert_eq!(beat.tick(now), Beat::Wedged);
 	beat.expiry_queued();
 	beat
 }
@@ -1997,7 +2097,7 @@ fn a_watchdog_resumed_after_a_miss_asks_again() {
 	assert_eq!(beat.resume(20, PERIOD), 1, "the first miss");
 	assert_eq!(beat.tick(20 + PERIOD as u64 - 1), Beat::Idle, "and nothing is due before the period is up");
 	assert_eq!(beat.tick(20 + PERIOD as u64), Beat::Ask(2), "then the next ping goes out, under the next sequence");
-	beat.asked(20 + PERIOD as u64);
+	beat.asked(20 + PERIOD as u64, Some(20 + PERIOD as u64));
 	// AND THE DRIVER CAN STILL ANSWER, which is the point of leaving it running: a provider that
 	// was merely slow under load is supervised again rather than marked and abandoned.
 	assert!(beat.answered(2, 21 + PERIOD as u64, PERIOD), "the number it was asked with");
@@ -2014,8 +2114,9 @@ fn a_resumed_watchdog_counts_every_miss() {
 	for expected in 1..=4u32 {
 		now += PERIOD as u64;
 		assert_eq!(beat.tick(now), Beat::Ask(expected), "a ping per period");
-		beat.asked(now);
+		beat.asked(now, Some(now));
 		now += DEADLINE as u64;
+		assert!(beat.expire(now));
 		assert_eq!(beat.tick(now), Beat::Wedged);
 		beat.expiry_queued();
 		assert_eq!(beat.resume(now, PERIOD), expected, "every miss is counted, not just the first");
@@ -2170,7 +2271,7 @@ fn a_watchdog_restarted_after_a_sleep_forgets_the_outstanding_ping_and_counts_no
 	let mut beat = Heartbeat::default();
 	beat.arm(Some(100), 0, 50);
 	let Beat::Ask(_) = beat.tick(50) else { panic!("a ping is due at the period") };
-	beat.asked(50);
+	beat.asked(50, Some(50));
 	assert!(beat.awaiting());
 	// The sleep: nothing ticks it, and the outstanding ping's deadline passes long before the resume.
 	beat.restart(10_000, 50);
@@ -2183,4 +2284,84 @@ fn a_watchdog_restarted_after_a_sleep_forgets_the_outstanding_ping_and_counts_no
 	let mut none = Heartbeat::default();
 	none.restart(10, 50);
 	assert!(!none.supervised());
+}
+
+// The body of a message, as the manager reads it: what follows the tag.
+fn root_body(message: &[u8]) -> &[u8] {
+	message.strip_prefix(SystemRoot::TAG).expect("both messages go under the one tag")
+}
+
+#[test]
+fn the_system_root_is_the_device_behind_the_probe_and_no_other() {
+	// Two controllers of one driver, a third of another, and a platform device - and the volume is
+	// on the third position, behind a position whose probe could not be minted.
+	let probes = [BindingId::new(0, 4, 0, 11), BindingId::new(0, 5, 0, 12), BindingId::new(0, 9, 0, 13), BindingId::platform(7, 14)];
+	let mut root = SystemRoot::default();
+	for &id in &probes {
+		assert!(root.protects(true, id), "until somebody says, every device that could hold the volume is protected");
+		assert!(!root.protects(false, id), "and a driver loaded from the volume never held it");
+	}
+	root.resolve(root_body(&SystemRoot::disk_message(2)), &probes);
+	assert!(root == SystemRoot::Disk(probes[2]));
+	assert!(root.protects(true, probes[2]));
+	assert!(!root.protects(true, probes[0]) && !root.protects(true, probes[1]) && !root.protects(true, probes[3]), "a sibling of the same driver is an ordinary device");
+	// A REBIND MINTS A NEW GENERATION AND IS STILL THAT DISK; a device that takes the array slot the
+	// disk had is not.
+	assert!(root.protects(true, probes[2].rebound(99)));
+	assert!(!root.protects(true, BindingId::new(0, 10, 0, 13)), "the generation is not the identity");
+	// ONCE FOR THE BOOT. A later message cannot move the protection or lift it.
+	for later in [&SystemRoot::disk_message(0)[..], &SystemRoot::memory_message()[..]] {
+		root.resolve(root_body(later), &probes);
+		assert!(root == SystemRoot::Disk(probes[2]), "a later message cannot retarget the decision");
+	}
+	// A platform device is named by its number and never by an address.
+	let mut platform = SystemRoot::Unknown;
+	platform.resolve(root_body(&SystemRoot::disk_message(3)), &probes);
+	assert!(platform.protects(true, BindingId::platform(7, 30)) && !platform.protects(true, BindingId::platform(8, 14)) && !platform.protects(true, BindingId::new(0, 0, 0, 14)));
+}
+
+#[test]
+fn a_memory_root_protects_no_disk_and_a_malformed_message_clears_nothing() {
+	let probes = [BindingId::new(0, 4, 0, 11), BindingId::new(0, 5, 0, 12)];
+	let mut memory = SystemRoot::Unknown;
+	memory.resolve(root_body(&SystemRoot::memory_message()), &probes);
+	assert!(memory == SystemRoot::Memory);
+	assert!(probes.iter().all(|&id| !memory.protects(true, id)), "a volume in memory is on no disk");
+
+	let out_of_range = SystemRoot::disk_message(2);
+	let furthest = SystemRoot::disk_message(u32::MAX);
+	let disk = SystemRoot::disk_message(0);
+	let mut longer = disk.to_vec();
+	longer.push(0);
+	let mut memory_with_index = SystemRoot::memory_message().to_vec();
+	memory_with_index.extend_from_slice(&[0; 4]);
+	for body in [&[][..], &[0][..], &[3][..], &[1][..], root_body(&disk[..10]), root_body(&longer), root_body(&memory_with_index), root_body(&out_of_range), root_body(&furthest)] {
+		let mut root = SystemRoot::Unknown;
+		root.resolve(body, &probes);
+		assert!(root == SystemRoot::Unknown, "a message that names nothing leaves the root unknown: {body:?}");
+	}
+	// A HAND-OFF WITH NO PROBES has no position an index could name.
+	let mut root = SystemRoot::Unknown;
+	root.resolve(root_body(&disk), &[]);
+	assert!(root == SystemRoot::Unknown);
+	// AND A MALFORMED MESSAGE DOES NOT SPEND THE ONE ANSWER.
+	root.resolve(root_body(&disk), &probes);
+	assert!(root == SystemRoot::Disk(probes[0]));
+}
+
+#[test]
+fn the_probe_position_names_the_same_device_whatever_order_the_disks_published_in() {
+	// The two publication orders of one machine. The positions are the sorted hand-off's, so the same
+	// message protects the same device in both.
+	let first = ProviderId::new(BindingId::new(0, 4, 0, 1), 0, 7);
+	let second = ProviderId::new(BindingId::new(0, 9, 0, 2), 1, 7);
+	for published in [[first, second], [second, first]] {
+		let entries = published.map(Some);
+		let mut slots = [0, 1];
+		sort_probe_slots(&mut slots, &entries, |&id| id);
+		let identities = slots.map(|slot| entries[slot].unwrap().binding);
+		let mut root = SystemRoot::Unknown;
+		root.resolve(root_body(&SystemRoot::disk_message(1)), &identities);
+		assert!(root == SystemRoot::Disk(second.binding), "position one is the higher address, whoever published first");
+	}
 }

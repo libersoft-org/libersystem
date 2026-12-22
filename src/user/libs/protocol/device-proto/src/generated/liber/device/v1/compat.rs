@@ -162,7 +162,7 @@ fn failure_cause_wire_is_stable() {
 }
 #[test]
 fn binding_record_wire_is_stable() {
-	let sample = BindingRecord { index: 7, bus: 7, dev: 7, func: 7, generation: 7, state: BindingState::Unbound, cause: FailureCause::None, attempts: 7, artifact: String::from("x"), rule: 7, providers: 7, resources: 7, platform: Some(7), memory_used: 7, memory_peak: 7, dma_used: 7 };
+	let sample = BindingRecord { index: 7, bus: 7, dev: 7, func: 7, generation: 7, state: BindingState::Unbound, cause: FailureCause::None, attempts: 7, artifact: String::from("x"), rule: 7, providers: 7, resources: 7, platform: Some(7), memory_used: 7, memory_peak: 7, dma_used: 7, policy: String::from("x"), exemption: String::from("x"), spent: 7, due_ms: Some(7) };
 	let bytes = sample.encode_vec().expect("encode");
 	let golden: &[u8] = &[
 		7,
@@ -231,6 +231,25 @@ fn binding_record_wire_is_stable() {
 		0,
 		0,
 		0,
+		7,
+		0,
+		0,
+		0,
+		0,
+		0,
+		0,
+		0,
+		1,
+		0,
+		120,
+		1,
+		0,
+		120,
+		7,
+		0,
+		0,
+		0,
+		1,
 		7,
 		0,
 		0,

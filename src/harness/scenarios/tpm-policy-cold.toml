@@ -1,0 +1,77 @@
+# THE COLD BOOT AFTER `tpm-policy-store.toml`, on its disk: the stored disable is there before the TPM's driver is, so
+# nothing binds it until an operator lifts it.
+#
+# WHAT THE GATE READS OFF THE LOG AFTERWARDS (`check-tpm-tool.sh`) is what no step can: that nothing bound the device or
+# published a TPM between the first line of this boot and the enable, and that the decision was said once.
+version = 1
+name = "tpm policy held"
+description = "A cold boot leaves the disabled TPM without a driver: its row is listed disabled, the tpm command is refused as unavailable, and the enable brings the driver and the TPM back."
+timeout = 600
+
+[[step]]
+do = "prompt"
+timeout = 180
+
+[[step]]
+do = "key"
+text = "lsdev"
+
+[[step]]
+do = "expect"
+contains = "state=disabled"
+timeout = 30
+
+[[step]]
+do = "key"
+text = "tpm random 8"
+
+[[step]]
+do = "expect"
+contains = "tpm: random refused: unavailable"
+timeout = 30
+
+[[step]]
+do = "key"
+text = "config device.policy.platform.@IDENTITY@"
+
+[[step]]
+do = "expect"
+contains = "disabled"
+timeout = 30
+
+[[step]]
+do = "key"
+text = "lsdev --enable @IDENTITY@"
+
+[[step]]
+do = "expect"
+contains = "accepted"
+timeout = 30
+
+[[step]]
+do = "expect"
+contains = "driver.tpm: online"
+timeout = 120
+
+[[step]]
+do = "expect"
+contains = "TpmService: a TPM is served"
+timeout = 60
+
+[[step]]
+do = "key"
+text = "tpm random 8"
+
+[[step]]
+do = "expect"
+contains = "tpm: random "
+timeout = 60
+
+[[step]]
+do = "key"
+text = "config device.policy.platform.@IDENTITY@"
+
+[[step]]
+do = "expect"
+contains = "config: no such key"
+timeout = 30

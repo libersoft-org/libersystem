@@ -712,24 +712,18 @@ pub extern "C" fn __user_main(bootstrap: u64) -> ! {
 		// service, and not any process that knows the syscall number, the one the kernel feeds
 		// console input to.
 		CONSOLE_SINK.store(caps.take(b"CONSOLESINK"), core::sync::atomic::Ordering::Relaxed);
-		let required = |h: u64| -> u64 {
-			if h == 0 {
-				fail_bootstrap(bootstrap, b"capability", b"required console capability not granted")
-			}
-			h
-		};
-		let client: u64 = required(caps.take(CAP_CLIENT));
-		let control: u64 = required(caps.take(CAP_CONTROL));
-		let storage: u64 = required(caps.take(CAP_FSTORAGE));
-		let log: u64 = required(caps.take(CAP_FLOG));
-		let device: u64 = required(caps.take(CAP_FDEVICE));
-		let process: u64 = required(caps.take(CAP_FPROCESS));
-		let config: u64 = required(caps.take(CAP_FCONFIG));
-		let time: u64 = required(caps.take(CAP_FTIME));
-		let audio: u64 = required(caps.take(CAP_FAUDIO));
-		let session: u64 = required(caps.take(CAP_FSESSION));
-		let perm: u64 = required(caps.take(CAP_FPERM));
-		let net: u64 = required(caps.take(CAP_FNET));
+		let client: u64 = caps.require(bootstrap, CAP_CLIENT);
+		let control: u64 = caps.require(bootstrap, CAP_CONTROL);
+		let storage: u64 = caps.require(bootstrap, CAP_FSTORAGE);
+		let log: u64 = caps.require(bootstrap, CAP_FLOG);
+		let device: u64 = caps.require(bootstrap, CAP_FDEVICE);
+		let process: u64 = caps.require(bootstrap, CAP_FPROCESS);
+		let config: u64 = caps.require(bootstrap, CAP_FCONFIG);
+		let time: u64 = caps.require(bootstrap, CAP_FTIME);
+		let audio: u64 = caps.require(bootstrap, CAP_FAUDIO);
+		let session: u64 = caps.require(bootstrap, CAP_FSESSION);
+		let perm: u64 = caps.require(bootstrap, CAP_FPERM);
+		let net: u64 = caps.require(bootstrap, CAP_FNET);
 		let display_chan: u64 = caps.take(CAP_DISPLAY);
 		let pointer: u64 = caps.take(CAP_POINTER);
 		// The supervisor channel a shell needs to stop a service or the machine. Held here for one

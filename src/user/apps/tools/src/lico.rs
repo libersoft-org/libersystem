@@ -388,8 +388,8 @@ pub extern "C" fn __user_main(bootstrap: u64) -> ! {
 	let permission: u64 = recv_tagged(bootstrap, &mut bootstrap_buffer, b"PERMISSION").unwrap_or(0);
 	let volumes = VolumeSet::receive(bootstrap, &mut bootstrap_buffer);
 	// This application's own asset directory, where the settings live beside the descriptors.
-	// Last in the vocabulary, so last here.
-	let assets: u64 = recv_tagged(bootstrap, &mut bootstrap_buffer, CAP_APP_ASSETS).unwrap_or(0);
+	// Last in the vocabulary, so last here - behind the terminator the volumes end with.
+	let assets: u64 = VolumeSet::recv_grant(bootstrap, &mut bootstrap_buffer, CAP_APP_ASSETS).unwrap_or(0);
 	let environment: Vec<EnvVar> = context.environment.clone();
 	let cwd: Vec<u8> = context.cwd.clone().into_bytes();
 	let cwd = core::str::from_utf8(&cwd).unwrap_or("vol://system");

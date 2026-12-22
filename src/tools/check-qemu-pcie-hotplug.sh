@@ -12,6 +12,11 @@
 # So the lines are read IN ORDER, and the run fails if the slot goes down before the driver says it
 # has let go.
 #
+# AND WHAT AN OPERATOR STORED ABOUT A DEVICE HOLDS WHILE IT IS AWAY. A device disabled, unplugged and plugged in again is
+# the same device, and between the two ConfigService - which holds the preference - is killed and replaced. The device is
+# bound by nothing until its records have been read, also where the replacement cannot read them yet: a development build
+# leaves the stored tree unmapped for as long as a file stands beside it, and the device waits for as long as it does.
+#
 # IT BOOTS ITS OWN GUEST, in a state directory of its own, and takes it down.
 
 SCRIPT_NAME=check-qemu-pcie-hotplug.sh
@@ -108,6 +113,97 @@ powered=$(grep -n "powering the slot down" <<<"$log" | tail -n 1 | cut -d: -f1)
 before=$(seen "a device arrived in the slot behind")
 monitor "device_add virtio-serial-pci,bus=hotplug0,id=liberhp2"
 await_line "a device arrived in the slot behind" "the slot took a device once and not twice - it was left powered down" "$before"
+emptied=$(seen "the slot behind .* is empty")
 monitor "device_del liberhp2"
+await_line "the slot behind .* is empty" "the port never took the second device out" "$emptied"
 
-note "a device was plugged into a live machine and bound, asked for and given back in that order, and the slot took another one afterwards"
+# 5. A DISABLE STORED FOR THE DEVICE, over its absence and over ConfigService's death.
+guest() {
+	"$REPO_ROOT/lab.sh" sh "$@" || die "the guest's shell did not answer: $*"
+}
+
+# One field of the hot-plugged device's binding - the one behind the port, so not on bus 0 - out of `lsdev`.
+field() {
+	guest lsdev | python3 -c '
+import re, sys
+for line in sys.stdin:
+	line = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", line).strip()
+	if line.startswith("{index=") and ", artifact=" in line and not re.search(r", bus=0, ", line):
+		print(re.search(r"[{ ]" + sys.argv[1] + r"=([^,}]*)", line)[1])
+		sys.exit(0)
+sys.exit("the listing has no binding behind the hot-plug port")' "$1"
+}
+
+await_state() {
+	local state="$1" what="$2" found=""
+	for _ in $(seq 1 60); do
+		found="$(field state 2>/dev/null || true)"
+		[[ "$found" == "$state" ]] && return 0
+		sleep 1
+	done
+	die "$what (its state is '${found:-not listed}', not '$state')"
+}
+
+driver_online="driver.virtio-console: online"
+unmapped="vol://system/libexec/config_service/config.tree.unmapped"
+
+# `held` is what this round makes of the replacement's first read of its tree: `mapped`, or `unmapped` until the device
+# has come back and has been left waiting.
+policy_round() {
+	local held="$1" id="liberpolicy-$1" row key before restarted
+	before=$(seen "$driver_online")
+	monitor "device_add virtio-serial-pci,bus=hotplug0,id=$id"
+	await_line "$driver_online" "$held: the device was not bound when nothing was stored about it" "$before"
+	await_state online "$held: the device was not listed online"
+	row="$(field index)"
+	key="device.policy.$(field bus).$(field dev).$(field func)"
+	[[ "$(guest lsdev --disable "$row")" == *accepted* ]] || die "$held: the disable was not accepted"
+	await_state disabled "$held: the disabled device did not stop"
+	emptied=$(seen "the slot behind .* is empty")
+	monitor "device_del $id"
+	await_line "the slot behind .* is empty" "$held: the port never took the disabled device out" "$emptied"
+
+	before=$(seen "$driver_online")
+	restarted=$(seen "config_service.*restarted")
+	local unread decided waiting read
+	unread=$(seen "ConfigService: the stored tree could not be read")
+	[[ "$held" == mapped ]] || guest write "$unmapped" held >/dev/null
+	guest stop '!crash config_service' | grep -q CRASHED || die "$held: ConfigService was not killed"
+	await_line "config_service.*restarted" "$held: ConfigService was not replaced" "$restarted"
+	decided=$(seen "stays unbound - an operator disabled it and that is stored")
+	waiting=$(seen "is not started yet: what is stored about its device cannot be read")
+	monitor "device_add virtio-serial-pci,bus=hotplug0,id=$id"
+	if [[ "$held" == unmapped ]]; then
+		await_line "ConfigService: the stored tree could not be read" "$held: the replacement read a tree it was to find unmapped" "$unread"
+		await_line "is not started yet: what is stored about its device cannot be read" "$held: the device's arrival did not wait for its records" "$waiting"
+		[[ "$(field state)" == unbound && "$(field attempts)" == 0 ]] || die "$held: the waiting device is '$(field state)' after $(field attempts) attempt(s), not unbound after none"
+		# AND AN OPERATOR'S RETRY IS NO PERMISSION EITHER: the device goes on waiting for its records.
+		guest lsdev --retry "$row" >/dev/null
+		sleep 2
+		[[ "$(field state)" == unbound && "$(field attempts)" == 0 ]] || die "$held: a retry bound a device whose records had not been read"
+		(($(seen "stays unbound - an operator disabled it and that is stored") == decided)) || die "$held: the device was decided before its records could be read"
+		read=$(seen "ConfigService: the stored tree has been read")
+		guest rm "$unmapped" >/dev/null
+		await_line "ConfigService: the stored tree has been read" "$held: the replacement never read its tree once it could" "$read"
+	fi
+	await_line "stays unbound - an operator disabled it and that is stored" "$held: the returning device was not held by the stored disable" "$decided"
+	await_state disabled "$held: the returning device is not listed disabled"
+	(($(seen "$driver_online") == before)) || die "$held: the disabled device was bound when it came back"
+	[[ "$(guest config "$key")" == *disabled* ]] || die "$held: $key is not held by the replacement"
+
+	# LIFTED THROUGH THE REPLACEMENT, which removes the record, and the device binds.
+	[[ "$(guest lsdev --enable "$(field index)")" == *accepted* ]] || die "$held: the enable was not accepted"
+	[[ "$(guest config "$key")" == *"no such key"* ]] || die "$held: $key is still held after the enable"
+	await_line "$driver_online" "$held: the enabled device was not bound" "$before"
+	await_state online "$held: the enabled device was not listed online"
+	emptied=$(seen "the slot behind .* is empty")
+	monitor "device_del $id"
+	await_line "the slot behind .* is empty" "$held: the port never took the device out at the end" "$emptied"
+}
+
+policy_round mapped
+note "a disabled device came back after ConfigService was replaced, and stayed unbound until it was enabled through the replacement"
+policy_round unmapped
+note "and where the replacement could not read its tree the device waited, unbound and with no attempt spent, until it could"
+
+note "a device was plugged into a live machine and bound, asked for and given back in that order, the slot took another one afterwards, and a stored disable held over its absence"

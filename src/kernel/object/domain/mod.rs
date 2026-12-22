@@ -177,6 +177,11 @@ impl ResourceAccount {
 		Self { memory: ResourceCounter::new(memory_limit), handles: ResourceCounter::new(handle_limit), threads: ResourceCounter::new(thread_limit), dma: ResourceCounter::new(UNLIMITED), ipc_queue: ResourceCounter::new(UNLIMITED), wait_registrations: ResourceCounter::new(DEFAULT_WAIT_REGISTRATIONS), stack: ResourceCounter::new(DEFAULT_STACK_CEILING) }
 	}
 
+	// Nothing is charged to it.
+	fn is_clear(&self) -> bool {
+		[&self.memory, &self.handles, &self.threads, &self.dma, &self.ipc_queue, &self.wait_registrations, &self.stack].iter().all(|counter| counter.used() == 0)
+	}
+
 	pub fn memory(&self) -> &ResourceCounter {
 		&self.memory
 	}
@@ -272,6 +277,18 @@ impl Domain {
 		// UNDER THE SAME LOCK THE FREEZE'S WALK READS THE CHILDREN UNDER: a child added after the walk read the
 		// list takes the flag here, and one added before it is reached by the walk.
 		child.frozen.store(parent.frozen.load(Ordering::Acquire), Ordering::Release);
+		// A SLOT NOBODY CAN REACH ANY MORE IS TAKEN OVER before the list grows, so a supervisor that gives every start
+		// a Domain of its own can start for as long as the machine is up. In place, because the walks go by index and
+		// a sibling that moved would be visited twice or not at all. Not under the root: the boot recovery ladder
+		// tells what one configuration started from what it found by where in the root's list it stands.
+		if parent.parent.is_some()
+			&& let Some(slot) = children.iter_mut().find(|slot| slot.is_retired())
+		{
+			let retired = core::mem::replace(slot, child.clone());
+			drop(children);
+			drop(retired);
+			return Some(child);
+		}
 		// BOOKED, NOT BOUNDED. This carried `ALLOC-OK: bounded by the Domain quota`, and a quota says
 		// the list will never hold a millionth entry - it says nothing about whether the heap can add
 		// the first one under pressure. That is the argument this milestone rejected for the
@@ -284,6 +301,19 @@ impl Domain {
 		}
 		children.push(child.clone());
 		Some(child)
+	}
+
+	// WHETHER ONLY THE TREE STILL HOLDS THIS SUBTREE, and nothing in it is still charged. No handle, process or object
+	// names any Domain of it, so nothing can be put into it again. EVERY DESCENDANT IS ASKED: a refund climbs by the
+	// weak link to the parent, and dropping a Domain above one that is still charged would lose the rest of the way.
+	//
+	// Asked under the lock of the list this Domain stands in, so no walk can pick it up meanwhile, and each list below
+	// it under its own, always from the top down.
+	fn is_retired(self: &Arc<Self>) -> bool {
+		let idle = Arc::strong_count(self) == 1 && self.children.lock().iter().all(Self::is_retired);
+		// Whoever let the last reference go had finished with the account before that.
+		core::sync::atomic::fence(Ordering::Acquire);
+		idle && Arc::strong_count(self) == 1 && self.account.is_clear()
 	}
 
 	pub fn account(&self) -> &ResourceAccount {
@@ -338,9 +368,9 @@ impl Domain {
 
 	// A BATCH of live processes, into storage the caller already has.
 	//
-	// Neither list is ever shortened - `register_process` and the child registration only append -
-	// so a walk by index sees every entry that existed when it started and any that arrive while it
-	// runs. The lock is released before the caller touches what it was given: terminating a process
+	// Neither list is ever shortened - `register_process` and the child registration append, or put a
+	// new child where one that nobody can reach stood - so a walk by index sees every entry that
+	// existed when it started and any that arrive behind it while it runs. The lock is released before the caller touches what it was given: terminating a process
 	// refunds handles to this Domain, which would re-enter the lock this walk holds.
 	pub fn processes_from(&self, from: usize, out: &mut [Option<Arc<Process>>]) -> (usize, usize) {
 		let list = self.processes.lock();

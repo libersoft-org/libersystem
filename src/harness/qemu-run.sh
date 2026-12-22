@@ -55,6 +55,8 @@
 #               same disk, on a controller of its own, so the scratch media the suite attaches stay where
 #               its oracles look for them. On aarch64/riscv64, an explicit value also selects the paired
 #               bootable volume; without it the ordinary unpaired port boot is unchanged.
+#   SYSTEM_DISK_ADDR=  the PCI slot of that controller on `pcie.0` (default: the next free one). A gate that puts a
+#               second controller of the same kind beside it reads each one by the address it gave it.
 #   LIBER_RUN_MODE=test|development|public|gate
 #             THE RUN MODE, and the one carrier of it. It is REQUIRED: the outermost entry point
 #             that knows sets it - `test.sh` says `test`, `run.sh` says `public`, the lab says
@@ -679,11 +681,12 @@ qemu_attach_virtio_blk() {
 qemu_attach_system_disk() {
 	local -n system_args=$1
 	local file="$2" legacy="${3:-}"
+	local place="${SYSTEM_DISK_ADDR:+bus=pcie.0,addr=$SYSTEM_DISK_ADDR}"
 	case "${SYSTEM_DISK:-virtio}" in
-	virtio) qemu_attach_virtio_blk system_args "$file" vblk "$legacy" ;;
-	nvme) system_args+=(-drive "file=$file,if=none,id=vblk,format=raw" -device "nvme,drive=vblk,serial=libersystem-system") ;;
-	ahci) system_args+=(-drive "file=$file,if=none,id=vblk,format=raw" -device "ahci,id=systemsata" -device "ide-hd,drive=vblk,bus=systemsata.0") ;;
-	virtio-scsi) system_args+=(-drive "file=$file,if=none,id=vblk,format=raw" -device "virtio-scsi-pci,id=systemscsi${legacy:+,$legacy}" -device "scsi-hd,drive=vblk,bus=systemscsi.0") ;;
+	virtio) qemu_attach_virtio_blk system_args "$file" vblk "$legacy${place:+${legacy:+,}$place}" ;;
+	nvme) system_args+=(-drive "file=$file,if=none,id=vblk,format=raw" -device "nvme,drive=vblk,serial=libersystem-system${place:+,$place}") ;;
+	ahci) system_args+=(-drive "file=$file,if=none,id=vblk,format=raw" -device "ahci,id=systemsata${place:+,$place}" -device "ide-hd,drive=vblk,bus=systemsata.0") ;;
+	virtio-scsi) system_args+=(-drive "file=$file,if=none,id=vblk,format=raw" -device "virtio-scsi-pci,id=systemscsi${legacy:+,$legacy}${place:+,$place}" -device "scsi-hd,drive=vblk,bus=systemscsi.0") ;;
 	*)
 		echo "qemu-run: SYSTEM_DISK=${SYSTEM_DISK} is none of virtio, nvme, ahci, virtio-scsi" >&2
 		return 1

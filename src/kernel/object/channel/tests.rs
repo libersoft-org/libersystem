@@ -1,8 +1,10 @@
+use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 
 use super::super::handle::Capability;
 use super::super::rights::Rights;
 use super::{Channel, ChannelError, Message};
+use crate::sync::SpinLock;
 use crate::{arch, sched, syscall};
 
 crate::tagged_test!(channel_message_and_capability_transfer, [Channel, Ipc], id = "kernel.object.channel.channel_message_and_capability_transfer", covers = ["kernel"]);
@@ -517,4 +519,200 @@ fn a_multi_capability_attenuating_send_narrows_each_one_on_its_own() {
 	assert_eq!(producer & abi::RIGHT_TRANSFER, 0, "neither carries transfer");
 	assert_eq!(done & abi::RIGHT_TRANSFER, 0);
 	assert_eq!(ONWARD.load(Ordering::SeqCst), syscall::ERR_ACCESS_DENIED, "and the attempt to pass one on is refused rather than ignored");
+}
+
+// The tick now, from the clock a stamp is written from.
+fn now() -> u64 {
+	unsafe { arch::syscall::invoke(syscall::SYS_CLOCK_GET, 0, 0, 0, 0) }
+}
+
+// Queue one message whose arrival tick is KNOWN rather than bracketed: the clock is read on both sides of the send, and a
+// send the clock moved across is taken back and made again. A tick is long against one send, so the second attempt all
+// but always does it, and the bound turns a clock that never holds still into a failure rather than a hang.
+fn send_at_a_known_tick(from: &Channel, to: &Channel, mark: u8, caps: impl Fn() -> alloc::vec::Vec<Capability>) -> u64 {
+	for _ in 0..64 {
+		let before = now();
+		assert!(from.send(Message::new(alloc::vec![mark; 4], caps())).is_ok(), "the message is queued");
+		if now() == before {
+			return before;
+		}
+		// TAKEN BACK FROM THE TAIL, which is where it went: anything queued ahead of it stays as it was.
+		drop(to.inbox.lock().pop_back());
+	}
+	panic!("the clock moved across every one of 64 sends");
+}
+
+// One stamped receive through the syscall: its answer, and the output words.
+unsafe fn stamped_receive(channel: u64, buffer: &mut [u8]) -> (i64, [u64; abi::RECV_CAPS_STAMP_WORD + 1]) {
+	let mut out = [u64::MAX; abi::RECV_CAPS_STAMP_WORD + 1];
+	let answer = unsafe { arch::syscall::invoke(syscall::SYS_CHANNEL_RECV_CAPS_STAMPED, channel, buffer.as_mut_ptr() as u64, buffer.len() as u64, out.as_mut_ptr() as u64) } as i64;
+	(answer, out)
+}
+
+fn event_capability() -> Capability {
+	Capability::new(crate::object::event::Event::create().expect("an event to carry"), Rights::ALL)
+}
+
+crate::tagged_test!(a_message_carries_the_tick_it_was_queued_at, [Channel, Ipc, Kernel], id = "kernel.object.channel.a_message_carries_the_tick_it_was_queued_at", covers = ["kernel"]);
+fn a_message_carries_the_tick_it_was_queued_at() {
+	// THE STAMP IS THE ENQUEUE'S AND NOT THE RECEIVE'S, which only a receive made LATER can tell apart. The clock is moved
+	// between every step, so a stamp taken at the receive, at the wait or at the look before it is a different number.
+	static ENDPOINT: SpinLock<Option<Arc<Channel>>> = SpinLock::new(None);
+	static TICKS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+	static DONE: AtomicBool = AtomicBool::new(false);
+	extern "C" fn receiver(channel: u64) {
+		unsafe {
+			// QUEUED BEFORE THE WAIT, which then answers at once. A supervisor that was busy elsewhere finds its message
+			// exactly like this, and the wake it did not need says nothing about when the message came.
+			crate::tests::advance_clock(70);
+			let handles = [channel];
+			assert_eq!(arch::syscall::invoke(syscall::SYS_WAIT_ANY, handles.as_ptr() as u64, 1, 0, 0), 0, "the queued message makes the endpoint ready at once");
+			crate::tests::advance_clock(30);
+
+			let mut buffer = [0u8; 8];
+			let (length, out) = stamped_receive(channel, &mut buffer);
+			assert_eq!(length, 4, "the first message arrives whole");
+			assert_eq!(buffer[0], 1, "and it is the first");
+			assert_eq!(out[abi::RECV_CAPS_STAMP_WORD], TICKS[0].load(Ordering::SeqCst), "with the tick it was queued at");
+			assert_eq!(out[0], 1, "its capability is counted where it always was");
+			assert_eq!(arch::syscall::invoke(syscall::SYS_HANDLE_CLOSE, out[1], 0, 0, 0) as i64, 0, "and named where it always was");
+
+			let (length, out) = stamped_receive(channel, &mut buffer);
+			assert_eq!(length, 4, "the second message follows it");
+			assert_eq!(buffer[0], 2, "in the order they were sent");
+			assert_eq!(out[abi::RECV_CAPS_STAMP_WORD], TICKS[1].load(Ordering::SeqCst), "with a tick of its own");
+			assert_eq!(out[0], 0, "and no capability");
+			DONE.store(true, Ordering::SeqCst);
+		}
+	}
+	let (a, b) = Channel::create();
+	let first = send_at_a_known_tick(&a, &b, 1, || alloc::vec![event_capability()]);
+	crate::tests::advance_clock(5);
+	let second = send_at_a_known_tick(&a, &b, 2, alloc::vec::Vec::new);
+	assert!(second >= first + 5, "stamps never go down along one queue");
+	TICKS[0].store(first, Ordering::SeqCst);
+	TICKS[1].store(second, Ordering::SeqCst);
+	// The sending end outlives the thread, so nothing here is about a closed peer.
+	*ENDPOINT.lock() = Some(a);
+	DONE.store(false, Ordering::SeqCst);
+	sched::spawn_with_object(receiver, b, Rights::ALL);
+	sched::run_until_idle();
+	assert!(DONE.load(Ordering::SeqCst), "the receiver ran to completion");
+	drop(ENDPOINT.lock().take());
+}
+
+crate::tagged_test!(a_last_message_queued_as_the_peer_closes_is_delivered_before_the_closure, [Channel, Ipc, Kernel], id = "kernel.object.channel.a_last_message_queued_as_the_peer_closes_is_delivered_before_the_closure", covers = ["kernel"]);
+fn a_last_message_queued_as_the_peer_closes_is_delivered_before_the_closure() {
+	// A receive that finds the inbox empty and then the peer gone has looked at two things at two times, and a peer that
+	// says its last word and leaves does both in between. The interleaving is ARRANGED: what the peer does is armed, and
+	// the receive runs it exactly there, with the inbox unlocked - see `RacePoint`.
+	static KOID: AtomicU64 = AtomicU64::new(0);
+	static TICK: AtomicU64 = AtomicU64::new(0);
+	static STEP: AtomicU64 = AtomicU64::new(0);
+	extern "C" fn receiver(channel: u64) {
+		unsafe {
+			let mut buffer = [0u8; 8];
+			let (length, out) = stamped_receive(channel, &mut buffer);
+			assert_eq!(length, 4, "the last message is delivered, not reported as a closure");
+			assert_eq!(&buffer[..4], &[9u8; 4], "with the bytes it was sent with");
+			assert_eq!(out[abi::RECV_CAPS_STAMP_WORD], TICK.load(Ordering::SeqCst), "the tick it was queued at");
+			assert_eq!(out[0], 1, "and the capability it carried");
+			let mut info = [0u64; 8];
+			assert!(!syscall::sys_is_err(arch::syscall::invoke(syscall::SYS_OBJECT_INFO_GET, out[1], info.as_mut_ptr() as u64, 64, 0)), "which is live here");
+			assert_eq!(info[0], KOID.load(Ordering::SeqCst), "and is the one that was sent");
+			STEP.store(1, Ordering::SeqCst);
+			// EXACTLY ONCE, and only then the closure.
+			let (after, _) = stamped_receive(channel, &mut buffer);
+			assert_eq!(after, syscall::ERR_PEER_CLOSED, "the message is not delivered twice, and the closure follows it");
+			STEP.store(2, Ordering::SeqCst);
+		}
+	}
+	let (a, b) = Channel::create();
+	let to = Arc::downgrade(&b);
+	super::arm_race(&b, super::RacePoint::PeekFoundNothing, move || {
+		let to = to.upgrade().expect("the receiving end is the one receiving");
+		let carried = crate::object::event::Event::create().expect("an event to carry");
+		KOID.store(crate::object::KernelObject::header(&*carried).koid(), Ordering::SeqCst);
+		TICK.store(send_at_a_known_tick(&a, &to, 9, || alloc::vec![Capability::new(carried.clone(), Rights::ALL)]), Ordering::SeqCst);
+		// The read below is late on purpose: the stamp is the send's.
+		crate::tests::advance_clock(40);
+		drop(a);
+	});
+	sched::spawn_with_object(receiver, b, Rights::ALL);
+	sched::run_until_idle();
+	assert_eq!(STEP.load(Ordering::SeqCst), 2, "the receiver ran to completion");
+
+	// THE CONTROL: the peer goes in the same place and says nothing, so the closure is reported at once.
+	let (a, b) = Channel::create();
+	super::arm_race(&b, super::RacePoint::PeekFoundNothing, move || drop(a));
+	assert_eq!(b.peek_identified().err(), Some(ChannelError::PeerClosed), "a peer that leaves without a word is a closure on the first look");
+}
+
+crate::tagged_test!(a_receive_whose_head_was_taken_looks_again_at_a_closing_peers_last_message, [Channel, Ipc, Kernel], id = "kernel.object.channel.a_receive_whose_head_was_taken_looks_again_at_a_closing_peers_last_message", covers = ["kernel"]);
+fn a_receive_whose_head_was_taken_looks_again_at_a_closing_peers_last_message() {
+	// The same gap one step later. A receive inspected a head and reserved for it, another receiver took that head, and the
+	// inbox is empty when this one comes to take it; the peer's last message and its closure land before the peer check.
+	// The answer is that there is a message to look at - and the reservation made for the FIRST one is not the second's.
+
+	// The endpoint's own operations first, where the answer has a name.
+	let (a, b) = Channel::create();
+	a.send(Message::new(alloc::vec![1u8; 4], alloc::vec::Vec::new())).expect("the head");
+	let (inspected, _, _) = b.peek_identified().expect("a head to inspect");
+	b.recv().expect("another receiver takes it");
+	super::arm_race(&b, super::RacePoint::TakeFoundNothing, move || {
+		a.send(Message::new(alloc::vec![2u8; 4], alloc::vec::Vec::new())).expect("the last message");
+		drop(a);
+	});
+	assert!(matches!(b.recv_identified(inspected, usize::MAX, abi::MAX_MESSAGE_CAPS), Err(super::RecvRefusal::Superseded)), "a new head is a message to inspect, not a closure");
+	let (last, _, _) = b.peek_identified().expect("which is there");
+	assert!(last != inspected, "and is another message");
+	let Ok(mut taken) = b.recv_identified(last, usize::MAX, abi::MAX_MESSAGE_CAPS) else {
+		panic!("the last message is takeable");
+	};
+	b.commit_delivery(&mut taken);
+	assert_eq!(taken.bytes[0], 2, "the one the peer sent last");
+	assert!(matches!(b.recv_identified(last, usize::MAX, abi::MAX_MESSAGE_CAPS), Err(super::RecvRefusal::Gone(ChannelError::PeerClosed))), "and with nothing behind it the closure is a closure");
+
+	// AND THE WHOLE TRANSACTION, for the reservations. The head that goes carries two capabilities and the last message one,
+	// so a reservation carried over from the first to the second is a different number.
+	static BOOKED: [AtomicU64; 3] = [AtomicU64::new(u64::MAX), AtomicU64::new(u64::MAX), AtomicU64::new(u64::MAX)];
+	static RECEIVED: AtomicBool = AtomicBool::new(false);
+	fn booked() -> u64 {
+		let thread = sched::current_thread().expect("a current thread");
+		let count = thread.handles().lock().booked_indices_for_test().len();
+		count as u64
+	}
+	extern "C" fn receiver(channel: u64) {
+		unsafe {
+			let mut buffer = [0u8; 8];
+			let (length, out) = stamped_receive(channel, &mut buffer);
+			assert_eq!(length, 4, "the last message is delivered in the same call");
+			assert_eq!(buffer[0], 2, "and is the last message, not the one another receiver took");
+			assert_eq!(out[0], 1, "with its one capability");
+			BOOKED[2].store(booked(), Ordering::SeqCst);
+			assert_eq!(arch::syscall::invoke(syscall::SYS_HANDLE_CLOSE, out[1], 0, 0, 0) as i64, 0, "which is live");
+			let (after, _) = stamped_receive(channel, &mut buffer);
+			assert_eq!(after, syscall::ERR_PEER_CLOSED, "and then the closure");
+			RECEIVED.store(true, Ordering::SeqCst);
+		}
+	}
+	let (a, b) = Channel::create();
+	a.send(Message::new(alloc::vec![1u8; 4], alloc::vec![event_capability(), event_capability()])).expect("the head");
+	let rival = Arc::downgrade(&b);
+	super::arm_race(&b, super::RacePoint::BeforeTake, move || {
+		BOOKED[0].store(booked(), Ordering::SeqCst);
+		let taken = rival.upgrade().expect("the endpoint both receive from").recv().expect("the head, taken by the other receiver");
+		assert_eq!(taken.bytes[0], 1, "the message the first look was at");
+	});
+	super::arm_race(&b, super::RacePoint::TakeFoundNothing, move || {
+		a.send(Message::new(alloc::vec![2u8; 4], alloc::vec![event_capability()])).expect("the last message");
+		drop(a);
+	});
+	super::arm_race(&b, super::RacePoint::BeforeTake, || BOOKED[1].store(booked(), Ordering::SeqCst));
+	sched::spawn_with_object(receiver, b, Rights::ALL);
+	sched::run_until_idle();
+	assert!(RECEIVED.load(Ordering::SeqCst), "the receiver ran to completion");
+	assert_eq!(BOOKED[0].load(Ordering::SeqCst), 2, "the first head was reserved for as it was");
+	assert_eq!(BOOKED[1].load(Ordering::SeqCst), 1, "that reservation went back and the new head got its own");
+	assert_eq!(BOOKED[2].load(Ordering::SeqCst), 0, "and nothing stays booked after the receive");
 }

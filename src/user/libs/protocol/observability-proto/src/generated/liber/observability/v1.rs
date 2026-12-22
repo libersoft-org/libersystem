@@ -1074,10 +1074,10 @@ pub mod system_graph {
 #[derive(Clone, Debug, PartialEq)]
 pub struct SupervisorStat {
 	pub name: String,
-	/// What the supervisor OBSERVES: absent, starting, ready, stopping, stopped or failed. Six
-	/// words, and `starting` and `stopping` are the two that had no name - a process that had been
+	/// What the supervisor OBSERVES: pending, starting, running, waiting, stopping, stopped or
+	/// failed. `starting` and `stopping` are the two that had no name - a process that had been
 	/// launched and had not reported in used to be called running, which is the one thing it
-	/// certainly was not.
+	/// certainly was not - and `waiting` is a service that failed and is started again at `due-ms`.
 	pub state: String,
 	/// What the supervisor WANTS: running or stopped. A separate field, because a service somebody
 	/// stopped on purpose and one that never came up are otherwise the same observation.
@@ -1091,6 +1091,14 @@ pub struct SupervisorStat {
 	pub restarts: u32,
 	pub watchdog_trips: u32,
 	pub last_failure: String,
+	/// THE RESTART POLICY IN FORCE, every parameter of it, in the form its stored records are written
+	/// in: `attempts=5 delay=1s backoff=2 max-delay=1min reset-after=10min then=stop`. Empty for a
+	/// row that has none: a driver's is per device, in its binding.
+	pub policy: String,
+	/// How many of `attempts` this run of failures has spent.
+	pub spent: u32,
+	/// How many milliseconds until the next attempt, while one is waited for. `none` when none is.
+	pub due_ms: Option<u64>,
 }
 
 impl SupervisorStat {
@@ -1137,6 +1145,17 @@ impl SupervisorStat {
 		w.u32(self.restarts)?;
 		w.u32(self.watchdog_trips)?;
 		w.bytes_lp(self.last_failure.as_bytes())?;
+		w.bytes_lp(self.policy.as_bytes())?;
+		w.u32(self.spent)?;
+		match &self.due_ms {
+			Some(v26) => {
+				w.u8(1)?;
+				w.u64(*v26)?;
+			}
+			None => {
+				w.u8(0)?;
+			}
+		}
 		Some(())
 	}
 	pub fn read(r: &mut Reader) -> Option<SupervisorStat> {
@@ -1148,7 +1167,10 @@ impl SupervisorStat {
 		let restarts = r.u32()?;
 		let watchdog_trips = r.u32()?;
 		let last_failure = r.string_lp()?;
-		Some(SupervisorStat { name, state, desired, epoch, last_reason, restarts, watchdog_trips, last_failure })
+		let policy = r.string_lp()?;
+		let spent = r.u32()?;
+		let due_ms = if r.tag()? { Some(r.u64()?) } else { None };
+		Some(SupervisorStat { name, state, desired, epoch, last_reason, restarts, watchdog_trips, last_failure, policy, spent, due_ms })
 	}
 }
 
@@ -1197,19 +1219,19 @@ pub mod supervisor {
 					let w = &mut writer;
 					w.u32(corr)?;
 					match &result {
-						Ok(v26) => {
+						Ok(v27) => {
 							w.u8(1)?;
-							if v26.len() > u16::MAX as usize {
+							if v27.len() > u16::MAX as usize {
 								return None;
 							}
-							w.u16(v26.len() as u16)?;
-							for v28 in v26.iter() {
-								v28.write(w)?;
+							w.u16(v27.len() as u16)?;
+							for v29 in v27.iter() {
+								v29.write(w)?;
 							}
 						}
-						Err(v27) => {
+						Err(v28) => {
 							w.u8(0)?;
-							v27.write(w)?;
+							v28.write(w)?;
 						}
 					}
 					Some(())
@@ -1339,13 +1361,13 @@ pub mod supervisor {
 				}
 				let value = if r.tag()? {
 					Ok({
-						let v29 = r.u16()? as usize;
-						let mut v30 = Vec::new();
-						v30.try_reserve_exact(v29).ok()?;
-						for _ in 0..v29 {
-							v30.push(SupervisorStat::read(r)?);
+						let v30 = r.u16()? as usize;
+						let mut v31 = Vec::new();
+						v31.try_reserve_exact(v30).ok()?;
+						for _ in 0..v30 {
+							v31.push(SupervisorStat::read(r)?);
 						}
-						v30
+						v31
 					})
 				} else {
 					Err(Error::read(r)?)
@@ -1367,6 +1389,521 @@ pub mod supervisor {
 	fn channel_invoke_status(chan: u64) -> Option<Result<Vec<SupervisorStat>, Error>> {
 		let mut client = Client::new(ipc_client::ChannelTransport { chan });
 		client.status()
+	}
+}
+
+/// One parameter of a restart policy, as an operator writes both: `delay` and `100ms`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RestartParameter {
+	pub name: String,
+	pub value: String,
+}
+
+impl RestartParameter {
+	pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+		let mut w = SliceWriter::new(out);
+		self.write(&mut w)?;
+		// `finish` refuses while a capability is recorded, because returning the
+		// length alone would drop it.
+		w.finish()
+	}
+	pub fn encode_vec(&self) -> Option<Vec<u8>> {
+		let mut w = VecWriter::new();
+		self.write(&mut w)?;
+		// `into_inner` refuses while a capability is recorded, because returning
+		// the bytes alone would drop it.
+		w.into_inner()
+	}
+	pub fn encode_message(&self) -> Option<(Vec<u8>, Handles)> {
+		let mut w = VecWriter::new();
+		self.write(&mut w)?;
+		Some(w.into_message())
+	}
+	pub fn decode(bytes: &[u8]) -> Option<RestartParameter> {
+		let mut r = Reader::new(bytes);
+		let value = RestartParameter::read(&mut r)?;
+		r.finish()?;
+		Some(value)
+	}
+	pub fn decode_message(bytes: &[u8], handles: &mut Handles) -> Option<RestartParameter> {
+		let mut r = Reader::with_handles(bytes, handles);
+		let value = RestartParameter::read(&mut r)?;
+		r.finish()?;
+		// The frame is good, so the capabilities it carried are the value's now. A
+		// refusal above leaves them in the caller's list, which is the half that closes.
+		handles.clear();
+		Some(value)
+	}
+	pub fn write<W: Sink>(&self, w: &mut W) -> Option<()> {
+		w.bytes_lp(self.name.as_bytes())?;
+		w.bytes_lp(self.value.as_bytes())?;
+		Some(())
+	}
+	pub fn read(r: &mut Reader) -> Option<RestartParameter> {
+		let name = r.string_lp()?;
+		let value = r.string_lp()?;
+		Some(RestartParameter { name, value })
+	}
+}
+
+/// What became of one stored record a change named.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum RestartOutcome {
+	/// Nothing was written, and `why` says what of the change cannot be.
+	Refused = 0,
+	/// Nothing was written, because it could not be sent or nobody could take it: ask again.
+	Again = 1,
+	/// It was sent, and whether it is on the disk is not known. The policy in force is the last
+	/// one confirmed until the record has been read back.
+	Uncertain = 2,
+	/// It is on the disk, and the drivers' supervisor has not said yet that it runs under it.
+	Pending = 3,
+	/// It is on the disk and in force.
+	Applied = 4,
+}
+
+impl RestartOutcome {
+	pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+		let mut w = SliceWriter::new(out);
+		self.write(&mut w)?;
+		// `finish` refuses while a capability is recorded, because returning the
+		// length alone would drop it.
+		w.finish()
+	}
+	pub fn encode_vec(&self) -> Option<Vec<u8>> {
+		let mut w = VecWriter::new();
+		self.write(&mut w)?;
+		// `into_inner` refuses while a capability is recorded, because returning
+		// the bytes alone would drop it.
+		w.into_inner()
+	}
+	pub fn encode_message(&self) -> Option<(Vec<u8>, Handles)> {
+		let mut w = VecWriter::new();
+		self.write(&mut w)?;
+		Some(w.into_message())
+	}
+	pub fn decode(bytes: &[u8]) -> Option<RestartOutcome> {
+		let mut r = Reader::new(bytes);
+		let value = RestartOutcome::read(&mut r)?;
+		r.finish()?;
+		Some(value)
+	}
+	pub fn decode_message(bytes: &[u8], handles: &mut Handles) -> Option<RestartOutcome> {
+		let mut r = Reader::with_handles(bytes, handles);
+		let value = RestartOutcome::read(&mut r)?;
+		r.finish()?;
+		// The frame is good, so the capabilities it carried are the value's now. A
+		// refusal above leaves them in the caller's list, which is the half that closes.
+		handles.clear();
+		Some(value)
+	}
+	pub fn write<W: Sink>(&self, w: &mut W) -> Option<()> {
+		w.u8(*self as u8)
+	}
+	pub fn read(r: &mut Reader) -> Option<RestartOutcome> {
+		match r.u8()? {
+			0 => Some(RestartOutcome::Refused),
+			1 => Some(RestartOutcome::Again),
+			2 => Some(RestartOutcome::Uncertain),
+			3 => Some(RestartOutcome::Pending),
+			4 => Some(RestartOutcome::Applied),
+			_ => None,
+		}
+	}
+}
+
+/// One record: whose it is - `services`, `drivers`, `service.NAME` or `driver.NAME` - and how the
+/// change to it ended.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RestartChange {
+	pub target: String,
+	pub outcome: RestartOutcome,
+	pub why: String,
+}
+
+impl RestartChange {
+	pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+		let mut w = SliceWriter::new(out);
+		self.write(&mut w)?;
+		// `finish` refuses while a capability is recorded, because returning the
+		// length alone would drop it.
+		w.finish()
+	}
+	pub fn encode_vec(&self) -> Option<Vec<u8>> {
+		let mut w = VecWriter::new();
+		self.write(&mut w)?;
+		// `into_inner` refuses while a capability is recorded, because returning
+		// the bytes alone would drop it.
+		w.into_inner()
+	}
+	pub fn encode_message(&self) -> Option<(Vec<u8>, Handles)> {
+		let mut w = VecWriter::new();
+		self.write(&mut w)?;
+		Some(w.into_message())
+	}
+	pub fn decode(bytes: &[u8]) -> Option<RestartChange> {
+		let mut r = Reader::new(bytes);
+		let value = RestartChange::read(&mut r)?;
+		r.finish()?;
+		Some(value)
+	}
+	pub fn decode_message(bytes: &[u8], handles: &mut Handles) -> Option<RestartChange> {
+		let mut r = Reader::with_handles(bytes, handles);
+		let value = RestartChange::read(&mut r)?;
+		r.finish()?;
+		// The frame is good, so the capabilities it carried are the value's now. A
+		// refusal above leaves them in the caller's list, which is the half that closes.
+		handles.clear();
+		Some(value)
+	}
+	pub fn write<W: Sink>(&self, w: &mut W) -> Option<()> {
+		w.bytes_lp(self.target.as_bytes())?;
+		self.outcome.write(w)?;
+		w.bytes_lp(self.why.as_bytes())?;
+		Some(())
+	}
+	pub fn read(r: &mut Reader) -> Option<RestartChange> {
+		let target = r.string_lp()?;
+		let outcome = RestartOutcome::read(r)?;
+		let why = r.string_lp()?;
+		Some(RestartChange { target, outcome, why })
+	}
+}
+
+/// THE RESTART SETTINGS' ONE WRITER. ServiceManager serves it, because it alone may write the
+/// records and is the first to run under them; PermissionManager mints each operator its own
+/// connection. Reading them back is an ordinary read of the configuration tree.
+// interface `restart-policy` over a channel: opcodes, a Service trait + dispatch, and a Client.
+pub mod restart_policy {
+	use super::*;
+	use crate::codec::{Reader, Sink, SliceWriter, Transport, TransportError, VecWriter};
+	use alloc::vec::Vec;
+
+	pub const OP_SET: u16 = 1;
+	pub const OP_RESET: u16 = 2;
+
+	pub trait Service {
+		/// Put `parameters` over what is stored for `target`, leaving every parameter not named as it
+		/// was. All of them are checked before anything is written.
+		fn set(&mut self, target: String, parameters: Vec<RestartParameter>) -> Result<Vec<RestartChange>, Error>;
+		/// Remove what is stored for `target`; empty removes both defaults and leaves every record of
+		/// one service or driver.
+		fn reset(&mut self, target: String) -> Result<Vec<RestartChange>, Error>;
+	}
+
+	pub fn dispatch<S: Service>(service: &mut S, request: &[u8], request_handles: &mut Handles, out: &mut [u8], reply_handles: &mut Handles) -> Option<usize> {
+		let mut reader = Reader::with_handle_list(request, request_handles);
+		let r = &mut reader;
+		let op = r.u16()?;
+		let corr = r.u32()?;
+		let mut writer = SliceWriter::new(out);
+		if op == PROTOCOL_INFO_OP {
+			r.finish()?;
+			request_handles.clear();
+			let w = &mut writer;
+			w.u32(corr)?;
+			w.bytes_lp(b"liber:observability")?;
+			w.u32(1)?;
+			match Handles::try_from_slice(writer.handles()) {
+				Some(taken) => *reply_handles = taken,
+				None => return None,
+			}
+			return Some(writer.pos());
+		}
+		match op {
+			OP_SET => {
+				let target = r.string_lp()?;
+				let parameters = {
+					let v32 = r.u16()? as usize;
+					let mut v33 = Vec::new();
+					v33.try_reserve_exact(v32).ok()?;
+					for _ in 0..v32 {
+						v33.push(RestartParameter::read(r)?);
+					}
+					v33
+				};
+				r.finish()?;
+				request_handles.clear();
+				let result = service.set(target, parameters);
+				let encoded: Option<()> = (|| {
+					let w = &mut writer;
+					w.u32(corr)?;
+					match &result {
+						Ok(v34) => {
+							w.u8(1)?;
+							if v34.len() > u16::MAX as usize {
+								return None;
+							}
+							w.u16(v34.len() as u16)?;
+							for v36 in v34.iter() {
+								v36.write(w)?;
+							}
+						}
+						Err(v35) => {
+							w.u8(0)?;
+							v35.write(w)?;
+						}
+					}
+					Some(())
+				})();
+				if encoded.is_none() {
+					if writer.has_handle() {
+						match Handles::try_from_slice(writer.handles()) {
+							Some(taken) => *reply_handles = taken,
+							None => {}
+						}
+						return None;
+					}
+					// the reply outgrew the caller's buffer: replace it with a typed
+					// error, so the client sees a failure instead of hanging.
+					writer.reset();
+					let w = &mut writer;
+					w.u32(corr)?;
+					w.u8(0)?;
+					Error::Again.write(w)?;
+				}
+			}
+			OP_RESET => {
+				let target = r.string_lp()?;
+				r.finish()?;
+				request_handles.clear();
+				let result = service.reset(target);
+				let encoded: Option<()> = (|| {
+					let w = &mut writer;
+					w.u32(corr)?;
+					match &result {
+						Ok(v37) => {
+							w.u8(1)?;
+							if v37.len() > u16::MAX as usize {
+								return None;
+							}
+							w.u16(v37.len() as u16)?;
+							for v39 in v37.iter() {
+								v39.write(w)?;
+							}
+						}
+						Err(v38) => {
+							w.u8(0)?;
+							v38.write(w)?;
+						}
+					}
+					Some(())
+				})();
+				if encoded.is_none() {
+					if writer.has_handle() {
+						match Handles::try_from_slice(writer.handles()) {
+							Some(taken) => *reply_handles = taken,
+							None => {}
+						}
+						return None;
+					}
+					// the reply outgrew the caller's buffer: replace it with a typed
+					// error, so the client sees a failure instead of hanging.
+					writer.reset();
+					let w = &mut writer;
+					w.u32(corr)?;
+					w.u8(0)?;
+					Error::Again.write(w)?;
+				}
+			}
+			_ => return None,
+		}
+		match Handles::try_from_slice(writer.handles()) {
+			Some(taken) => *reply_handles = taken,
+			None => return None,
+		}
+		Some(writer.pos())
+	}
+
+	fn transport_outcome(error: TransportError) -> Error {
+		match error {
+			// The request never left this process, so nothing happened and trying
+			// again is safe - which is what `again` says.
+			TransportError::SendRefused | TransportError::NoRoute => Error::Again,
+			// It went out and no answer came back. The server may have acted before
+			// it died or before the deadline; nobody knows, and `commit-uncertain` is
+			// the answer `base.error` grew so a caller is not forced to guess.
+			// The reply could not be held, or arrived and broke the framing rules. In
+			// both the server ANSWERED, so it acted; this end simply cannot read what
+			// it said, which is the same position as never hearing back.
+			TransportError::PeerClosed | TransportError::ReceiveFailed | TransportError::TimedOut | TransportError::NoMemory | TransportError::Malformed => Error::CommitUncertain,
+		}
+	}
+
+	pub struct Client<T: Transport> {
+		transport: T,
+		corr: u32,
+		deadline: u64,
+		last_error: Option<TransportError>,
+	}
+
+	impl<T: Transport> Client<T> {
+		pub fn new(transport: T) -> Client<T> {
+			Client { transport, corr: 0, deadline: 0, last_error: None }
+		}
+		pub fn with_deadline(transport: T, deadline: u64) -> Client<T> {
+			Client { transport, corr: 0, deadline, last_error: None }
+		}
+		pub fn set_deadline(&mut self, deadline: u64) {
+			self.deadline = deadline;
+		}
+		pub fn last_error(&self) -> Option<TransportError> {
+			self.last_error
+		}
+		pub fn into_transport(self) -> T {
+			self.transport
+		}
+		fn next_corr(&mut self) -> u32 {
+			let c = self.corr;
+			self.corr = self.corr.wrapping_add(1);
+			c
+		}
+		pub fn protocol_info(&mut self) -> Option<(String, u32)> {
+			let corr = self.next_corr();
+			let mut writer = VecWriter::new();
+			let w = &mut writer;
+			w.u16(PROTOCOL_INFO_OP)?;
+			w.u32(corr)?;
+			// No parameter, so no capability: `into_inner` says so rather than this
+			// line assuming it.
+			let request = writer.into_inner()?;
+			let mut reply_handles = Handles::new();
+			let reply = self
+				.transport
+				.call(&request, &[], &mut reply_handles, self.deadline)
+				.map_err(|e| {
+					self.last_error = Some(e);
+					e
+				})
+				.ok()?;
+			if !reply_handles.is_empty() {
+				self.transport.discard_handles(reply_handles.as_slice());
+				return None;
+			}
+			let mut reader = Reader::new(&reply);
+			let r = &mut reader;
+			if r.u32()? != corr {
+				return None;
+			}
+			let package = r.string_lp()?;
+			let version = r.u32()?;
+			r.finish()?;
+			Some((package, version))
+		}
+		pub fn set(&mut self, target: &str, parameters: &[RestartParameter]) -> Option<Result<Vec<RestartChange>, Error>> {
+			let corr = self.next_corr();
+			let mut writer = VecWriter::new();
+			let w = &mut writer;
+			w.u16(OP_SET)?;
+			w.u32(corr)?;
+			w.bytes_lp(target.as_bytes())?;
+			if parameters.len() > u16::MAX as usize {
+				return None;
+			}
+			w.u16(parameters.len() as u16)?;
+			for v40 in parameters.iter() {
+				v40.write(w)?;
+			}
+			// One call for both halves: the bytes cannot be taken without them.
+			let (request, request_handles) = writer.into_message();
+			let mut reply_handles = Handles::new();
+			let reply = match self.transport.call(&request, request_handles.as_slice(), &mut reply_handles, self.deadline) {
+				Ok(reply) => reply,
+				Err(e) => {
+					self.last_error = Some(e);
+					return Some(Err(transport_outcome(e)));
+				}
+			};
+			let mut reader = Reader::with_handle_list(&reply, &reply_handles);
+			let decoded = (|| {
+				let r = &mut reader;
+				if r.u32()? != corr {
+					return None;
+				}
+				let value = if r.tag()? {
+					Ok({
+						let v41 = r.u16()? as usize;
+						let mut v42 = Vec::new();
+						v42.try_reserve_exact(v41).ok()?;
+						for _ in 0..v41 {
+							v42.push(RestartChange::read(r)?);
+						}
+						v42
+					})
+				} else {
+					Err(Error::read(r)?)
+				};
+				r.finish()?;
+				Some(value)
+			})();
+			if decoded.is_none() {
+				self.transport.discard_handles(reply_handles.as_slice());
+				return None;
+			}
+			decoded
+		}
+		pub fn reset(&mut self, target: &str) -> Option<Result<Vec<RestartChange>, Error>> {
+			let corr = self.next_corr();
+			let mut writer = VecWriter::new();
+			let w = &mut writer;
+			w.u16(OP_RESET)?;
+			w.u32(corr)?;
+			w.bytes_lp(target.as_bytes())?;
+			// One call for both halves: the bytes cannot be taken without them.
+			let (request, request_handles) = writer.into_message();
+			let mut reply_handles = Handles::new();
+			let reply = match self.transport.call(&request, request_handles.as_slice(), &mut reply_handles, self.deadline) {
+				Ok(reply) => reply,
+				Err(e) => {
+					self.last_error = Some(e);
+					return Some(Err(transport_outcome(e)));
+				}
+			};
+			let mut reader = Reader::with_handle_list(&reply, &reply_handles);
+			let decoded = (|| {
+				let r = &mut reader;
+				if r.u32()? != corr {
+					return None;
+				}
+				let value = if r.tag()? {
+					Ok({
+						let v43 = r.u16()? as usize;
+						let mut v44 = Vec::new();
+						v44.try_reserve_exact(v43).ok()?;
+						for _ in 0..v43 {
+							v44.push(RestartChange::read(r)?);
+						}
+						v44
+					})
+				} else {
+					Err(Error::read(r)?)
+				};
+				r.finish()?;
+				Some(value)
+			})();
+			if decoded.is_none() {
+				self.transport.discard_handles(reply_handles.as_slice());
+				return None;
+			}
+			decoded
+		}
+	}
+
+	#[cfg(feature = "channel-client-impl")]
+	#[inline(never)]
+	#[unsafe(export_name = "liber_channel_impl_liber_observability_restart_policy_set")]
+	fn channel_invoke_set(chan: u64, target: &str, parameters: &[RestartParameter]) -> Option<Result<Vec<RestartChange>, Error>> {
+		let mut client = Client::new(ipc_client::ChannelTransport { chan });
+		client.set(target, parameters)
+	}
+
+	#[cfg(feature = "channel-client-impl")]
+	#[inline(never)]
+	#[unsafe(export_name = "liber_channel_impl_liber_observability_restart_policy_reset")]
+	fn channel_invoke_reset(chan: u64, target: &str) -> Option<Result<Vec<RestartChange>, Error>> {
+		let mut client = Client::new(ipc_client::ChannelTransport { chan });
+		client.reset(target)
 	}
 }
 
@@ -1420,13 +1957,13 @@ pub mod supervisor_liveness {
 					let w = &mut writer;
 					w.u32(corr)?;
 					match &result {
-						Ok(v31) => {
+						Ok(v45) => {
 							w.u8(1)?;
-							w.u64(*v31)?;
+							w.u64(*v45)?;
 						}
-						Err(v32) => {
+						Err(v46) => {
 							w.u8(0)?;
-							v32.write(w)?;
+							v46.write(w)?;
 						}
 					}
 					Some(())
@@ -1823,13 +2360,13 @@ impl Component {
 		out.push(',');
 		out.push_str("\"deps\":");
 		out.push('[');
-		let mut v34 = true;
-		for v33 in self.deps.iter() {
-			if !v34 {
+		let mut v48 = true;
+		for v47 in self.deps.iter() {
+			if !v48 {
 				out.push(',');
 			}
-			v34 = false;
-			crate::codec::json_escape(v33, out);
+			v48 = false;
+			crate::codec::json_escape(v47, out);
 		}
 		out.push(']');
 		out.push(',');
@@ -1838,13 +2375,13 @@ impl Component {
 		out.push(',');
 		out.push_str("\"resources\":");
 		out.push('[');
-		let mut v36 = true;
-		for v35 in self.resources.iter() {
-			if !v36 {
+		let mut v50 = true;
+		for v49 in self.resources.iter() {
+			if !v50 {
 				out.push(',');
 			}
-			v36 = false;
-			v35.to_json_into(out);
+			v50 = false;
+			v49.to_json_into(out);
 		}
 		out.push(']');
 		out.push('}');
@@ -1862,13 +2399,13 @@ impl Component {
 		out.push_str(", ");
 		out.push_str("deps=");
 		out.push('[');
-		let mut v38 = true;
-		for v37 in self.deps.iter() {
-			if !v38 {
+		let mut v52 = true;
+		for v51 in self.deps.iter() {
+			if !v52 {
 				out.push_str(", ");
 			}
-			v38 = false;
-			out.push_str(v37);
+			v52 = false;
+			out.push_str(v51);
 		}
 		out.push(']');
 		out.push_str(", ");
@@ -1877,13 +2414,13 @@ impl Component {
 		out.push_str(", ");
 		out.push_str("resources=");
 		out.push('[');
-		let mut v40 = true;
-		for v39 in self.resources.iter() {
-			if !v40 {
+		let mut v54 = true;
+		for v53 in self.resources.iter() {
+			if !v54 {
 				out.push_str(", ");
 			}
-			v40 = false;
-			v39.to_text_into(out);
+			v54 = false;
+			v53.to_text_into(out);
 		}
 		out.push(']');
 		out.push('}');
@@ -1898,15 +2435,15 @@ impl Component {
 		self.state.to_cbor_into(out);
 		crate::codec::cbor::text(out, "deps");
 		crate::codec::cbor::array(out, self.deps.len());
-		for v41 in self.deps.iter() {
-			crate::codec::cbor::text(out, v41);
+		for v55 in self.deps.iter() {
+			crate::codec::cbor::text(out, v55);
 		}
 		crate::codec::cbor::text(out, "counters");
 		self.counters.to_cbor_into(out);
 		crate::codec::cbor::text(out, "resources");
 		crate::codec::cbor::array(out, self.resources.len());
-		for v42 in self.resources.iter() {
-			v42.to_cbor_into(out);
+		for v56 in self.resources.iter() {
+			v56.to_cbor_into(out);
 		}
 	}
 }
@@ -2156,25 +2693,25 @@ impl CoreIdle {
 		out.push(',');
 		out.push_str("\"sources\":");
 		out.push('[');
-		let mut v44 = true;
-		for v43 in self.sources.iter() {
-			if !v44 {
+		let mut v58 = true;
+		for v57 in self.sources.iter() {
+			if !v58 {
 				out.push(',');
 			}
-			v44 = false;
-			v43.to_json_into(out);
+			v58 = false;
+			v57.to_json_into(out);
 		}
 		out.push(']');
 		out.push(',');
 		out.push_str("\"states\":");
 		out.push('[');
-		let mut v46 = true;
-		for v45 in self.states.iter() {
-			if !v46 {
+		let mut v60 = true;
+		for v59 in self.states.iter() {
+			if !v60 {
 				out.push(',');
 			}
-			v46 = false;
-			v45.to_json_into(out);
+			v60 = false;
+			v59.to_json_into(out);
 		}
 		out.push(']');
 		out.push(',');
@@ -2186,13 +2723,13 @@ impl CoreIdle {
 		out.push(',');
 		out.push_str("\"levels\":");
 		out.push('[');
-		let mut v48 = true;
-		for v47 in self.levels.iter() {
-			if !v48 {
+		let mut v62 = true;
+		for v61 in self.levels.iter() {
+			if !v62 {
 				out.push(',');
 			}
-			v48 = false;
-			v47.to_json_into(out);
+			v62 = false;
+			v61.to_json_into(out);
 		}
 		out.push(']');
 		out.push(',');
@@ -2240,25 +2777,25 @@ impl CoreIdle {
 		out.push_str(", ");
 		out.push_str("sources=");
 		out.push('[');
-		let mut v50 = true;
-		for v49 in self.sources.iter() {
-			if !v50 {
+		let mut v64 = true;
+		for v63 in self.sources.iter() {
+			if !v64 {
 				out.push_str(", ");
 			}
-			v50 = false;
-			v49.to_text_into(out);
+			v64 = false;
+			v63.to_text_into(out);
 		}
 		out.push(']');
 		out.push_str(", ");
 		out.push_str("states=");
 		out.push('[');
-		let mut v52 = true;
-		for v51 in self.states.iter() {
-			if !v52 {
+		let mut v66 = true;
+		for v65 in self.states.iter() {
+			if !v66 {
 				out.push_str(", ");
 			}
-			v52 = false;
-			v51.to_text_into(out);
+			v66 = false;
+			v65.to_text_into(out);
 		}
 		out.push(']');
 		out.push_str(", ");
@@ -2270,13 +2807,13 @@ impl CoreIdle {
 		out.push_str(", ");
 		out.push_str("levels=");
 		out.push('[');
-		let mut v54 = true;
-		for v53 in self.levels.iter() {
-			if !v54 {
+		let mut v68 = true;
+		for v67 in self.levels.iter() {
+			if !v68 {
 				out.push_str(", ");
 			}
-			v54 = false;
-			v53.to_text_into(out);
+			v68 = false;
+			v67.to_text_into(out);
 		}
 		out.push(']');
 		out.push_str(", ");
@@ -2317,13 +2854,13 @@ impl CoreIdle {
 		crate::codec::cbor::uint(out, self.wakes_device as u64);
 		crate::codec::cbor::text(out, "sources");
 		crate::codec::cbor::array(out, self.sources.len());
-		for v55 in self.sources.iter() {
-			v55.to_cbor_into(out);
+		for v69 in self.sources.iter() {
+			v69.to_cbor_into(out);
 		}
 		crate::codec::cbor::text(out, "states");
 		crate::codec::cbor::array(out, self.states.len());
-		for v56 in self.states.iter() {
-			v56.to_cbor_into(out);
+		for v70 in self.states.iter() {
+			v70.to_cbor_into(out);
 		}
 		crate::codec::cbor::text(out, "perf-levels");
 		crate::codec::cbor::uint(out, self.perf_levels as u64);
@@ -2331,8 +2868,8 @@ impl CoreIdle {
 		crate::codec::cbor::uint(out, self.perf_level as u64);
 		crate::codec::cbor::text(out, "levels");
 		crate::codec::cbor::array(out, self.levels.len());
-		for v57 in self.levels.iter() {
-			v57.to_cbor_into(out);
+		for v71 in self.levels.iter() {
+			v71.to_cbor_into(out);
 		}
 		crate::codec::cbor::text(out, "window-cap");
 		crate::codec::cbor::uint(out, self.window_cap as u64);
@@ -2369,37 +2906,37 @@ impl Graph {
 		out.push('{');
 		out.push_str("\"components\":");
 		out.push('[');
-		let mut v59 = true;
-		for v58 in self.components.iter() {
-			if !v59 {
+		let mut v73 = true;
+		for v72 in self.components.iter() {
+			if !v73 {
 				out.push(',');
 			}
-			v59 = false;
-			v58.to_json_into(out);
+			v73 = false;
+			v72.to_json_into(out);
 		}
 		out.push(']');
 		out.push(',');
 		out.push_str("\"spans\":");
 		out.push('[');
-		let mut v61 = true;
-		for v60 in self.spans.iter() {
-			if !v61 {
+		let mut v75 = true;
+		for v74 in self.spans.iter() {
+			if !v75 {
 				out.push(',');
 			}
-			v61 = false;
-			v60.to_json_into(out);
+			v75 = false;
+			v74.to_json_into(out);
 		}
 		out.push(']');
 		out.push(',');
 		out.push_str("\"cores\":");
 		out.push('[');
-		let mut v63 = true;
-		for v62 in self.cores.iter() {
-			if !v63 {
+		let mut v77 = true;
+		for v76 in self.cores.iter() {
+			if !v77 {
 				out.push(',');
 			}
-			v63 = false;
-			v62.to_json_into(out);
+			v77 = false;
+			v76.to_json_into(out);
 		}
 		out.push(']');
 		out.push('}');
@@ -2408,37 +2945,37 @@ impl Graph {
 		out.push('{');
 		out.push_str("components=");
 		out.push('[');
-		let mut v65 = true;
-		for v64 in self.components.iter() {
-			if !v65 {
+		let mut v79 = true;
+		for v78 in self.components.iter() {
+			if !v79 {
 				out.push_str(", ");
 			}
-			v65 = false;
-			v64.to_text_into(out);
+			v79 = false;
+			v78.to_text_into(out);
 		}
 		out.push(']');
 		out.push_str(", ");
 		out.push_str("spans=");
 		out.push('[');
-		let mut v67 = true;
-		for v66 in self.spans.iter() {
-			if !v67 {
+		let mut v81 = true;
+		for v80 in self.spans.iter() {
+			if !v81 {
 				out.push_str(", ");
 			}
-			v67 = false;
-			v66.to_text_into(out);
+			v81 = false;
+			v80.to_text_into(out);
 		}
 		out.push(']');
 		out.push_str(", ");
 		out.push_str("cores=");
 		out.push('[');
-		let mut v69 = true;
-		for v68 in self.cores.iter() {
-			if !v69 {
+		let mut v83 = true;
+		for v82 in self.cores.iter() {
+			if !v83 {
 				out.push_str(", ");
 			}
-			v69 = false;
-			v68.to_text_into(out);
+			v83 = false;
+			v82.to_text_into(out);
 		}
 		out.push(']');
 		out.push('}');
@@ -2447,18 +2984,18 @@ impl Graph {
 		crate::codec::cbor::map(out, 3);
 		crate::codec::cbor::text(out, "components");
 		crate::codec::cbor::array(out, self.components.len());
-		for v70 in self.components.iter() {
-			v70.to_cbor_into(out);
+		for v84 in self.components.iter() {
+			v84.to_cbor_into(out);
 		}
 		crate::codec::cbor::text(out, "spans");
 		crate::codec::cbor::array(out, self.spans.len());
-		for v71 in self.spans.iter() {
-			v71.to_cbor_into(out);
+		for v85 in self.spans.iter() {
+			v85.to_cbor_into(out);
 		}
 		crate::codec::cbor::text(out, "cores");
 		crate::codec::cbor::array(out, self.cores.len());
-		for v72 in self.cores.iter() {
-			v72.to_cbor_into(out);
+		for v86 in self.cores.iter() {
+			v86.to_cbor_into(out);
 		}
 	}
 }
@@ -2504,6 +3041,22 @@ impl SupervisorStat {
 		out.push(',');
 		out.push_str("\"last-failure\":");
 		crate::codec::json_escape(&self.last_failure, out);
+		out.push(',');
+		out.push_str("\"policy\":");
+		crate::codec::json_escape(&self.policy, out);
+		out.push(',');
+		out.push_str("\"spent\":");
+		let _ = write!(out, "{}", self.spent);
+		out.push(',');
+		out.push_str("\"due-ms\":");
+		match &self.due_ms {
+			Some(v87) => {
+				let _ = write!(out, "{}", v87);
+			}
+			None => {
+				out.push_str("null");
+			}
+		}
 		out.push('}');
 	}
 	pub fn to_text_into(&self, out: &mut String) {
@@ -2531,10 +3084,26 @@ impl SupervisorStat {
 		out.push_str(", ");
 		out.push_str("last-failure=");
 		out.push_str(&self.last_failure);
+		out.push_str(", ");
+		out.push_str("policy=");
+		out.push_str(&self.policy);
+		out.push_str(", ");
+		out.push_str("spent=");
+		let _ = write!(out, "{}", self.spent);
+		out.push_str(", ");
+		out.push_str("due-ms=");
+		match &self.due_ms {
+			Some(v88) => {
+				let _ = write!(out, "{}", v88);
+			}
+			None => {
+				out.push('-');
+			}
+		}
 		out.push('}');
 	}
 	pub fn to_cbor_into(&self, out: &mut Vec<u8>) {
-		crate::codec::cbor::map(out, 8);
+		crate::codec::cbor::map(out, 11);
 		crate::codec::cbor::text(out, "name");
 		crate::codec::cbor::text(out, &self.name);
 		crate::codec::cbor::text(out, "state");
@@ -2551,6 +3120,158 @@ impl SupervisorStat {
 		crate::codec::cbor::uint(out, self.watchdog_trips as u64);
 		crate::codec::cbor::text(out, "last-failure");
 		crate::codec::cbor::text(out, &self.last_failure);
+		crate::codec::cbor::text(out, "policy");
+		crate::codec::cbor::text(out, &self.policy);
+		crate::codec::cbor::text(out, "spent");
+		crate::codec::cbor::uint(out, self.spent as u64);
+		crate::codec::cbor::text(out, "due-ms");
+		match &self.due_ms {
+			Some(v89) => {
+				crate::codec::cbor::uint(out, *v89 as u64);
+			}
+			None => {
+				crate::codec::cbor::null(out);
+			}
+		}
+	}
+}
+
+impl RestartParameter {
+	pub fn to_json(&self) -> String {
+		let mut s = String::new();
+		self.to_json_into(&mut s);
+		s
+	}
+	pub fn to_text(&self) -> String {
+		let mut s = String::new();
+		self.to_text_into(&mut s);
+		s
+	}
+	pub fn to_cbor(&self) -> Vec<u8> {
+		let mut v = Vec::new();
+		self.to_cbor_into(&mut v);
+		v
+	}
+	pub fn to_json_into(&self, out: &mut String) {
+		out.push('{');
+		out.push_str("\"name\":");
+		crate::codec::json_escape(&self.name, out);
+		out.push(',');
+		out.push_str("\"value\":");
+		crate::codec::json_escape(&self.value, out);
+		out.push('}');
+	}
+	pub fn to_text_into(&self, out: &mut String) {
+		out.push('{');
+		out.push_str("name=");
+		out.push_str(&self.name);
+		out.push_str(", ");
+		out.push_str("value=");
+		out.push_str(&self.value);
+		out.push('}');
+	}
+	pub fn to_cbor_into(&self, out: &mut Vec<u8>) {
+		crate::codec::cbor::map(out, 2);
+		crate::codec::cbor::text(out, "name");
+		crate::codec::cbor::text(out, &self.name);
+		crate::codec::cbor::text(out, "value");
+		crate::codec::cbor::text(out, &self.value);
+	}
+}
+
+impl RestartOutcome {
+	pub fn to_json(&self) -> String {
+		let mut s = String::new();
+		self.to_json_into(&mut s);
+		s
+	}
+	pub fn to_text(&self) -> String {
+		let mut s = String::new();
+		self.to_text_into(&mut s);
+		s
+	}
+	pub fn to_cbor(&self) -> Vec<u8> {
+		let mut v = Vec::new();
+		self.to_cbor_into(&mut v);
+		v
+	}
+	pub fn to_json_into(&self, out: &mut String) {
+		match self {
+			RestartOutcome::Refused => out.push_str("\"refused\""),
+			RestartOutcome::Again => out.push_str("\"again\""),
+			RestartOutcome::Uncertain => out.push_str("\"uncertain\""),
+			RestartOutcome::Pending => out.push_str("\"pending\""),
+			RestartOutcome::Applied => out.push_str("\"applied\""),
+		}
+	}
+	pub fn to_text_into(&self, out: &mut String) {
+		match self {
+			RestartOutcome::Refused => out.push_str("refused"),
+			RestartOutcome::Again => out.push_str("again"),
+			RestartOutcome::Uncertain => out.push_str("uncertain"),
+			RestartOutcome::Pending => out.push_str("pending"),
+			RestartOutcome::Applied => out.push_str("applied"),
+		}
+	}
+	pub fn to_cbor_into(&self, out: &mut Vec<u8>) {
+		match self {
+			RestartOutcome::Refused => crate::codec::cbor::text(out, "refused"),
+			RestartOutcome::Again => crate::codec::cbor::text(out, "again"),
+			RestartOutcome::Uncertain => crate::codec::cbor::text(out, "uncertain"),
+			RestartOutcome::Pending => crate::codec::cbor::text(out, "pending"),
+			RestartOutcome::Applied => crate::codec::cbor::text(out, "applied"),
+		}
+	}
+}
+
+impl RestartChange {
+	pub fn to_json(&self) -> String {
+		let mut s = String::new();
+		self.to_json_into(&mut s);
+		s
+	}
+	pub fn to_text(&self) -> String {
+		let mut s = String::new();
+		self.to_text_into(&mut s);
+		s
+	}
+	pub fn to_cbor(&self) -> Vec<u8> {
+		let mut v = Vec::new();
+		self.to_cbor_into(&mut v);
+		v
+	}
+	pub fn to_json_into(&self, out: &mut String) {
+		out.push('{');
+		out.push_str("\"target\":");
+		crate::codec::json_escape(&self.target, out);
+		out.push(',');
+		out.push_str("\"outcome\":");
+		self.outcome.to_json_into(out);
+		out.push(',');
+		out.push_str("\"why\":");
+		crate::codec::json_escape(&self.why, out);
+		out.push('}');
+	}
+	pub fn to_text_into(&self, out: &mut String) {
+		out.push('{');
+		out.push_str("target=");
+		out.push_str(&self.target);
+		out.push_str(", ");
+		out.push_str("outcome=");
+		self.outcome.to_text_into(out);
+		out.push_str(", ");
+		out.push_str("why=");
+		out.push_str(&self.why);
+		out.push('}');
+	}
+	pub fn to_cbor_into(&self, out: &mut Vec<u8>) {
+		crate::codec::cbor::map(out, 3);
+		crate::codec::cbor::text(out, "target");
+		crate::codec::cbor::text(out, &self.target);
+		crate::codec::cbor::text(out, "outcome");
+		self.outcome.to_cbor_into(out);
+		crate::codec::cbor::text(out, "why");
+		crate::codec::cbor::text(out, &self.why);
 	}
 }
 

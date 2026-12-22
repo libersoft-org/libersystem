@@ -1,4 +1,5 @@
 use super::{Domain, UNLIMITED};
+use crate::object::KernelObject;
 
 crate::tagged_test!(domain_hierarchy_charges_aggregate_and_refund, [Domain, Kernel], id = "kernel.object.domain.domain_hierarchy_charges_aggregate_and_refund", covers = ["kernel"]);
 fn domain_hierarchy_charges_aggregate_and_refund() {
@@ -170,4 +171,86 @@ fn page_tables_are_charged_to_the_domain_that_caused_them() {
 	drop(space);
 	assert_eq!(domain.account().memory().used(), before, "an address space that dies returns every page table it was charged for");
 	unsafe { frame::deallocate(data) };
+}
+
+// Who stands first in a Domain's list and how many do, read under one lock.
+fn listed(domain: &Domain) -> (u64, usize) {
+	let children = domain.children.lock();
+	(children[0].header().koid(), children.len())
+}
+
+crate::tagged_test!(a_child_nobody_can_reach_leaves_its_slot_to_the_next, [Domain, Kernel], id = "kernel.object.domain.a_child_nobody_can_reach_leaves_its_slot_to_the_next", covers = ["kernel"]);
+fn a_child_nobody_can_reach_leaves_its_slot_to_the_next() {
+	// A supervisor gives every start a Domain of its own under the Domain it runs in, and kills it when the start
+	// comes to nothing. However many starts that is, the list is as long as what is alive.
+	let root = Domain::root();
+	let parent = Domain::new_child(&root, UNLIMITED, UNLIMITED, UNLIMITED).expect("a live root takes a child");
+	let mut seen = alloc::vec::Vec::new();
+	for round in 0..64 {
+		let child = Domain::new_child(&parent, UNLIMITED, UNLIMITED, UNLIMITED).expect("a live parent takes a child");
+		let koid = child.header().koid();
+		assert!(!seen.contains(&koid), "a child in a slot that was used before is a Domain of its own");
+		assert!(!child.killed.load(core::sync::atomic::Ordering::Acquire), "and is alive");
+		seen.push(koid);
+		assert!(child.try_charge_memory(4096));
+		// Every other child stands for a handle that could not be installed: it is dropped as it was made.
+		if round % 2 == 0 {
+			child.kill();
+		}
+		child.uncharge_memory(4096);
+	}
+	assert_eq!(listed(&parent).1, 1);
+	assert!(parent.children.lock().capacity() <= 4, "and no longer than the least a list is given");
+	// The root's own list only ever grows: the boot recovery ladder reads positions in it.
+	for _ in 0..3 {
+		drop(Domain::new_child(&root, UNLIMITED, UNLIMITED, UNLIMITED).expect("a live root takes a child"));
+	}
+	assert_eq!(root.children.lock().len(), 4);
+	parent.kill();
+	assert!(Domain::new_child(&parent, UNLIMITED, UNLIMITED, UNLIMITED).is_none(), "a free slot under a killed parent is not taken either");
+}
+
+crate::tagged_test!(a_slot_is_kept_until_the_last_charge_below_it_is_refunded, [Domain, Kernel], id = "kernel.object.domain.a_slot_is_kept_until_the_last_charge_below_it_is_refunded", covers = ["kernel"]);
+fn a_slot_is_kept_until_the_last_charge_below_it_is_refunded() {
+	let root = Domain::root();
+	let parent = Domain::new_child(&root, UNLIMITED, UNLIMITED, UNLIMITED).expect("a live root takes a child");
+	let child = Domain::new_child(&parent, UNLIMITED, UNLIMITED, UNLIMITED).expect("a live parent takes a child");
+	let grandchild = Domain::new_child(&child, UNLIMITED, UNLIMITED, UNLIMITED).expect("a live child takes a child");
+	assert!(grandchild.try_charge_dma(8192));
+	let koid = child.header().koid();
+	child.kill();
+	drop(child);
+	// The branch is dead and still owes 8192 bytes, which reach the root only through the child in the slot.
+	let other = Domain::new_child(&parent, UNLIMITED, UNLIMITED, UNLIMITED).expect("a live parent takes a child");
+	assert_eq!(listed(&parent), (koid, 2), "the branch that is still charged stays whole");
+	grandchild.uncharge_dma(8192);
+	assert_eq!([&parent, &root].map(|domain| domain.account().dma().used()), [0, 0], "the refund reached every ancestor");
+	// Refunded, and still somebody's: whoever holds it may charge it again.
+	let third = Domain::new_child(&parent, UNLIMITED, UNLIMITED, UNLIMITED).expect("a live parent takes a child");
+	assert_eq!(listed(&parent), (koid, 3));
+	drop(grandchild);
+	let fourth = Domain::new_child(&parent, UNLIMITED, UNLIMITED, UNLIMITED).expect("a live parent takes a child");
+	assert_eq!(listed(&parent), (fourth.header().koid(), 3));
+	drop((other, third));
+}
+
+crate::tagged_test!(a_reused_slot_leaves_its_siblings_where_the_walks_find_them, [Domain, Kernel], id = "kernel.object.domain.a_reused_slot_leaves_its_siblings_where_the_walks_find_them", covers = ["kernel"]);
+fn a_reused_slot_leaves_its_siblings_where_the_walks_find_them() {
+	use core::sync::atomic::Ordering;
+	let root = Domain::root();
+	let parent = Domain::new_child(&root, UNLIMITED, UNLIMITED, UNLIMITED).expect("a live root takes a child");
+	// Past the first batch of eight that freeze, thaw and kill walk the children in.
+	let mut children: alloc::vec::Vec<_> = (0..12).map(|_| Domain::new_child(&parent, UNLIMITED, UNLIMITED, UNLIMITED).expect("a live parent takes a child")).collect();
+	let last = children.pop().expect("twelve were made");
+	children.remove(3).kill();
+	parent.set_frozen(true);
+	let fresh = Domain::new_child(&parent, UNLIMITED, UNLIMITED, UNLIMITED).expect("a frozen parent takes a child");
+	assert_eq!(parent.children.lock().len(), 12);
+	assert_eq!(parent.children.lock()[3].header().koid(), fresh.header().koid());
+	assert_eq!(parent.children.lock()[11].header().koid(), last.header().koid());
+	assert!(fresh.is_frozen() && last.is_frozen(), "the new child starts as its parent stands");
+	parent.set_frozen(false);
+	assert!(!fresh.is_frozen() && !last.is_frozen());
+	parent.kill();
+	assert!([&fresh, &last].iter().all(|child| child.killed.load(Ordering::Acquire)), "and a kill of the parent reaches both");
 }

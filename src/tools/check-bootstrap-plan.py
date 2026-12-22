@@ -1,158 +1,149 @@
 #!/usr/bin/env python3
-# The hand-written bootstrap ladder and the generated role plan must say the same thing.
+# What ServiceManager does BY NAME and what the manifest declares must say the same thing.
 #
-# The migration moves the wiring of every managed service out of `service_manager/bootstrap.rs` - where
-# it is twenty-three `if name == b"..."` branches, each calling a bespoke function with the
-# capabilities that service happens to need - and into `services/manifest.toml`, where it is data a
-# generator turns into a plan. The migration is one service at a time, which means both descriptions
-# exist at once for a while, and two descriptions of one fact is exactly what this milestone is for.
+# A service's bootstrap is its row in `services/manifest.toml`: which roles, in which order, from whom. ServiceManager sends
+# them from that row at every start, first or not, and `service_manager/roles.rs` names the few a row cannot say enough
+# about - a privilege from the boot chain, a disk, a directory nobody else may open. Those names, the list of starts that
+# cannot be made twice, the roots a name is resolved to and every root taken from the table are second statements of facts
+# the manifest holds, and nothing in the compiler joins them: a role renamed in one place alone is sent empty, and a service
+# that is started twice with what it can be given once comes up with nothing.
 #
-# So they are compared. For every service the ladder still wires by hand, the sequence of tags the
-# ladder sends must equal the sequence of roles the manifest declares - same tags, same order.
-# ORDER IS THE POINT: a receiver checks the tag of the next message rather than searching for one,
-# so a role in the wrong position has already displaced every read after it. That is not a
-# hypothetical - three programs once read their bootstrap out of order and the failure surfaced 170
-# tests away, in an unrelated service.
-#
-# A service the ladder no longer wires is one that has been migrated; it is skipped here and covered
-# by the boot tests instead. When the ladder is empty this check has nothing left to compare, which
-# is the state M6 describes.
+# So they are compared:
+#   - every role `roles.rs` names is one its service declares, and every role only the boot chain can fill is named there;
+#   - `ONE_SHOT` is exactly the services that are given something once: an exclusive role, or an end or handle taken for good;
+#   - none of those is one the manifest says comes back after a crash;
+#   - every kept root spoken of by name is a serve root of the service it is said to be of, in a slot the table has.
 import os
 import re
 import sys
 import tomllib
 
 root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-ladder_path = os.path.join(root, "user", "services", "core", "src", "service_manager", "bootstrap.rs")
-manifest_path = os.path.join(root, "user", "services", "manifest.toml")
-rt_path = os.path.join(root, "user", "runtime", "rt", "src", "lib.rs")
-
-source = open(ladder_path, encoding="utf-8").read()
-caps = dict(re.findall(r'pub const (CAP_\w+): &\[u8\] = b"(\w+)";', open(rt_path, encoding="utf-8").read()))
-
-# Every helper that puts a tagged message on the service's bootstrap channel. They differ in what
-# they duplicate and with which rights; what matters here is only which tag goes out, and when.
-SENDERS = r"send_blocking|send_privilege|send_caps|send_shell_cap|send_power|send_factory|serve_root"
-STEP = re.compile(rf"\b(?:{SENDERS})\(\s*manager_side\s*,\s*([^,]+?)\s*,|\bfor\s+\w+\s+in\s+\[([^\]]+)\]|\b(bootstrap_\w+)\(|\b(send_ready)\(")
-
-# `unsafe` IS NO LONGER PART OF THESE SIGNATURES (P02M0178 removed propagated unsafe from the
-# runtime wrappers), and a body map keyed on it came out EMPTY - so every service whose ladder is one
-# helper call compared an empty sequence against its declared roles and was reported as a
-# disagreement. The boundary is a top-level `fn`, with or without the two prefixes.
-FUNCTION = r"^(?:pub(?:\(super\))? )?(?:unsafe )?fn "
-bodies = {}
-for match in re.finditer(FUNCTION + r"(\w+)\(", source, re.M):
-	name = match.group(1)
-	following = re.search(FUNCTION, source[match.end() :], re.M)
-	end = match.end() + (following.start() if following else len(source) - match.end())
-	bodies[name] = source[match.start() : end]
+program = os.path.join(root, "user", "services", "core", "src")
 
 
-def tags(function, depth=0, seen=()):
-	out = []
-	if function not in bodies or depth > 4 or function in seen:
-		return out
-	for match in STEP.finditer(bodies[function]):
-		if match.group(3):
-			out.extend(tags(match.group(3), depth + 1, seen + (function,)))
-		elif match.group(4):
-			# The terminator that ENDS a bootstrap sequence. It carries no capability and is not a
-			# role in the ordinary sense, but it is a message in the order - and a receiver that
-			# never sees it waits forever for a send nobody will make.
-			out.append("READY")
-		elif match.group(2):
-			out.extend(part.strip() for part in match.group(2).split(",") if part.strip())
-		else:
-			out.append(match.group(1).strip())
-	return out
+def read(*parts):
+	with open(os.path.join(*parts), encoding="utf-8") as file:
+		# WITHOUT ITS COMMENTS, which speak of names and are not where anything is said.
+		return re.sub(r"(?m)^\s*//.*$", "", file.read())
 
 
-# A tag reaches the wire as a constant, a byte string, or a buffer built in place - the last for the
-# roles that carry a payload behind the tag, which this check compares by name and not by content.
-def name_of(token, expected):
+supervisor = read(program, "service_manager.rs")
+modules = {name: read(program, "service_manager", name) for name in sorted(os.listdir(os.path.join(program, "service_manager")))}
+roles, stop, broker = modules["roles.rs"], modules["stop.rs"], modules["broker.rs"]
+everything = "\n".join([supervisor, *modules.values()])
+constants = {}
+for text in (read(root, "user", "runtime", "rt", "src", "lib.rs"), read(program, "capability_names.rs"), everything):
+	constants.update(re.findall(r'const (\w+): &\[u8\] = b"(\w+)";', text))
+with open(os.path.join(root, "user", "services", "manifest.toml"), "rb") as file:
+	services = {service["name"]: service for service in tomllib.load(file)["services"]}
+
+problems = []
+
+
+def body(source, function):
+	found = re.search(rf"\n(\t*)(?:pub(?:\(super\))? )?fn {function}\(.*?\n\1\}}", source, re.S)
+	if not found:
+		sys.exit(f"check-bootstrap-plan: cannot find {function}")
+	return found.group(0)
+
+
+def named(token):
 	token = token.strip()
-	if token in caps:
-		return caps[token]
-	literal = re.match(r'b"(\w+)"', token)
+	literal = re.fullmatch(r'b"(\w+)"', token)
 	if literal:
 		return literal.group(1)
-	# `&buf[..15]`, `&request`, `&payload`, and the one conditional tag - a live volume or a block
-	# device in the same position. Compared positionally against the declaration, which is the only
-	# thing available: the bytes are assembled at run time.
-	return expected
+	if token in constants:
+		return constants[token]
+	# THE BUILD WRITES ONE CONSTANT FOR EACH TAG A ROW DECLARES, under this name.
+	if token.startswith("ROLE_"):
+		return token.removeprefix("ROLE_")
+	sys.exit(f"check-bootstrap-plan: cannot tell what {token} names")
 
 
-ladder = {}
-for match in re.finditer(r'if name == b"(\w+)" && !\(?(.*?)\)?\s*\{', source):
-	service = match.group(1)
-	sequence = []
-	for call in re.findall(r"\b(bootstrap_\w+|send_power|send_privilege)\(", match.group(2)):
-		if call == "send_power":
-			sequence.append("SYSPOWER")
-		elif call == "send_privilege":
-			sequence.append(None)  # the tag is an argument of the branch, filled in positionally
-		else:
-			sequence.extend(tags(call))
-	ladder[service] = sequence
+def declared(service, tag, kind=None):
+	return next((role for role in services.get(service, {}).get("roles", []) if role["tag"] == tag and kind in (None, role["kind"])), None)
 
-declared = {service["name"]: [role["tag"] for role in service.get("roles", [])] for service in tomllib.load(open(manifest_path, "rb"))["services"]}
 
-mismatches = []
-compared = 0
-for service, sequence in sorted(ladder.items()):
-	if service not in declared:
-		mismatches.append((service, "the ladder wires a service the manifest does not declare", [], []))
+# THE ARMS OF ONE `match`, each its pattern and what it does: from one pattern at the match's own depth to the next.
+def arms(source, pattern):
+	starts = list(re.finditer(pattern, source, re.M))
+	return [(start.groups(), source[start.end() : following.start() if following else len(source)]) for start, following in zip(starts, [*starts[1:], None])]
+
+
+# ---- the roles named by service --------------------------------------------------------
+
+TOKEN = r'(?:b"\w+"|[A-Z]\w+)'
+ONE_OF = rf"{TOKEN}(?: \| {TOKEN})*"
+spoken = []
+fill_named = body(roles, "fill_named")
+for (names, tags), does in arms(fill_named, rf"^\t\t\t\(({ONE_OF}), ({ONE_OF}|_)\) => "):
+	# A WHOLE SERVICE HANDED TO ANOTHER FUNCTION is read there.
+	if tags == "_":
 		continue
-	expected = declared[service]
-	actual = [name_of(token, expected[index] if index < len(expected) else "?") if token is not None else (expected[index] if index < len(expected) else "?") for index, token in enumerate(sequence)]
-	compared += 1
-	if actual != expected:
-		mismatches.append((service, "the ladder and the plan disagree", actual, expected))
+	spoken += [(named(name), named(tag), does) for name in names.split(" | ") for tag in tags.split(" | ")]
+shared = re.search(rf"if matches!\(MANIFEST\[idx\]\.name, ({ONE_OF})\) \{{(.*?)\n\t\t\}}", fill_named, re.S)
+if not shared:
+	sys.exit("check-bootstrap-plan: cannot find what the two power services are given")
+for (tag,), does in arms(shared.group(2), rf"^\t\t\t\t({TOKEN}) => "):
+	# EACH OF THE TWO DECLARES THE ONES IT HAS, and at least one of them each of these.
+	holders = [name for name in map(named, shared.group(1).split(" | ")) if declared(name, named(tag))]
+	if not holders:
+		problems.append(f"{named(tag)} is given to {shared.group(1)}, and neither declares it")
+	spoken += [(name, named(tag), does) for name in holders]
+for function, service in (("fill_graph", "system_graph_service"), ("fill_permissions", "permission_manager")):
+	spoken += [(service, named(tag), does) for (tags,), does in arms(body(roles, function), rf"^\t\t\t({ONE_OF}) => ") for tag in tags.split(" | ")]
+if len(spoken) < 60:
+	sys.exit(f"check-bootstrap-plan: read {len(spoken)} named roles, and there are more than that")
+for service, tag, _ in spoken:
+	if not declared(service, tag):
+		problems.append(f"{service}: roles.rs fills {tag}, and its row declares no such role")
 
-# A SERVICE THE POLICY SAYS COMES BACK MUST BE ONE THE MECHANISM CAN BRING BACK.
-#
-# `restartable()` used to be a hand-written list of three names beside a manifest column naming the
-# same three - two editable sources for one fact, inside the milestone that exists to remove those.
-# The policy now reads the manifest, and the mechanism is still `relaunch_service`, which knows how
-# to re-run one bootstrap per name. Nothing in the compiler joins them: a fourth `transparent` row
-# would make the supervisor promise a restart it cannot perform, spend a restart budget, reap the
-# endpoints and then fail - which looks like a crash-loop rather than a wiring mistake. So they are
-# compared here, where the rest of this milestone's two-sided facts are compared.
-supervisor = open(os.path.join(root, "user", "services", "core", "src", "service_manager.rs"), encoding="utf-8").read()
-# THE ANCHOR LOST ITS `unsafe` WITH THE SOURCE (P02M0178 removed propagated unsafe from the
-# runtime wrappers). What it reads is unchanged: the table that joins a manifest name to the
-# broker root a relaunch has to replace.
-relaunch = re.search(r"fn relaunch_service\(.*?\n\t\t\};", supervisor, re.S)
-if not relaunch:
-	print("check-bootstrap-plan: cannot find relaunch_service's broker-root table", file=sys.stderr)
-	sys.exit(1)
-can_relaunch = set(re.findall(r'b"(\w+)" => &mut broker\.\w+', relaunch.group(0)))
-# AND THE SERVICES A RELAUNCH RE-RUNS THE PLAN FOR, which need no broker-root arm because the plan is
-# their whole bootstrap. They are named in `plan_relaunchable`, and reading that list too is what keeps
-# this comparison two-sided rather than a list of the hand-written ones only.
-planned = re.search(r"fn plan_relaunchable\(name: &\[u8\]\) -> bool \{(.*?)\n\}", supervisor, re.S)
-if not planned:
-	print("check-bootstrap-plan: cannot find plan_relaunchable", file=sys.stderr)
-	sys.exit(1)
-can_relaunch |= set(re.findall(r'b"(\w+)"', planned.group(1)))
-declared_transparent = {service["name"] for service in tomllib.load(open(manifest_path, "rb"))["services"] if service.get("restart") == "transparent"}
-if can_relaunch != declared_transparent:
-	for name in sorted(declared_transparent - can_relaunch):
-		print(f"{name}: the manifest says `transparent` but relaunch_service cannot re-run its bootstrap", file=sys.stderr)
-	for name in sorted(can_relaunch - declared_transparent):
-		print(f"{name}: relaunch_service can re-run its bootstrap but the manifest does not say `transparent`", file=sys.stderr)
-	mismatches.append(("restartable", "the restart policy and the restart mechanism cover different services", sorted(can_relaunch), sorted(declared_transparent)))
+# WHAT NOBODY IN THE SERVICE GRAPH CAN GIVE has to be filled by name: the plan alone would send its tag with nothing.
+by_name = {(service, tag) for service, tag, _ in spoken}
+for service, row in services.items():
+	for role in row.get("roles", []):
+		if role["kind"] in ("privilege", "device") and (service, role["tag"]) not in by_name:
+			problems.append(f"{service}: {role['tag']} comes from the boot chain, and roles.rs does not name it")
 
-for service, why, actual, expected in mismatches:
-	print(f"{service}: {why}", file=sys.stderr)
-	if actual or expected:
-		print(f"  ladder {actual}", file=sys.stderr)
-		print(f"  plan   {expected}", file=sys.stderr)
+# ---- what is given once ------------------------------------------------------------------
 
-if mismatches:
-	print(f"check-bootstrap-plan: {len(mismatches)} service(s) whose hand-written bootstrap disagrees with the declared plan", file=sys.stderr)
-	sys.exit(1)
 
-migrated = sorted(set(declared) - set(ladder))
-print(f"check-bootstrap-plan: {compared} service(s) still wired by hand agree with the plan; {len(migrated)} migrated" + (f" ({', '.join(migrated)})" if migrated else ""))
-print(f"check-bootstrap-plan: {len(declared_transparent)} service(s) declared restartable, and the supervisor can re-run every one of them")
+def gives_up(does):
+	called = "".join(body(roles, function) for function in re.findall(r"self\.(\w+)\(", does) if re.search(rf"fn {function}\(", roles))
+	return "take_end_of(" in does + called or "mem::take(" in does + called
+
+
+given_once = {service for service, _, does in spoken if gives_up(does)}
+given_once |= {service for service, row in services.items() if any(role.get("exclusive") for role in row.get("roles", []))}
+listed = re.search(r"const ONE_SHOT: \[&\[u8\]; \d+\] = \[(.*?)\];", stop, re.S)
+if not listed:
+	sys.exit("check-bootstrap-plan: cannot find ONE_SHOT")
+one_shot = {named(name) for name in listed.group(1).split(",")}
+problems += [f"{name}: it is given something once, and ONE_SHOT does not have it" for name in sorted(given_once - one_shot)]
+problems += [f"{name}: ONE_SHOT has it, and nothing it is given is given once" for name in sorted(one_shot - given_once)]
+transparent = {name for name, row in services.items() if row.get("restart") == "transparent"}
+problems += [f"{name}: the manifest says it comes back after a crash, and its start cannot be made twice" for name in sorted(transparent & one_shot)]
+
+# ---- the roots by name --------------------------------------------------------------------
+
+most = int(re.search(r"const MAX_ROLES: usize = (\d+);", supervisor).group(1))
+for service, row in services.items():
+	problems += [f"{service}: {role['tag']} is its role number {slot}, and the table of kept roots ends at {most}" for slot, role in enumerate(row.get("roles", [])) if role["kind"] == "serve-root" and slot >= most]
+roots = {(named(service), named(tag)) for service, tag in re.findall(rf'end_of\((b"\w+"), ({TOKEN})\)', everything)}
+resolved = {(named(service), named(tag)) for service, tag in re.findall(rf'=> \((b"\w+"), ({TOKEN})\)', body(broker, "provider_of"))}
+if len(roots) < 20 or len(resolved) < 20:
+	sys.exit(f"check-bootstrap-plan: read {len(roots)} roots and {len(resolved)} resolved names, and there are more than that")
+for service, tag in sorted(roots | resolved):
+	if not declared(service, tag, "serve-root"):
+		problems.append(f"{service}: its root {tag} is spoken of, and its row declares no such serve root")
+providers = body(broker, "provider_of") + body(broker, "ask_resolve")
+for name in sorted(set(re.findall(r"\bCAP_\w+", body(broker, "cap_grants")))):
+	if not re.search(rf"\b{name}\b", providers):
+		problems.append(f"{name}: it may be resolved, and nobody is said to provide it")
+
+for problem in problems:
+	print(problem, file=sys.stderr)
+if problems:
+	sys.exit(f"check-bootstrap-plan: {len(problems)} disagreement(s) between ServiceManager and the manifest")
+print(f"check-bootstrap-plan: {len(spoken)} roles filled by name are declared; {len(one_shot)} services are given something once, none of the {len(transparent)} that come back after a crash; {len(roots | resolved)} roots spoken of are served")

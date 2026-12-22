@@ -869,7 +869,7 @@ pub struct BindingRecord {
 	///
 	/// The System Graph used to pair a device list with a binding list BY POSITION, and the two are
 	/// not positionally equivalent: DeviceService returns every kernel table row in table order,
-	/// while this list holds only DeviceManager's nodes - boot-critical appended first, other
+	/// while this list holds only DeviceManager's nodes - bootstrap appended first, other
 	/// candidate-bearing ones second, rows with no candidate omitted. One supported non-boot device
 	/// at a lower table index than a boot disk swapped two records, and an omitted row shifted every
 	/// later one, so the graph reported another device's state, cause and restart count. `device-entry`
@@ -909,6 +909,18 @@ pub struct BindingRecord {
 	/// that gives back what a departed device held returns to the same figure after every plug and unplug, which is how
 	/// a gate reads that it did. Zero where no driver runs. Appended.
 	pub dma_used: u64,
+	/// THE RESTART POLICY THIS DEVICE'S DRIVER IS BOUND AGAIN UNDER, every parameter of it, in the form its stored
+	/// records are written in. Empty where none applies, and then `exemption` says why. Appended.
+	pub policy: String,
+	/// Why no stored policy applies to this device: what the machine cannot run without keeps its built-in recovery.
+	/// Empty where one does. Appended.
+	pub exemption: String,
+	/// How many of the policy's binds this run of failures has spent. `attempts` above counts every bind of the
+	/// incident, the free one after a sleep and an operator's among them; this counts what the limit is held against.
+	/// Appended.
+	pub spent: u32,
+	/// How many milliseconds until the next automatic bind, while one is waited for. `none` when none is. Appended.
+	pub due_ms: Option<u64>,
 }
 
 impl BindingRecord {
@@ -971,6 +983,18 @@ impl BindingRecord {
 		w.u64(self.memory_used)?;
 		w.u64(self.memory_peak)?;
 		w.u64(self.dma_used)?;
+		w.bytes_lp(self.policy.as_bytes())?;
+		w.bytes_lp(self.exemption.as_bytes())?;
+		w.u32(self.spent)?;
+		match &self.due_ms {
+			Some(v11) => {
+				w.u8(1)?;
+				w.u64(*v11)?;
+			}
+			None => {
+				w.u8(0)?;
+			}
+		}
 		Some(())
 	}
 	pub fn read(r: &mut Reader) -> Option<BindingRecord> {
@@ -990,7 +1014,11 @@ impl BindingRecord {
 		let memory_used = r.u64()?;
 		let memory_peak = r.u64()?;
 		let dma_used = r.u64()?;
-		Some(BindingRecord { index, bus, dev, func, generation, state, cause, attempts, artifact, rule, providers, resources, platform, memory_used, memory_peak, dma_used })
+		let policy = r.string_lp()?;
+		let exemption = r.string_lp()?;
+		let spent = r.u32()?;
+		let due_ms = if r.tag()? { Some(r.u64()?) } else { None };
+		Some(BindingRecord { index, bus, dev, func, generation, state, cause, attempts, artifact, rule, providers, resources, platform, memory_used, memory_peak, dma_used, policy, exemption, spent, due_ms })
 	}
 }
 
@@ -1045,19 +1073,19 @@ pub mod device {
 					let w = &mut writer;
 					w.u32(corr)?;
 					match &result {
-						Ok(v11) => {
+						Ok(v12) => {
 							w.u8(1)?;
-							if v11.len() > u16::MAX as usize {
+							if v12.len() > u16::MAX as usize {
 								return None;
 							}
-							w.u16(v11.len() as u16)?;
-							for v13 in v11.iter() {
-								v13.write(w)?;
+							w.u16(v12.len() as u16)?;
+							for v14 in v12.iter() {
+								v14.write(w)?;
 							}
 						}
-						Err(v12) => {
+						Err(v13) => {
 							w.u8(0)?;
-							v12.write(w)?;
+							v13.write(w)?;
 						}
 					}
 					Some(())
@@ -1088,13 +1116,13 @@ pub mod device {
 					let w = &mut writer;
 					w.u32(corr)?;
 					match &result {
-						Ok(v14) => {
+						Ok(v15) => {
 							w.u8(1)?;
-							v14.write(w)?;
-						}
-						Err(v15) => {
-							w.u8(0)?;
 							v15.write(w)?;
+						}
+						Err(v16) => {
+							w.u8(0)?;
+							v16.write(w)?;
 						}
 					}
 					Some(())
@@ -1124,19 +1152,19 @@ pub mod device {
 					let w = &mut writer;
 					w.u32(corr)?;
 					match &result {
-						Ok(v16) => {
+						Ok(v17) => {
 							w.u8(1)?;
-							if v16.len() > u16::MAX as usize {
+							if v17.len() > u16::MAX as usize {
 								return None;
 							}
-							w.u16(v16.len() as u16)?;
-							for v18 in v16.iter() {
-								v18.write(w)?;
+							w.u16(v17.len() as u16)?;
+							for v19 in v17.iter() {
+								v19.write(w)?;
 							}
 						}
-						Err(v17) => {
+						Err(v18) => {
 							w.u8(0)?;
-							v17.write(w)?;
+							v18.write(w)?;
 						}
 					}
 					Some(())
@@ -1266,13 +1294,13 @@ pub mod device {
 				}
 				let value = if r.tag()? {
 					Ok({
-						let v19 = r.u16()? as usize;
-						let mut v20 = Vec::new();
-						v20.try_reserve_exact(v19).ok()?;
-						for _ in 0..v19 {
-							v20.push(DeviceEntry::read(r)?);
+						let v20 = r.u16()? as usize;
+						let mut v21 = Vec::new();
+						v21.try_reserve_exact(v20).ok()?;
+						for _ in 0..v20 {
+							v21.push(DeviceEntry::read(r)?);
 						}
-						v20
+						v21
 					})
 				} else {
 					Err(Error::read(r)?)
@@ -1343,13 +1371,13 @@ pub mod device {
 				}
 				let value = if r.tag()? {
 					Ok({
-						let v21 = r.u16()? as usize;
-						let mut v22 = Vec::new();
-						v22.try_reserve_exact(v21).ok()?;
-						for _ in 0..v21 {
-							v22.push(BindingRecord::read(r)?);
+						let v22 = r.u16()? as usize;
+						let mut v23 = Vec::new();
+						v23.try_reserve_exact(v22).ok()?;
+						for _ in 0..v22 {
+							v23.push(BindingRecord::read(r)?);
 						}
-						v22
+						v23
 					})
 				} else {
 					Err(Error::read(r)?)
@@ -1684,9 +1712,9 @@ impl ProviderInfo {
 		w.boolean(self.live)?;
 		w.bytes_lp(self.name.as_bytes())?;
 		match &self.platform {
-			Some(v23) => {
+			Some(v24) => {
 				w.u8(1)?;
-				w.u32(*v23)?;
+				w.u32(*v24)?;
 			}
 			None => {
 				w.u8(0)?;
@@ -1704,8 +1732,8 @@ impl ProviderInfo {
 		let provider_generation = r.u32()?;
 		let live = r.boolean()?;
 		let name = {
-			let v24 = r.string_lp()?;
-			(v24.len() <= 48).then_some(v24)?
+			let v25 = r.string_lp()?;
+			(v25.len() <= 48).then_some(v25)?
 		};
 		let platform = if r.tag()? { Some(r.u32()?) } else { None };
 		Some(ProviderInfo { kind, bus, dev, func, binding_generation, slot, provider_generation, live, name, platform })
@@ -1807,8 +1835,8 @@ pub enum PolicyOutcome {
 	/// being torn down, waiting on a dependency, or disabled - where a retry would open an incident
 	/// for a binding that did not fail.
 	Busy = 4,
-	/// The verb reached a node it cannot apply to - a boot-critical binding, whose policy would live
-	/// on a volume that is not mounted when that binding is made.
+	/// The verb reached a node it cannot apply to: this device holds or may hold the system volume,
+	/// and its policy would live on the volume it may be needed to mount.
 	Refused = 5,
 	/// It could not be written down. The binding is unchanged, which is what a failed write must
 	/// mean rather than a change nothing recorded.
@@ -1960,9 +1988,9 @@ impl IncidentReport {
 		w.u64(self.threads_used)?;
 		w.u64(self.dma_used)?;
 		match &self.platform {
-			Some(v25) => {
+			Some(v26) => {
 				w.u8(1)?;
-				w.u32(*v25)?;
+				w.u32(*v26)?;
 			}
 			None => {
 				w.u8(0)?;
@@ -2044,13 +2072,13 @@ pub mod device_policy_admin {
 					let w = &mut writer;
 					w.u32(corr)?;
 					match &result {
-						Ok(v26) => {
+						Ok(v27) => {
 							w.u8(1)?;
-							v26.write(w)?;
-						}
-						Err(v27) => {
-							w.u8(0)?;
 							v27.write(w)?;
+						}
+						Err(v28) => {
+							w.u8(0)?;
+							v28.write(w)?;
 						}
 					}
 					Some(())
@@ -2081,13 +2109,13 @@ pub mod device_policy_admin {
 					let w = &mut writer;
 					w.u32(corr)?;
 					match &result {
-						Ok(v28) => {
+						Ok(v29) => {
 							w.u8(1)?;
-							w.bytes_lp(v28.as_bytes())?;
+							w.bytes_lp(v29.as_bytes())?;
 						}
-						Err(v29) => {
+						Err(v30) => {
 							w.u8(0)?;
-							v29.write(w)?;
+							v30.write(w)?;
 						}
 					}
 					Some(())
@@ -2118,13 +2146,13 @@ pub mod device_policy_admin {
 					let w = &mut writer;
 					w.u32(corr)?;
 					match &result {
-						Ok(v30) => {
+						Ok(v31) => {
 							w.u8(1)?;
-							v30.write(w)?;
-						}
-						Err(v31) => {
-							w.u8(0)?;
 							v31.write(w)?;
+						}
+						Err(v32) => {
+							w.u8(0)?;
+							v32.write(w)?;
 						}
 					}
 					Some(())
@@ -2424,8 +2452,8 @@ pub mod provider_catalogue {
 						return None;
 					}
 					w.u16(result.len() as u16)?;
-					for v32 in result.iter() {
-						v32.write(w)?;
+					for v33 in result.iter() {
+						v33.write(w)?;
 					}
 					Some(())
 				})();
@@ -2448,14 +2476,14 @@ pub mod provider_catalogue {
 					let w = &mut writer;
 					w.u32(corr)?;
 					match &result {
-						Ok(v33) => {
+						Ok(v34) => {
 							w.u8(1)?;
-							w.set_handle(*v33)?;
+							w.set_handle(*v34)?;
 							w.u32(0)?;
 						}
-						Err(v34) => {
+						Err(v35) => {
 							w.u8(0)?;
-							v34.write(w)?;
+							v35.write(w)?;
 						}
 					}
 					Some(())
@@ -2649,13 +2677,13 @@ pub mod provider_catalogue {
 					return None;
 				}
 				let value = {
-					let v35 = r.u16()? as usize;
-					let mut v36 = Vec::new();
-					v36.try_reserve_exact(v35).ok()?;
-					for _ in 0..v35 {
-						v36.push(BindingRecord::read(r)?);
+					let v36 = r.u16()? as usize;
+					let mut v37 = Vec::new();
+					v37.try_reserve_exact(v36).ok()?;
+					for _ in 0..v36 {
+						v37.push(BindingRecord::read(r)?);
 					}
-					v36
+					v37
 				};
 				r.finish()?;
 				Some(value)
@@ -2790,14 +2818,14 @@ pub mod provider_catalogue_admin {
 		match op {
 			OP_OPEN_CONSUMER => {
 				let kinds = {
-					let v37 = r.u16()? as usize;
-					let v37 = (v37 <= 16).then_some(v37)?;
-					let mut v38 = Vec::new();
-					v38.try_reserve_exact(v37).ok()?;
-					for _ in 0..v37 {
-						v38.push(ProviderKind::read(r)?);
+					let v38 = r.u16()? as usize;
+					let v38 = (v38 <= 16).then_some(v38)?;
+					let mut v39 = Vec::new();
+					v39.try_reserve_exact(v38).ok()?;
+					for _ in 0..v38 {
+						v39.push(ProviderKind::read(r)?);
 					}
-					v38
+					v39
 				};
 				r.finish()?;
 				request_handles.clear();
@@ -2806,14 +2834,14 @@ pub mod provider_catalogue_admin {
 					let w = &mut writer;
 					w.u32(corr)?;
 					match &result {
-						Ok(v39) => {
+						Ok(v40) => {
 							w.u8(1)?;
-							w.set_handle(*v39)?;
+							w.set_handle(*v40)?;
 							w.u32(0)?;
 						}
-						Err(v40) => {
+						Err(v41) => {
 							w.u8(0)?;
-							v40.write(w)?;
+							v41.write(w)?;
 						}
 					}
 					Some(())
@@ -2929,8 +2957,8 @@ pub mod provider_catalogue_admin {
 				return None;
 			}
 			w.u16(kinds.len() as u16)?;
-			for v41 in kinds.iter() {
-				v41.write(w)?;
+			for v42 in kinds.iter() {
+				v42.write(w)?;
 			}
 			// One call for both halves: the bytes cannot be taken without them.
 			let (request, request_handles) = writer.into_message();
@@ -3201,8 +3229,8 @@ impl HciPacket {
 			return None;
 		}
 		w.u16(self.bytes.len() as u16)?;
-		for v42 in self.bytes.iter() {
-			w.u8(*v42)?;
+		for v43 in self.bytes.iter() {
+			w.u8(*v43)?;
 		}
 		Some(())
 	}
@@ -3210,14 +3238,14 @@ impl HciPacket {
 		let kind = HciPacketKind::read(r)?;
 		let epoch = r.u32()?;
 		let bytes = {
-			let v43 = r.u16()? as usize;
-			let v43 = (v43 <= 4100).then_some(v43)?;
-			let mut v44 = Vec::new();
-			v44.try_reserve_exact(v43).ok()?;
-			for _ in 0..v43 {
-				v44.push(r.u8()?);
+			let v44 = r.u16()? as usize;
+			let v44 = (v44 <= 4100).then_some(v44)?;
+			let mut v45 = Vec::new();
+			v45.try_reserve_exact(v44).ok()?;
+			for _ in 0..v44 {
+				v45.push(r.u8()?);
 			}
-			v44
+			v45
 		};
 		Some(HciPacket { kind, epoch, bytes })
 	}
@@ -3420,13 +3448,13 @@ pub mod hci_transport {
 					let w = &mut writer;
 					w.u32(corr)?;
 					match &result {
-						Ok(v45) => {
+						Ok(v46) => {
 							w.u8(1)?;
-							v45.write(w)?;
-						}
-						Err(v46) => {
-							w.u8(0)?;
 							v46.write(w)?;
+						}
+						Err(v47) => {
+							w.u8(0)?;
+							v47.write(w)?;
 						}
 					}
 					Some(())
@@ -3451,14 +3479,14 @@ pub mod hci_transport {
 			OP_SEND => {
 				let kind = HciPacketKind::read(r)?;
 				let bytes = {
-					let v47 = r.u16()? as usize;
-					let v47 = (v47 <= 4100).then_some(v47)?;
-					let mut v48 = Vec::new();
-					v48.try_reserve_exact(v47).ok()?;
-					for _ in 0..v47 {
-						v48.push(r.u8()?);
+					let v48 = r.u16()? as usize;
+					let v48 = (v48 <= 4100).then_some(v48)?;
+					let mut v49 = Vec::new();
+					v49.try_reserve_exact(v48).ok()?;
+					for _ in 0..v48 {
+						v49.push(r.u8()?);
 					}
-					v48
+					v49
 				};
 				r.finish()?;
 				request_handles.clear();
@@ -3467,13 +3495,13 @@ pub mod hci_transport {
 					let w = &mut writer;
 					w.u32(corr)?;
 					match &result {
-						Ok(v49) => {
+						Ok(v50) => {
 							w.u8(1)?;
-							w.u32(*v49)?;
+							w.u32(*v50)?;
 						}
-						Err(v50) => {
+						Err(v51) => {
 							w.u8(0)?;
-							v50.write(w)?;
+							v51.write(w)?;
 						}
 					}
 					Some(())
@@ -3503,13 +3531,13 @@ pub mod hci_transport {
 					let w = &mut writer;
 					w.u32(corr)?;
 					match &result {
-						Ok(v51) => {
+						Ok(v52) => {
 							w.u8(1)?;
-							w.u32(*v51)?;
+							w.u32(*v52)?;
 						}
-						Err(v52) => {
+						Err(v53) => {
 							w.u8(0)?;
-							v52.write(w)?;
+							v53.write(w)?;
 						}
 					}
 					Some(())
@@ -3542,13 +3570,13 @@ pub mod hci_transport {
 					let w = &mut writer;
 					w.u32(corr)?;
 					match &result {
-						Ok(v53) => {
+						Ok(v54) => {
 							w.u8(1)?;
-							w.u8(*v53)?;
+							w.u8(*v54)?;
 						}
-						Err(v54) => {
+						Err(v55) => {
 							w.u8(0)?;
-							v54.write(w)?;
+							v55.write(w)?;
 						}
 					}
 					Some(())
@@ -3772,8 +3800,8 @@ pub mod hci_transport {
 				return None;
 			}
 			w.u16(bytes.len() as u16)?;
-			for v55 in bytes.iter() {
-				w.u8(*v55)?;
+			for v56 in bytes.iter() {
+				w.u8(*v56)?;
 			}
 			// One call for both halves: the bytes cannot be taken without them.
 			let (request, request_handles) = writer.into_message();
@@ -4084,21 +4112,21 @@ impl ConsoleChunk {
 			return None;
 		}
 		w.u16(self.bytes.len() as u16)?;
-		for v56 in self.bytes.iter() {
-			w.u8(*v56)?;
+		for v57 in self.bytes.iter() {
+			w.u8(*v57)?;
 		}
 		Some(())
 	}
 	pub fn read(r: &mut Reader) -> Option<ConsoleChunk> {
 		let bytes = {
-			let v57 = r.u16()? as usize;
-			let v57 = (v57 <= 4096).then_some(v57)?;
-			let mut v58 = Vec::new();
-			v58.try_reserve_exact(v57).ok()?;
-			for _ in 0..v57 {
-				v58.push(r.u8()?);
+			let v58 = r.u16()? as usize;
+			let v58 = (v58 <= 4096).then_some(v58)?;
+			let mut v59 = Vec::new();
+			v59.try_reserve_exact(v58).ok()?;
+			for _ in 0..v58 {
+				v59.push(r.u8()?);
 			}
-			v58
+			v59
 		};
 		Some(ConsoleChunk { bytes })
 	}
@@ -4169,13 +4197,13 @@ pub mod console_stream {
 					let w = &mut writer;
 					w.u32(corr)?;
 					match &result {
-						Ok(v59) => {
+						Ok(v60) => {
 							w.u8(1)?;
-							v59.write(w)?;
-						}
-						Err(v60) => {
-							w.u8(0)?;
 							v60.write(w)?;
+						}
+						Err(v61) => {
+							w.u8(0)?;
+							v61.write(w)?;
 						}
 					}
 					Some(())
@@ -4199,14 +4227,14 @@ pub mod console_stream {
 			}
 			OP_WRITE => {
 				let bytes = {
-					let v61 = r.u16()? as usize;
-					let v61 = (v61 <= 65535).then_some(v61)?;
-					let mut v62 = Vec::new();
-					v62.try_reserve_exact(v61).ok()?;
-					for _ in 0..v61 {
-						v62.push(r.u8()?);
+					let v62 = r.u16()? as usize;
+					let v62 = (v62 <= 65535).then_some(v62)?;
+					let mut v63 = Vec::new();
+					v63.try_reserve_exact(v62).ok()?;
+					for _ in 0..v62 {
+						v63.push(r.u8()?);
 					}
-					v62
+					v63
 				};
 				r.finish()?;
 				request_handles.clear();
@@ -4215,13 +4243,13 @@ pub mod console_stream {
 					let w = &mut writer;
 					w.u32(corr)?;
 					match &result {
-						Ok(v63) => {
+						Ok(v64) => {
 							w.u8(1)?;
-							w.u32(*v63)?;
+							w.u32(*v64)?;
 						}
-						Err(v64) => {
+						Err(v65) => {
 							w.u8(0)?;
-							v64.write(w)?;
+							v65.write(w)?;
 						}
 					}
 					Some(())
@@ -4423,8 +4451,8 @@ pub mod console_stream {
 				return None;
 			}
 			w.u16(bytes.len() as u16)?;
-			for v65 in bytes.iter() {
-				w.u8(*v65)?;
+			for v66 in bytes.iter() {
+				w.u8(*v66)?;
 			}
 			// One call for both halves: the bytes cannot be taken without them.
 			let (request, request_handles) = writer.into_message();
@@ -4633,19 +4661,19 @@ pub mod usb {
 					let w = &mut writer;
 					w.u32(corr)?;
 					match &result {
-						Ok(v66) => {
+						Ok(v67) => {
 							w.u8(1)?;
-							if v66.len() > u16::MAX as usize {
+							if v67.len() > u16::MAX as usize {
 								return None;
 							}
-							w.u16(v66.len() as u16)?;
-							for v68 in v66.iter() {
-								v68.write(w)?;
+							w.u16(v67.len() as u16)?;
+							for v69 in v67.iter() {
+								v69.write(w)?;
 							}
 						}
-						Err(v67) => {
+						Err(v68) => {
 							w.u8(0)?;
-							v67.write(w)?;
+							v68.write(w)?;
 						}
 					}
 					Some(())
@@ -4775,13 +4803,13 @@ pub mod usb {
 				}
 				let value = if r.tag()? {
 					Ok({
-						let v69 = r.u16()? as usize;
-						let mut v70 = Vec::new();
-						v70.try_reserve_exact(v69).ok()?;
-						for _ in 0..v69 {
-							v70.push(UsbDevice::read(r)?);
+						let v70 = r.u16()? as usize;
+						let mut v71 = Vec::new();
+						v71.try_reserve_exact(v70).ok()?;
+						for _ in 0..v70 {
+							v71.push(UsbDevice::read(r)?);
 						}
-						v70
+						v71
 					})
 				} else {
 					Err(Error::read(r)?)
@@ -5163,8 +5191,8 @@ impl WatchdogDescription {
 	}
 	pub fn read(r: &mut Reader) -> Option<WatchdogDescription> {
 		let device = {
-			let v71 = r.string_lp()?;
-			(v71.len() <= 16).then_some(v71)?
+			let v72 = r.string_lp()?;
+			(v72.len() <= 16).then_some(v72)?
 		};
 		let min_timeout_ms = r.u32()?;
 		let max_timeout_ms = r.u32()?;
@@ -5233,13 +5261,13 @@ pub mod watchdog {
 					let w = &mut writer;
 					w.u32(corr)?;
 					match &result {
-						Ok(v72) => {
+						Ok(v73) => {
 							w.u8(1)?;
-							v72.write(w)?;
-						}
-						Err(v73) => {
-							w.u8(0)?;
 							v73.write(w)?;
+						}
+						Err(v74) => {
+							w.u8(0)?;
+							v74.write(w)?;
 						}
 					}
 					Some(())
@@ -5270,13 +5298,13 @@ pub mod watchdog {
 					let w = &mut writer;
 					w.u32(corr)?;
 					match &result {
-						Ok(v74) => {
+						Ok(v75) => {
 							w.u8(1)?;
-							w.u32(*v74)?;
+							w.u32(*v75)?;
 						}
-						Err(v75) => {
+						Err(v76) => {
 							w.u8(0)?;
-							v75.write(w)?;
+							v76.write(w)?;
 						}
 					}
 					Some(())
@@ -5306,12 +5334,12 @@ pub mod watchdog {
 					let w = &mut writer;
 					w.u32(corr)?;
 					match &result {
-						Ok(v76) => {
+						Ok(v77) => {
 							w.u8(1)?;
 						}
-						Err(v77) => {
+						Err(v78) => {
 							w.u8(0)?;
-							v77.write(w)?;
+							v78.write(w)?;
 						}
 					}
 					Some(())
@@ -5341,12 +5369,12 @@ pub mod watchdog {
 					let w = &mut writer;
 					w.u32(corr)?;
 					match &result {
-						Ok(v78) => {
+						Ok(v79) => {
 							w.u8(1)?;
 						}
-						Err(v79) => {
+						Err(v80) => {
 							w.u8(0)?;
-							v79.write(w)?;
+							v80.write(w)?;
 						}
 					}
 					Some(())
@@ -5750,13 +5778,13 @@ pub mod acpi_node {
 					let w = &mut writer;
 					w.u32(corr)?;
 					match &result {
-						Ok(v80) => {
+						Ok(v81) => {
 							w.u8(1)?;
-							w.bytes_lp(v80.as_bytes())?;
+							w.bytes_lp(v81.as_bytes())?;
 						}
-						Err(v81) => {
+						Err(v82) => {
 							w.u8(0)?;
-							v81.write(w)?;
+							v82.write(w)?;
 						}
 					}
 					Some(())
@@ -5780,18 +5808,18 @@ pub mod acpi_node {
 			}
 			OP_EVALUATE => {
 				let name = {
-					let v82 = r.string_lp()?;
-					(v82.len() <= 64).then_some(v82)?
+					let v83 = r.string_lp()?;
+					(v83.len() <= 64).then_some(v83)?
 				};
 				let arguments = {
-					let v83 = r.u16()? as usize;
-					let v83 = (v83 <= 4096).then_some(v83)?;
-					let mut v84 = Vec::new();
-					v84.try_reserve_exact(v83).ok()?;
-					for _ in 0..v83 {
-						v84.push(r.u8()?);
+					let v84 = r.u16()? as usize;
+					let v84 = (v84 <= 4096).then_some(v84)?;
+					let mut v85 = Vec::new();
+					v85.try_reserve_exact(v84).ok()?;
+					for _ in 0..v84 {
+						v85.push(r.u8()?);
 					}
-					v84
+					v85
 				};
 				r.finish()?;
 				request_handles.clear();
@@ -5800,19 +5828,19 @@ pub mod acpi_node {
 					let w = &mut writer;
 					w.u32(corr)?;
 					match &result {
-						Ok(v85) => {
+						Ok(v86) => {
 							w.u8(1)?;
-							if v85.len() > u16::MAX as usize {
+							if v86.len() > u16::MAX as usize {
 								return None;
 							}
-							w.u16(v85.len() as u16)?;
-							for v87 in v85.iter() {
-								w.u8(*v87)?;
+							w.u16(v86.len() as u16)?;
+							for v88 in v86.iter() {
+								w.u8(*v88)?;
 							}
 						}
-						Err(v86) => {
+						Err(v87) => {
 							w.u8(0)?;
-							v86.write(w)?;
+							v87.write(w)?;
 						}
 					}
 					Some(())
@@ -5842,19 +5870,19 @@ pub mod acpi_node {
 					let w = &mut writer;
 					w.u32(corr)?;
 					match &result {
-						Ok(v88) => {
+						Ok(v89) => {
 							w.u8(1)?;
-							if v88.len() > u16::MAX as usize {
+							if v89.len() > u16::MAX as usize {
 								return None;
 							}
-							w.u16(v88.len() as u16)?;
-							for v90 in v88.iter() {
-								w.u8(*v90)?;
+							w.u16(v89.len() as u16)?;
+							for v91 in v89.iter() {
+								w.u8(*v91)?;
 							}
 						}
-						Err(v89) => {
+						Err(v90) => {
 							w.u8(0)?;
-							v89.write(w)?;
+							v90.write(w)?;
 						}
 					}
 					Some(())
@@ -5878,26 +5906,26 @@ pub mod acpi_node {
 			}
 			OP_DSM => {
 				let uuid = {
-					let v91 = r.u16()? as usize;
-					let v91 = (v91 <= 16).then_some(v91)?;
-					let mut v92 = Vec::new();
-					v92.try_reserve_exact(v91).ok()?;
-					for _ in 0..v91 {
-						v92.push(r.u8()?);
+					let v92 = r.u16()? as usize;
+					let v92 = (v92 <= 16).then_some(v92)?;
+					let mut v93 = Vec::new();
+					v93.try_reserve_exact(v92).ok()?;
+					for _ in 0..v92 {
+						v93.push(r.u8()?);
 					}
-					v92
+					v93
 				};
 				let revision = r.u64()?;
 				let function = r.u64()?;
 				let arguments = {
-					let v93 = r.u16()? as usize;
-					let v93 = (v93 <= 4096).then_some(v93)?;
-					let mut v94 = Vec::new();
-					v94.try_reserve_exact(v93).ok()?;
-					for _ in 0..v93 {
-						v94.push(r.u8()?);
+					let v94 = r.u16()? as usize;
+					let v94 = (v94 <= 4096).then_some(v94)?;
+					let mut v95 = Vec::new();
+					v95.try_reserve_exact(v94).ok()?;
+					for _ in 0..v94 {
+						v95.push(r.u8()?);
 					}
-					v94
+					v95
 				};
 				r.finish()?;
 				request_handles.clear();
@@ -5906,19 +5934,19 @@ pub mod acpi_node {
 					let w = &mut writer;
 					w.u32(corr)?;
 					match &result {
-						Ok(v95) => {
+						Ok(v96) => {
 							w.u8(1)?;
-							if v95.len() > u16::MAX as usize {
+							if v96.len() > u16::MAX as usize {
 								return None;
 							}
-							w.u16(v95.len() as u16)?;
-							for v97 in v95.iter() {
-								w.u8(*v97)?;
+							w.u16(v96.len() as u16)?;
+							for v98 in v96.iter() {
+								w.u8(*v98)?;
 							}
 						}
-						Err(v96) => {
+						Err(v97) => {
 							w.u8(0)?;
-							v96.write(w)?;
+							v97.write(w)?;
 						}
 					}
 					Some(())
@@ -5949,12 +5977,12 @@ pub mod acpi_node {
 					let w = &mut writer;
 					w.u32(corr)?;
 					match &result {
-						Ok(v98) => {
+						Ok(v99) => {
 							w.u8(1)?;
 						}
-						Err(v99) => {
+						Err(v100) => {
 							w.u8(0)?;
-							v99.write(w)?;
+							v100.write(w)?;
 						}
 					}
 					Some(())
@@ -5986,13 +6014,13 @@ pub mod acpi_node {
 					let w = &mut writer;
 					w.u32(corr)?;
 					match &result {
-						Ok(v100) => {
+						Ok(v101) => {
 							w.u8(1)?;
-							w.u8(*v100)?;
+							w.u8(*v101)?;
 						}
-						Err(v101) => {
+						Err(v102) => {
 							w.u8(0)?;
-							v101.write(w)?;
+							v102.write(w)?;
 						}
 					}
 					Some(())
@@ -6016,8 +6044,8 @@ pub mod acpi_node {
 			}
 			OP_HAS => {
 				let name = {
-					let v102 = r.string_lp()?;
-					(v102.len() <= 4).then_some(v102)?
+					let v103 = r.string_lp()?;
+					(v103.len() <= 4).then_some(v103)?
 				};
 				r.finish()?;
 				request_handles.clear();
@@ -6026,13 +6054,13 @@ pub mod acpi_node {
 					let w = &mut writer;
 					w.u32(corr)?;
 					match &result {
-						Ok(v103) => {
+						Ok(v104) => {
 							w.u8(1)?;
-							w.boolean(*v103)?;
+							w.boolean(*v104)?;
 						}
-						Err(v104) => {
+						Err(v105) => {
 							w.u8(0)?;
-							v104.write(w)?;
+							v105.write(w)?;
 						}
 					}
 					Some(())
@@ -6218,8 +6246,8 @@ pub mod acpi_node {
 				return None;
 			}
 			w.u16(arguments.len() as u16)?;
-			for v105 in arguments.iter() {
-				w.u8(*v105)?;
+			for v106 in arguments.iter() {
+				w.u8(*v106)?;
 			}
 			// One call for both halves: the bytes cannot be taken without them.
 			let (request, request_handles) = writer.into_message();
@@ -6239,13 +6267,13 @@ pub mod acpi_node {
 				}
 				let value = if r.tag()? {
 					Ok({
-						let v106 = r.u16()? as usize;
-						let mut v107 = Vec::new();
-						v107.try_reserve_exact(v106).ok()?;
-						for _ in 0..v106 {
-							v107.push(r.u8()?);
+						let v107 = r.u16()? as usize;
+						let mut v108 = Vec::new();
+						v108.try_reserve_exact(v107).ok()?;
+						for _ in 0..v107 {
+							v108.push(r.u8()?);
 						}
-						v107
+						v108
 					})
 				} else {
 					Err(Error::read(r)?)
@@ -6283,13 +6311,13 @@ pub mod acpi_node {
 				}
 				let value = if r.tag()? {
 					Ok({
-						let v108 = r.u16()? as usize;
-						let mut v109 = Vec::new();
-						v109.try_reserve_exact(v108).ok()?;
-						for _ in 0..v108 {
-							v109.push(r.u8()?);
+						let v109 = r.u16()? as usize;
+						let mut v110 = Vec::new();
+						v110.try_reserve_exact(v109).ok()?;
+						for _ in 0..v109 {
+							v110.push(r.u8()?);
 						}
-						v109
+						v110
 					})
 				} else {
 					Err(Error::read(r)?)
@@ -6313,8 +6341,8 @@ pub mod acpi_node {
 				return None;
 			}
 			w.u16(uuid.len() as u16)?;
-			for v110 in uuid.iter() {
-				w.u8(*v110)?;
+			for v111 in uuid.iter() {
+				w.u8(*v111)?;
 			}
 			w.u64(*revision)?;
 			w.u64(*function)?;
@@ -6322,8 +6350,8 @@ pub mod acpi_node {
 				return None;
 			}
 			w.u16(arguments.len() as u16)?;
-			for v111 in arguments.iter() {
-				w.u8(*v111)?;
+			for v112 in arguments.iter() {
+				w.u8(*v112)?;
 			}
 			// One call for both halves: the bytes cannot be taken without them.
 			let (request, request_handles) = writer.into_message();
@@ -6343,13 +6371,13 @@ pub mod acpi_node {
 				}
 				let value = if r.tag()? {
 					Ok({
-						let v112 = r.u16()? as usize;
-						let mut v113 = Vec::new();
-						v113.try_reserve_exact(v112).ok()?;
-						for _ in 0..v112 {
-							v113.push(r.u8()?);
+						let v113 = r.u16()? as usize;
+						let mut v114 = Vec::new();
+						v114.try_reserve_exact(v113).ok()?;
+						for _ in 0..v113 {
+							v114.push(r.u8()?);
 						}
-						v113
+						v114
 					})
 				} else {
 					Err(Error::read(r)?)
@@ -6918,15 +6946,6 @@ impl ProcessorCppc {
 		w.u32(self.lowest)?;
 		self.desired.write(w)?;
 		match &self.minimum {
-			Some(v114) => {
-				w.u8(1)?;
-				v114.write(w)?;
-			}
-			None => {
-				w.u8(0)?;
-			}
-		}
-		match &self.maximum {
 			Some(v115) => {
 				w.u8(1)?;
 				v115.write(w)?;
@@ -6935,10 +6954,19 @@ impl ProcessorCppc {
 				w.u8(0)?;
 			}
 		}
-		match &self.preference {
+		match &self.maximum {
 			Some(v116) => {
 				w.u8(1)?;
 				v116.write(w)?;
+			}
+			None => {
+				w.u8(0)?;
+			}
+		}
+		match &self.preference {
+			Some(v117) => {
+				w.u8(1)?;
+				v117.write(w)?;
 			}
 			None => {
 				w.u8(0)?;
@@ -7011,8 +7039,8 @@ impl ProcessorId {
 	}
 	pub fn read(r: &mut Reader) -> Option<ProcessorId> {
 		let path = {
-			let v117 = r.string_lp()?;
-			(v117.len() <= 64).then_some(v117)?
+			let v118 = r.string_lp()?;
+			(v118.len() <= 64).then_some(v118)?
 		};
 		let uid = r.u32()?;
 		let cpu = r.u32()?;
@@ -7081,26 +7109,17 @@ impl ProcessorPower {
 			return None;
 		}
 		w.u16(self.idle.len() as u16)?;
-		for v118 in self.idle.iter() {
-			v118.write(w)?;
+		for v119 in self.idle.iter() {
+			v119.write(w)?;
 		}
 		if self.performance.len() > u16::MAX as usize {
 			return None;
 		}
 		w.u16(self.performance.len() as u16)?;
-		for v119 in self.performance.iter() {
-			v119.write(w)?;
+		for v120 in self.performance.iter() {
+			v120.write(w)?;
 		}
 		match &self.pct_control {
-			Some(v120) => {
-				w.u8(1)?;
-				v120.write(w)?;
-			}
-			None => {
-				w.u8(0)?;
-			}
-		}
-		match &self.pct_status {
 			Some(v121) => {
 				w.u8(1)?;
 				v121.write(w)?;
@@ -7109,8 +7128,7 @@ impl ProcessorPower {
 				w.u8(0)?;
 			}
 		}
-		w.u32(self.ppc)?;
-		match &self.psd {
+		match &self.pct_status {
 			Some(v122) => {
 				w.u8(1)?;
 				v122.write(w)?;
@@ -7119,10 +7137,20 @@ impl ProcessorPower {
 				w.u8(0)?;
 			}
 		}
-		match &self.cppc {
+		w.u32(self.ppc)?;
+		match &self.psd {
 			Some(v123) => {
 				w.u8(1)?;
 				v123.write(w)?;
+			}
+			None => {
+				w.u8(0)?;
+			}
+		}
+		match &self.cppc {
+			Some(v124) => {
+				w.u8(1)?;
+				v124.write(w)?;
 			}
 			None => {
 				w.u8(0)?;
@@ -7132,13 +7160,13 @@ impl ProcessorPower {
 			return None;
 		}
 		w.u16(self.throttling.len() as u16)?;
-		for v124 in self.throttling.iter() {
-			v124.write(w)?;
+		for v125 in self.throttling.iter() {
+			v125.write(w)?;
 		}
 		match &self.ptc_control {
-			Some(v125) => {
+			Some(v126) => {
 				w.u8(1)?;
-				v125.write(w)?;
+				v126.write(w)?;
 			}
 			None => {
 				w.u8(0)?;
@@ -7146,9 +7174,9 @@ impl ProcessorPower {
 		}
 		w.u32(self.tpc)?;
 		match &self.tsd {
-			Some(v126) => {
+			Some(v127) => {
 				w.u8(1)?;
-				v126.write(w)?;
+				v127.write(w)?;
 			}
 			None => {
 				w.u8(0)?;
@@ -7158,32 +7186,32 @@ impl ProcessorPower {
 			return None;
 		}
 		w.u16(self.refused.len() as u16)?;
-		for v127 in self.refused.iter() {
-			w.bytes_lp(v127.as_bytes())?;
+		for v128 in self.refused.iter() {
+			w.bytes_lp(v128.as_bytes())?;
 		}
 		Some(())
 	}
 	pub fn read(r: &mut Reader) -> Option<ProcessorPower> {
 		let id = ProcessorId::read(r)?;
 		let idle = {
-			let v128 = r.u16()? as usize;
-			let v128 = (v128 <= 8).then_some(v128)?;
-			let mut v129 = Vec::new();
-			v129.try_reserve_exact(v128).ok()?;
-			for _ in 0..v128 {
-				v129.push(ProcessorIdleState::read(r)?);
+			let v129 = r.u16()? as usize;
+			let v129 = (v129 <= 8).then_some(v129)?;
+			let mut v130 = Vec::new();
+			v130.try_reserve_exact(v129).ok()?;
+			for _ in 0..v129 {
+				v130.push(ProcessorIdleState::read(r)?);
 			}
-			v129
+			v130
 		};
 		let performance = {
-			let v130 = r.u16()? as usize;
-			let v130 = (v130 <= 32).then_some(v130)?;
-			let mut v131 = Vec::new();
-			v131.try_reserve_exact(v130).ok()?;
-			for _ in 0..v130 {
-				v131.push(ProcessorPerformanceState::read(r)?);
+			let v131 = r.u16()? as usize;
+			let v131 = (v131 <= 32).then_some(v131)?;
+			let mut v132 = Vec::new();
+			v132.try_reserve_exact(v131).ok()?;
+			for _ in 0..v131 {
+				v132.push(ProcessorPerformanceState::read(r)?);
 			}
-			v131
+			v132
 		};
 		let pct_control = if r.tag()? { Some(ProcessorRegister::read(r)?) } else { None };
 		let pct_status = if r.tag()? { Some(ProcessorRegister::read(r)?) } else { None };
@@ -7191,27 +7219,27 @@ impl ProcessorPower {
 		let psd = if r.tag()? { Some(ProcessorDomain::read(r)?) } else { None };
 		let cppc = if r.tag()? { Some(ProcessorCppc::read(r)?) } else { None };
 		let throttling = {
-			let v132 = r.u16()? as usize;
-			let v132 = (v132 <= 32).then_some(v132)?;
-			let mut v133 = Vec::new();
-			v133.try_reserve_exact(v132).ok()?;
-			for _ in 0..v132 {
-				v133.push(ProcessorThrottlingState::read(r)?);
+			let v133 = r.u16()? as usize;
+			let v133 = (v133 <= 32).then_some(v133)?;
+			let mut v134 = Vec::new();
+			v134.try_reserve_exact(v133).ok()?;
+			for _ in 0..v133 {
+				v134.push(ProcessorThrottlingState::read(r)?);
 			}
-			v133
+			v134
 		};
 		let ptc_control = if r.tag()? { Some(ProcessorRegister::read(r)?) } else { None };
 		let tpc = r.u32()?;
 		let tsd = if r.tag()? { Some(ProcessorDomain::read(r)?) } else { None };
 		let refused = {
-			let v134 = r.u16()? as usize;
-			let v134 = (v134 <= 8).then_some(v134)?;
-			let mut v135 = Vec::new();
-			v135.try_reserve_exact(v134).ok()?;
-			for _ in 0..v134 {
-				v135.push(r.string_lp()?);
+			let v135 = r.u16()? as usize;
+			let v135 = (v135 <= 8).then_some(v135)?;
+			let mut v136 = Vec::new();
+			v136.try_reserve_exact(v135).ok()?;
+			for _ in 0..v135 {
+				v136.push(r.string_lp()?);
 			}
-			v135
+			v136
 		};
 		Some(ProcessorPower { id, idle, performance, pct_control, pct_status, ppc, psd, cppc, throttling, ptc_control, tpc, tsd, refused })
 	}
@@ -7269,8 +7297,8 @@ impl ProcessorNotification {
 	}
 	pub fn read(r: &mut Reader) -> Option<ProcessorNotification> {
 		let path = {
-			let v136 = r.string_lp()?;
-			(v136.len() <= 64).then_some(v136)?
+			let v137 = r.string_lp()?;
+			(v137.len() <= 64).then_some(v137)?
 		};
 		let value = r.u32()?;
 		let sequence = r.u32()?;
@@ -7331,19 +7359,19 @@ pub mod processor_firmware {
 					let w = &mut writer;
 					w.u32(corr)?;
 					match &result {
-						Ok(v137) => {
+						Ok(v138) => {
 							w.u8(1)?;
-							if v137.len() > u16::MAX as usize {
+							if v138.len() > u16::MAX as usize {
 								return None;
 							}
-							w.u16(v137.len() as u16)?;
-							for v139 in v137.iter() {
-								v139.write(w)?;
+							w.u16(v138.len() as u16)?;
+							for v140 in v138.iter() {
+								v140.write(w)?;
 							}
 						}
-						Err(v138) => {
+						Err(v139) => {
 							w.u8(0)?;
-							v138.write(w)?;
+							v139.write(w)?;
 						}
 					}
 					Some(())
@@ -7367,8 +7395,8 @@ pub mod processor_firmware {
 			}
 			OP_POWER => {
 				let path = {
-					let v140 = r.string_lp()?;
-					(v140.len() <= 64).then_some(v140)?
+					let v141 = r.string_lp()?;
+					(v141.len() <= 64).then_some(v141)?
 				};
 				r.finish()?;
 				request_handles.clear();
@@ -7377,13 +7405,13 @@ pub mod processor_firmware {
 					let w = &mut writer;
 					w.u32(corr)?;
 					match &result {
-						Ok(v141) => {
+						Ok(v142) => {
 							w.u8(1)?;
-							v141.write(w)?;
-						}
-						Err(v142) => {
-							w.u8(0)?;
 							v142.write(w)?;
+						}
+						Err(v143) => {
+							w.u8(0)?;
+							v143.write(w)?;
 						}
 					}
 					Some(())
@@ -7407,8 +7435,8 @@ pub mod processor_firmware {
 			}
 			OP_OST => {
 				let path = {
-					let v143 = r.string_lp()?;
-					(v143.len() <= 64).then_some(v143)?
+					let v144 = r.string_lp()?;
+					(v144.len() <= 64).then_some(v144)?
 				};
 				let event = r.u32()?;
 				let status = r.u32()?;
@@ -7419,12 +7447,12 @@ pub mod processor_firmware {
 					let w = &mut writer;
 					w.u32(corr)?;
 					match &result {
-						Ok(v144) => {
+						Ok(v145) => {
 							w.u8(1)?;
 						}
-						Err(v145) => {
+						Err(v146) => {
 							w.u8(0)?;
-							v145.write(w)?;
+							v146.write(w)?;
 						}
 					}
 					Some(())
@@ -7591,13 +7619,13 @@ pub mod processor_firmware {
 				}
 				let value = if r.tag()? {
 					Ok({
-						let v146 = r.u16()? as usize;
-						let mut v147 = Vec::new();
-						v147.try_reserve_exact(v146).ok()?;
-						for _ in 0..v146 {
-							v147.push(ProcessorId::read(r)?);
+						let v147 = r.u16()? as usize;
+						let mut v148 = Vec::new();
+						v148.try_reserve_exact(v147).ok()?;
+						for _ in 0..v147 {
+							v148.push(ProcessorId::read(r)?);
 						}
-						v147
+						v148
 					})
 				} else {
 					Err(Error::read(r)?)
@@ -7842,8 +7870,8 @@ pub mod acpi_admin {
 		match op {
 			OP_OPEN_NODE => {
 				let identity = {
-					let v148 = r.string_lp()?;
-					(v148.len() <= 64).then_some(v148)?
+					let v149 = r.string_lp()?;
+					(v149.len() <= 64).then_some(v149)?
 				};
 				r.finish()?;
 				request_handles.clear();
@@ -7852,14 +7880,14 @@ pub mod acpi_admin {
 					let w = &mut writer;
 					w.u32(corr)?;
 					match &result {
-						Ok(v149) => {
+						Ok(v150) => {
 							w.u8(1)?;
-							w.set_handle(*v149)?;
+							w.set_handle(*v150)?;
 							w.u32(0)?;
 						}
-						Err(v150) => {
+						Err(v151) => {
 							w.u8(0)?;
-							v150.write(w)?;
+							v151.write(w)?;
 						}
 					}
 					Some(())
@@ -7883,8 +7911,8 @@ pub mod acpi_admin {
 			}
 			OP_CONNECTION => {
 				let controller = {
-					let v151 = r.string_lp()?;
-					(v151.len() <= 64).then_some(v151)?
+					let v152 = r.string_lp()?;
+					(v152.len() <= 64).then_some(v152)?
 				};
 				let kind = AcpiConnectionKind::read(r)?;
 				let value = r.u32()?;
@@ -7899,12 +7927,12 @@ pub mod acpi_admin {
 					let w = &mut writer;
 					w.u32(corr)?;
 					match &result {
-						Ok(v152) => {
+						Ok(v153) => {
 							w.u8(1)?;
 						}
-						Err(v153) => {
+						Err(v154) => {
 							w.u8(0)?;
-							v153.write(w)?;
+							v154.write(w)?;
 						}
 					}
 					Some(())
@@ -8208,25 +8236,25 @@ impl DeviceEntry {
 		out.push(',');
 		out.push_str("\"ids\":");
 		out.push('[');
-		let mut v155 = true;
-		for v154 in self.ids.iter() {
-			if !v155 {
+		let mut v156 = true;
+		for v155 in self.ids.iter() {
+			if !v156 {
 				out.push(',');
 			}
-			v155 = false;
-			v154.to_json_into(out);
+			v156 = false;
+			v155.to_json_into(out);
 		}
 		out.push(']');
 		out.push(',');
 		out.push_str("\"resources\":");
 		out.push('[');
-		let mut v157 = true;
-		for v156 in self.resources.iter() {
-			if !v157 {
+		let mut v158 = true;
+		for v157 in self.resources.iter() {
+			if !v158 {
 				out.push(',');
 			}
-			v157 = false;
-			v156.to_json_into(out);
+			v158 = false;
+			v157.to_json_into(out);
 		}
 		out.push(']');
 		out.push(',');
@@ -8285,25 +8313,25 @@ impl DeviceEntry {
 		out.push_str(", ");
 		out.push_str("ids=");
 		out.push('[');
-		let mut v159 = true;
-		for v158 in self.ids.iter() {
-			if !v159 {
+		let mut v160 = true;
+		for v159 in self.ids.iter() {
+			if !v160 {
 				out.push_str(", ");
 			}
-			v159 = false;
-			v158.to_text_into(out);
+			v160 = false;
+			v159.to_text_into(out);
 		}
 		out.push(']');
 		out.push_str(", ");
 		out.push_str("resources=");
 		out.push('[');
-		let mut v161 = true;
-		for v160 in self.resources.iter() {
-			if !v161 {
+		let mut v162 = true;
+		for v161 in self.resources.iter() {
+			if !v162 {
 				out.push_str(", ");
 			}
-			v161 = false;
-			v160.to_text_into(out);
+			v162 = false;
+			v161.to_text_into(out);
 		}
 		out.push(']');
 		out.push_str(", ");
@@ -8347,13 +8375,13 @@ impl DeviceEntry {
 		crate::codec::cbor::text(out, &self.identity);
 		crate::codec::cbor::text(out, "ids");
 		crate::codec::cbor::array(out, self.ids.len());
-		for v162 in self.ids.iter() {
-			v162.to_cbor_into(out);
+		for v163 in self.ids.iter() {
+			v163.to_cbor_into(out);
 		}
 		crate::codec::cbor::text(out, "resources");
 		crate::codec::cbor::array(out, self.resources.len());
-		for v163 in self.resources.iter() {
-			v163.to_cbor_into(out);
+		for v164 in self.resources.iter() {
+			v164.to_cbor_into(out);
 		}
 		crate::codec::cbor::text(out, "unresolved");
 		crate::codec::cbor::boolean(out, self.unresolved);
@@ -8917,8 +8945,8 @@ impl BindingRecord {
 		out.push(',');
 		out.push_str("\"platform\":");
 		match &self.platform {
-			Some(v164) => {
-				let _ = write!(out, "{}", v164);
+			Some(v165) => {
+				let _ = write!(out, "{}", v165);
 			}
 			None => {
 				out.push_str("null");
@@ -8933,6 +8961,25 @@ impl BindingRecord {
 		out.push(',');
 		out.push_str("\"dma-used\":");
 		let _ = write!(out, "{}", self.dma_used);
+		out.push(',');
+		out.push_str("\"policy\":");
+		crate::codec::json_escape(&self.policy, out);
+		out.push(',');
+		out.push_str("\"exemption\":");
+		crate::codec::json_escape(&self.exemption, out);
+		out.push(',');
+		out.push_str("\"spent\":");
+		let _ = write!(out, "{}", self.spent);
+		out.push(',');
+		out.push_str("\"due-ms\":");
+		match &self.due_ms {
+			Some(v166) => {
+				let _ = write!(out, "{}", v166);
+			}
+			None => {
+				out.push_str("null");
+			}
+		}
 		out.push('}');
 	}
 	pub fn to_text_into(&self, out: &mut String) {
@@ -8975,8 +9022,8 @@ impl BindingRecord {
 		out.push_str(", ");
 		out.push_str("platform=");
 		match &self.platform {
-			Some(v165) => {
-				let _ = write!(out, "{}", v165);
+			Some(v167) => {
+				let _ = write!(out, "{}", v167);
 			}
 			None => {
 				out.push('-');
@@ -8991,10 +9038,29 @@ impl BindingRecord {
 		out.push_str(", ");
 		out.push_str("dma-used=");
 		let _ = write!(out, "{}", self.dma_used);
+		out.push_str(", ");
+		out.push_str("policy=");
+		out.push_str(&self.policy);
+		out.push_str(", ");
+		out.push_str("exemption=");
+		out.push_str(&self.exemption);
+		out.push_str(", ");
+		out.push_str("spent=");
+		let _ = write!(out, "{}", self.spent);
+		out.push_str(", ");
+		out.push_str("due-ms=");
+		match &self.due_ms {
+			Some(v168) => {
+				let _ = write!(out, "{}", v168);
+			}
+			None => {
+				out.push('-');
+			}
+		}
 		out.push('}');
 	}
 	pub fn to_cbor_into(&self, out: &mut Vec<u8>) {
-		crate::codec::cbor::map(out, 16);
+		crate::codec::cbor::map(out, 20);
 		crate::codec::cbor::text(out, "index");
 		crate::codec::cbor::uint(out, self.index as u64);
 		crate::codec::cbor::text(out, "bus");
@@ -9021,8 +9087,8 @@ impl BindingRecord {
 		crate::codec::cbor::uint(out, self.resources as u64);
 		crate::codec::cbor::text(out, "platform");
 		match &self.platform {
-			Some(v166) => {
-				crate::codec::cbor::uint(out, *v166 as u64);
+			Some(v169) => {
+				crate::codec::cbor::uint(out, *v169 as u64);
 			}
 			None => {
 				crate::codec::cbor::null(out);
@@ -9034,6 +9100,21 @@ impl BindingRecord {
 		crate::codec::cbor::uint(out, self.memory_peak as u64);
 		crate::codec::cbor::text(out, "dma-used");
 		crate::codec::cbor::uint(out, self.dma_used as u64);
+		crate::codec::cbor::text(out, "policy");
+		crate::codec::cbor::text(out, &self.policy);
+		crate::codec::cbor::text(out, "exemption");
+		crate::codec::cbor::text(out, &self.exemption);
+		crate::codec::cbor::text(out, "spent");
+		crate::codec::cbor::uint(out, self.spent as u64);
+		crate::codec::cbor::text(out, "due-ms");
+		match &self.due_ms {
+			Some(v170) => {
+				crate::codec::cbor::uint(out, *v170 as u64);
+			}
+			None => {
+				crate::codec::cbor::null(out);
+			}
+		}
 	}
 }
 
@@ -9226,8 +9307,8 @@ impl ProviderInfo {
 		out.push(',');
 		out.push_str("\"platform\":");
 		match &self.platform {
-			Some(v167) => {
-				let _ = write!(out, "{}", v167);
+			Some(v171) => {
+				let _ = write!(out, "{}", v171);
 			}
 			None => {
 				out.push_str("null");
@@ -9270,8 +9351,8 @@ impl ProviderInfo {
 		out.push_str(", ");
 		out.push_str("platform=");
 		match &self.platform {
-			Some(v168) => {
-				let _ = write!(out, "{}", v168);
+			Some(v172) => {
+				let _ = write!(out, "{}", v172);
 			}
 			None => {
 				out.push('-');
@@ -9301,8 +9382,8 @@ impl ProviderInfo {
 		crate::codec::cbor::text(out, &self.name);
 		crate::codec::cbor::text(out, "platform");
 		match &self.platform {
-			Some(v169) => {
-				crate::codec::cbor::uint(out, *v169 as u64);
+			Some(v173) => {
+				crate::codec::cbor::uint(out, *v173 as u64);
 			}
 			None => {
 				crate::codec::cbor::null(out);
@@ -9480,8 +9561,8 @@ impl IncidentReport {
 		out.push(',');
 		out.push_str("\"platform\":");
 		match &self.platform {
-			Some(v170) => {
-				let _ = write!(out, "{}", v170);
+			Some(v174) => {
+				let _ = write!(out, "{}", v174);
 			}
 			None => {
 				out.push_str("null");
@@ -9549,8 +9630,8 @@ impl IncidentReport {
 		out.push_str(", ");
 		out.push_str("platform=");
 		match &self.platform {
-			Some(v171) => {
-				let _ = write!(out, "{}", v171);
+			Some(v175) => {
+				let _ = write!(out, "{}", v175);
 			}
 			None => {
 				out.push('-');
@@ -9594,8 +9675,8 @@ impl IncidentReport {
 		crate::codec::cbor::uint(out, self.dma_used as u64);
 		crate::codec::cbor::text(out, "platform");
 		match &self.platform {
-			Some(v172) => {
-				crate::codec::cbor::uint(out, *v172 as u64);
+			Some(v176) => {
+				crate::codec::cbor::uint(out, *v176 as u64);
 			}
 			None => {
 				crate::codec::cbor::null(out);
@@ -9814,13 +9895,13 @@ impl HciPacket {
 		out.push(',');
 		out.push_str("\"bytes\":");
 		out.push('[');
-		let mut v174 = true;
-		for v173 in self.bytes.iter() {
-			if !v174 {
+		let mut v178 = true;
+		for v177 in self.bytes.iter() {
+			if !v178 {
 				out.push(',');
 			}
-			v174 = false;
-			let _ = write!(out, "{}", v173);
+			v178 = false;
+			let _ = write!(out, "{}", v177);
 		}
 		out.push(']');
 		out.push('}');
@@ -9835,13 +9916,13 @@ impl HciPacket {
 		out.push_str(", ");
 		out.push_str("bytes=");
 		out.push('[');
-		let mut v176 = true;
-		for v175 in self.bytes.iter() {
-			if !v176 {
+		let mut v180 = true;
+		for v179 in self.bytes.iter() {
+			if !v180 {
 				out.push_str(", ");
 			}
-			v176 = false;
-			let _ = write!(out, "{}", v175);
+			v180 = false;
+			let _ = write!(out, "{}", v179);
 		}
 		out.push(']');
 		out.push('}');
@@ -9854,8 +9935,8 @@ impl HciPacket {
 		crate::codec::cbor::uint(out, self.epoch as u64);
 		crate::codec::cbor::text(out, "bytes");
 		crate::codec::cbor::array(out, self.bytes.len());
-		for v177 in self.bytes.iter() {
-			crate::codec::cbor::uint(out, *v177 as u64);
+		for v181 in self.bytes.iter() {
+			crate::codec::cbor::uint(out, *v181 as u64);
 		}
 	}
 }
@@ -10005,13 +10086,13 @@ impl ConsoleChunk {
 		out.push('{');
 		out.push_str("\"bytes\":");
 		out.push('[');
-		let mut v179 = true;
-		for v178 in self.bytes.iter() {
-			if !v179 {
+		let mut v183 = true;
+		for v182 in self.bytes.iter() {
+			if !v183 {
 				out.push(',');
 			}
-			v179 = false;
-			let _ = write!(out, "{}", v178);
+			v183 = false;
+			let _ = write!(out, "{}", v182);
 		}
 		out.push(']');
 		out.push('}');
@@ -10020,13 +10101,13 @@ impl ConsoleChunk {
 		out.push('{');
 		out.push_str("bytes=");
 		out.push('[');
-		let mut v181 = true;
-		for v180 in self.bytes.iter() {
-			if !v181 {
+		let mut v185 = true;
+		for v184 in self.bytes.iter() {
+			if !v185 {
 				out.push_str(", ");
 			}
-			v181 = false;
-			let _ = write!(out, "{}", v180);
+			v185 = false;
+			let _ = write!(out, "{}", v184);
 		}
 		out.push(']');
 		out.push('}');
@@ -10035,8 +10116,8 @@ impl ConsoleChunk {
 		crate::codec::cbor::map(out, 1);
 		crate::codec::cbor::text(out, "bytes");
 		crate::codec::cbor::array(out, self.bytes.len());
-		for v182 in self.bytes.iter() {
-			crate::codec::cbor::uint(out, *v182 as u64);
+		for v186 in self.bytes.iter() {
+			crate::codec::cbor::uint(out, *v186 as u64);
 		}
 	}
 }
@@ -10755,8 +10836,8 @@ impl ProcessorCppc {
 		out.push(',');
 		out.push_str("\"minimum\":");
 		match &self.minimum {
-			Some(v183) => {
-				v183.to_json_into(out);
+			Some(v187) => {
+				v187.to_json_into(out);
 			}
 			None => {
 				out.push_str("null");
@@ -10765,8 +10846,8 @@ impl ProcessorCppc {
 		out.push(',');
 		out.push_str("\"maximum\":");
 		match &self.maximum {
-			Some(v184) => {
-				v184.to_json_into(out);
+			Some(v188) => {
+				v188.to_json_into(out);
 			}
 			None => {
 				out.push_str("null");
@@ -10775,8 +10856,8 @@ impl ProcessorCppc {
 		out.push(',');
 		out.push_str("\"preference\":");
 		match &self.preference {
-			Some(v185) => {
-				v185.to_json_into(out);
+			Some(v189) => {
+				v189.to_json_into(out);
 			}
 			None => {
 				out.push_str("null");
@@ -10800,8 +10881,8 @@ impl ProcessorCppc {
 		out.push_str(", ");
 		out.push_str("minimum=");
 		match &self.minimum {
-			Some(v186) => {
-				v186.to_text_into(out);
+			Some(v190) => {
+				v190.to_text_into(out);
 			}
 			None => {
 				out.push('-');
@@ -10810,8 +10891,8 @@ impl ProcessorCppc {
 		out.push_str(", ");
 		out.push_str("maximum=");
 		match &self.maximum {
-			Some(v187) => {
-				v187.to_text_into(out);
+			Some(v191) => {
+				v191.to_text_into(out);
 			}
 			None => {
 				out.push('-');
@@ -10820,8 +10901,8 @@ impl ProcessorCppc {
 		out.push_str(", ");
 		out.push_str("preference=");
 		match &self.preference {
-			Some(v188) => {
-				v188.to_text_into(out);
+			Some(v192) => {
+				v192.to_text_into(out);
 			}
 			None => {
 				out.push('-');
@@ -10841,8 +10922,8 @@ impl ProcessorCppc {
 		self.desired.to_cbor_into(out);
 		crate::codec::cbor::text(out, "minimum");
 		match &self.minimum {
-			Some(v189) => {
-				v189.to_cbor_into(out);
+			Some(v193) => {
+				v193.to_cbor_into(out);
 			}
 			None => {
 				crate::codec::cbor::null(out);
@@ -10850,8 +10931,8 @@ impl ProcessorCppc {
 		}
 		crate::codec::cbor::text(out, "maximum");
 		match &self.maximum {
-			Some(v190) => {
-				v190.to_cbor_into(out);
+			Some(v194) => {
+				v194.to_cbor_into(out);
 			}
 			None => {
 				crate::codec::cbor::null(out);
@@ -10859,8 +10940,8 @@ impl ProcessorCppc {
 		}
 		crate::codec::cbor::text(out, "preference");
 		match &self.preference {
-			Some(v191) => {
-				v191.to_cbor_into(out);
+			Some(v195) => {
+				v195.to_cbor_into(out);
 			}
 			None => {
 				crate::codec::cbor::null(out);
@@ -10943,32 +11024,32 @@ impl ProcessorPower {
 		out.push(',');
 		out.push_str("\"idle\":");
 		out.push('[');
-		let mut v193 = true;
-		for v192 in self.idle.iter() {
-			if !v193 {
+		let mut v197 = true;
+		for v196 in self.idle.iter() {
+			if !v197 {
 				out.push(',');
 			}
-			v193 = false;
-			v192.to_json_into(out);
+			v197 = false;
+			v196.to_json_into(out);
 		}
 		out.push(']');
 		out.push(',');
 		out.push_str("\"performance\":");
 		out.push('[');
-		let mut v195 = true;
-		for v194 in self.performance.iter() {
-			if !v195 {
+		let mut v199 = true;
+		for v198 in self.performance.iter() {
+			if !v199 {
 				out.push(',');
 			}
-			v195 = false;
-			v194.to_json_into(out);
+			v199 = false;
+			v198.to_json_into(out);
 		}
 		out.push(']');
 		out.push(',');
 		out.push_str("\"pct-control\":");
 		match &self.pct_control {
-			Some(v196) => {
-				v196.to_json_into(out);
+			Some(v200) => {
+				v200.to_json_into(out);
 			}
 			None => {
 				out.push_str("null");
@@ -10977,8 +11058,8 @@ impl ProcessorPower {
 		out.push(',');
 		out.push_str("\"pct-status\":");
 		match &self.pct_status {
-			Some(v197) => {
-				v197.to_json_into(out);
+			Some(v201) => {
+				v201.to_json_into(out);
 			}
 			None => {
 				out.push_str("null");
@@ -10990,8 +11071,8 @@ impl ProcessorPower {
 		out.push(',');
 		out.push_str("\"psd\":");
 		match &self.psd {
-			Some(v198) => {
-				v198.to_json_into(out);
+			Some(v202) => {
+				v202.to_json_into(out);
 			}
 			None => {
 				out.push_str("null");
@@ -11000,8 +11081,8 @@ impl ProcessorPower {
 		out.push(',');
 		out.push_str("\"cppc\":");
 		match &self.cppc {
-			Some(v199) => {
-				v199.to_json_into(out);
+			Some(v203) => {
+				v203.to_json_into(out);
 			}
 			None => {
 				out.push_str("null");
@@ -11010,20 +11091,20 @@ impl ProcessorPower {
 		out.push(',');
 		out.push_str("\"throttling\":");
 		out.push('[');
-		let mut v201 = true;
-		for v200 in self.throttling.iter() {
-			if !v201 {
+		let mut v205 = true;
+		for v204 in self.throttling.iter() {
+			if !v205 {
 				out.push(',');
 			}
-			v201 = false;
-			v200.to_json_into(out);
+			v205 = false;
+			v204.to_json_into(out);
 		}
 		out.push(']');
 		out.push(',');
 		out.push_str("\"ptc-control\":");
 		match &self.ptc_control {
-			Some(v202) => {
-				v202.to_json_into(out);
+			Some(v206) => {
+				v206.to_json_into(out);
 			}
 			None => {
 				out.push_str("null");
@@ -11035,8 +11116,8 @@ impl ProcessorPower {
 		out.push(',');
 		out.push_str("\"tsd\":");
 		match &self.tsd {
-			Some(v203) => {
-				v203.to_json_into(out);
+			Some(v207) => {
+				v207.to_json_into(out);
 			}
 			None => {
 				out.push_str("null");
@@ -11045,13 +11126,13 @@ impl ProcessorPower {
 		out.push(',');
 		out.push_str("\"refused\":");
 		out.push('[');
-		let mut v205 = true;
-		for v204 in self.refused.iter() {
-			if !v205 {
+		let mut v209 = true;
+		for v208 in self.refused.iter() {
+			if !v209 {
 				out.push(',');
 			}
-			v205 = false;
-			crate::codec::json_escape(v204, out);
+			v209 = false;
+			crate::codec::json_escape(v208, out);
 		}
 		out.push(']');
 		out.push('}');
@@ -11063,32 +11144,32 @@ impl ProcessorPower {
 		out.push_str(", ");
 		out.push_str("idle=");
 		out.push('[');
-		let mut v207 = true;
-		for v206 in self.idle.iter() {
-			if !v207 {
+		let mut v211 = true;
+		for v210 in self.idle.iter() {
+			if !v211 {
 				out.push_str(", ");
 			}
-			v207 = false;
-			v206.to_text_into(out);
+			v211 = false;
+			v210.to_text_into(out);
 		}
 		out.push(']');
 		out.push_str(", ");
 		out.push_str("performance=");
 		out.push('[');
-		let mut v209 = true;
-		for v208 in self.performance.iter() {
-			if !v209 {
+		let mut v213 = true;
+		for v212 in self.performance.iter() {
+			if !v213 {
 				out.push_str(", ");
 			}
-			v209 = false;
-			v208.to_text_into(out);
+			v213 = false;
+			v212.to_text_into(out);
 		}
 		out.push(']');
 		out.push_str(", ");
 		out.push_str("pct-control=");
 		match &self.pct_control {
-			Some(v210) => {
-				v210.to_text_into(out);
+			Some(v214) => {
+				v214.to_text_into(out);
 			}
 			None => {
 				out.push('-');
@@ -11097,8 +11178,8 @@ impl ProcessorPower {
 		out.push_str(", ");
 		out.push_str("pct-status=");
 		match &self.pct_status {
-			Some(v211) => {
-				v211.to_text_into(out);
+			Some(v215) => {
+				v215.to_text_into(out);
 			}
 			None => {
 				out.push('-');
@@ -11110,8 +11191,8 @@ impl ProcessorPower {
 		out.push_str(", ");
 		out.push_str("psd=");
 		match &self.psd {
-			Some(v212) => {
-				v212.to_text_into(out);
+			Some(v216) => {
+				v216.to_text_into(out);
 			}
 			None => {
 				out.push('-');
@@ -11120,8 +11201,8 @@ impl ProcessorPower {
 		out.push_str(", ");
 		out.push_str("cppc=");
 		match &self.cppc {
-			Some(v213) => {
-				v213.to_text_into(out);
+			Some(v217) => {
+				v217.to_text_into(out);
 			}
 			None => {
 				out.push('-');
@@ -11130,20 +11211,20 @@ impl ProcessorPower {
 		out.push_str(", ");
 		out.push_str("throttling=");
 		out.push('[');
-		let mut v215 = true;
-		for v214 in self.throttling.iter() {
-			if !v215 {
+		let mut v219 = true;
+		for v218 in self.throttling.iter() {
+			if !v219 {
 				out.push_str(", ");
 			}
-			v215 = false;
-			v214.to_text_into(out);
+			v219 = false;
+			v218.to_text_into(out);
 		}
 		out.push(']');
 		out.push_str(", ");
 		out.push_str("ptc-control=");
 		match &self.ptc_control {
-			Some(v216) => {
-				v216.to_text_into(out);
+			Some(v220) => {
+				v220.to_text_into(out);
 			}
 			None => {
 				out.push('-');
@@ -11155,8 +11236,8 @@ impl ProcessorPower {
 		out.push_str(", ");
 		out.push_str("tsd=");
 		match &self.tsd {
-			Some(v217) => {
-				v217.to_text_into(out);
+			Some(v221) => {
+				v221.to_text_into(out);
 			}
 			None => {
 				out.push('-');
@@ -11165,13 +11246,13 @@ impl ProcessorPower {
 		out.push_str(", ");
 		out.push_str("refused=");
 		out.push('[');
-		let mut v219 = true;
-		for v218 in self.refused.iter() {
-			if !v219 {
+		let mut v223 = true;
+		for v222 in self.refused.iter() {
+			if !v223 {
 				out.push_str(", ");
 			}
-			v219 = false;
-			out.push_str(v218);
+			v223 = false;
+			out.push_str(v222);
 		}
 		out.push(']');
 		out.push('}');
@@ -11182,18 +11263,18 @@ impl ProcessorPower {
 		self.id.to_cbor_into(out);
 		crate::codec::cbor::text(out, "idle");
 		crate::codec::cbor::array(out, self.idle.len());
-		for v220 in self.idle.iter() {
-			v220.to_cbor_into(out);
+		for v224 in self.idle.iter() {
+			v224.to_cbor_into(out);
 		}
 		crate::codec::cbor::text(out, "performance");
 		crate::codec::cbor::array(out, self.performance.len());
-		for v221 in self.performance.iter() {
-			v221.to_cbor_into(out);
+		for v225 in self.performance.iter() {
+			v225.to_cbor_into(out);
 		}
 		crate::codec::cbor::text(out, "pct-control");
 		match &self.pct_control {
-			Some(v222) => {
-				v222.to_cbor_into(out);
+			Some(v226) => {
+				v226.to_cbor_into(out);
 			}
 			None => {
 				crate::codec::cbor::null(out);
@@ -11201,8 +11282,8 @@ impl ProcessorPower {
 		}
 		crate::codec::cbor::text(out, "pct-status");
 		match &self.pct_status {
-			Some(v223) => {
-				v223.to_cbor_into(out);
+			Some(v227) => {
+				v227.to_cbor_into(out);
 			}
 			None => {
 				crate::codec::cbor::null(out);
@@ -11212,8 +11293,8 @@ impl ProcessorPower {
 		crate::codec::cbor::uint(out, self.ppc as u64);
 		crate::codec::cbor::text(out, "psd");
 		match &self.psd {
-			Some(v224) => {
-				v224.to_cbor_into(out);
+			Some(v228) => {
+				v228.to_cbor_into(out);
 			}
 			None => {
 				crate::codec::cbor::null(out);
@@ -11221,8 +11302,8 @@ impl ProcessorPower {
 		}
 		crate::codec::cbor::text(out, "cppc");
 		match &self.cppc {
-			Some(v225) => {
-				v225.to_cbor_into(out);
+			Some(v229) => {
+				v229.to_cbor_into(out);
 			}
 			None => {
 				crate::codec::cbor::null(out);
@@ -11230,13 +11311,13 @@ impl ProcessorPower {
 		}
 		crate::codec::cbor::text(out, "throttling");
 		crate::codec::cbor::array(out, self.throttling.len());
-		for v226 in self.throttling.iter() {
-			v226.to_cbor_into(out);
+		for v230 in self.throttling.iter() {
+			v230.to_cbor_into(out);
 		}
 		crate::codec::cbor::text(out, "ptc-control");
 		match &self.ptc_control {
-			Some(v227) => {
-				v227.to_cbor_into(out);
+			Some(v231) => {
+				v231.to_cbor_into(out);
 			}
 			None => {
 				crate::codec::cbor::null(out);
@@ -11246,8 +11327,8 @@ impl ProcessorPower {
 		crate::codec::cbor::uint(out, self.tpc as u64);
 		crate::codec::cbor::text(out, "tsd");
 		match &self.tsd {
-			Some(v228) => {
-				v228.to_cbor_into(out);
+			Some(v232) => {
+				v232.to_cbor_into(out);
 			}
 			None => {
 				crate::codec::cbor::null(out);
@@ -11255,8 +11336,8 @@ impl ProcessorPower {
 		}
 		crate::codec::cbor::text(out, "refused");
 		crate::codec::cbor::array(out, self.refused.len());
-		for v229 in self.refused.iter() {
-			crate::codec::cbor::text(out, v229);
+		for v233 in self.refused.iter() {
+			crate::codec::cbor::text(out, v233);
 		}
 	}
 }

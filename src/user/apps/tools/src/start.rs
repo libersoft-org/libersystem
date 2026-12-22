@@ -1,5 +1,5 @@
-// start - start a service that was stopped, via the ServiceManager admin channel, run as its
-// own sandboxed ELF.
+// start - start a service that was stopped, or that failed and is not tried again, via the
+// ServiceManager admin channel, run as its own sandboxed ELF.
 //
 // The inverse of `stop`, and deliberately a separate command rather than a flag on it: the two
 // are opposites, not modes, and a system shell is where an operator expects to find both by
@@ -9,6 +9,9 @@
 // The request is the service name with a `+` in front, which is how the admin protocol
 // distinguishes the verbs: a real service name can never begin with a reserved character, so
 // the verb costs no extra field and an older client cannot stumble into it.
+//
+// A FAILED ONE BEGINS ITS COUNT AFRESH: whoever types this has seen why it failed, and the
+// attempts spent before they did are not held against it.
 //
 // The supervisor answers no for a service it cannot bring back, and that is not a limitation
 // of this command. A service can be restarted only when the supervisor holds its serve root
@@ -42,7 +45,7 @@ pub extern "C" fn __user_main(bootstrap: u64) -> ! {
 	exit();
 }
 
-// Ask ServiceManager to start a stopped service: send `+name` and print the reply - the name
+// Ask ServiceManager to start a stopped or failed service: send `+name` and print the reply - the name
 // that came back up, or a notice that it did not.
 fn start_service(admin: u64, name: &[u8]) {
 	if name.is_empty() {
@@ -64,7 +67,7 @@ fn start_service(admin: u64, name: &[u8]) {
 				print(&reply[8..len]);
 				print(b"\n");
 			} else if len >= 10 && &reply[..10] == b"NOTSTARTED" {
-				eprint(b"start: not a stopped service this supervisor can bring back\n");
+				eprint(b"start: not a stopped or failed service this supervisor can bring back, or it failed again\n");
 			} else {
 				print(&reply[..len]);
 				print(b"\n");

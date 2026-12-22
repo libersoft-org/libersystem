@@ -1020,6 +1020,7 @@ fn a_clean_exit_releases_the_process_channel_endpoints() {
 tagged_test!(userspace_spawn_syscalls_start_a_second_process, [Process, Syscall], id = "kernel.kernel.userspace_spawn_syscalls_start_a_second_process", covers = ["kernel"]);
 fn userspace_spawn_syscalls_start_a_second_process() {
 	use core::sync::atomic::{AtomicU64, Ordering};
+	use object::rights::Rights;
 	// A kernel thread drives the userspace spawn syscalls exactly as a ring-3
 	// spawner would: process_create -> process_load -> thread_create -> thread_start.
 	// The image is the embedded LogService ELF, a leaf service that reports in over
@@ -1045,7 +1046,11 @@ fn userspace_spawn_syscalls_start_a_second_process() {
 	ELF_PTR.store(elf.as_ptr() as u64, Ordering::SeqCst);
 	ELF_LEN.store(elf.len() as u64, Ordering::SeqCst);
 	let (kernel_ep, user_ep) = object::channel::Channel::create();
-	sched::spawn_with_object(spawner, user_ep, object::rights::Rights::ALL);
+	// The service reports once it holds what it serves on, so its root is there before it runs - with the rights the
+	// supervisor hands, because it checks them.
+	let (server, _client) = object::channel::Channel::create();
+	send_cap(&kernel_ep, b"SERVE", server, Rights::SEND | Rights::RECEIVE | Rights::WAIT | Rights::TRANSFER).expect("serve bootstrap");
+	sched::spawn_with_object(spawner, user_ep, Rights::ALL);
 	sched::run_until_idle();
 	let message = kernel_ep.recv().expect("the spawned process should report in over IPC");
 	assert_eq!(&message.bytes[..], b"LogService: online");

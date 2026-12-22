@@ -54,8 +54,15 @@ def check(source):
     # A driver sends STOPPED and exits, so one drain queues the frame and the closure; reduced, the
     # closure was `driver-exited` and captured every clean stop as an incident. A closure while a
     # binding is live still reaches the reducer, which is why the clause names `binding.is_none()`.
+    #
+    # AND A WATCHDOG VERDICT A STOP HAS OVERTAKEN IS DROPPED BEFORE EITHER. `Wedged` is reduced in the
+    # state it is popped in, so one queued before a stop began would force the teardown the stop has only
+    # just started to wait for. The stop's own expiry comes the same way with its outcome already
+    # settled, which is why the clause names `exchange.settled`.
     if compact(dispatch) != (
         'letSome(popped)=node.pop()else{break};'
+        'ifmatches!(popped,BindingEvent::Wedged{..})&&node.record.state==BindingState::Stopping'
+        '&&!node.exchange.settled{continue;}'
         'ifletSome(teardown)=node.teardown.as_mut()'
         '&&(matches!(popped,BindingEvent::Exited{..}|BindingEvent::ClaimSettled{..})'
         '||node.binding.is_none()&&matches!(popped,BindingEvent::Closed{..})){'
@@ -73,7 +80,8 @@ def check(source):
     refusal, refusal_end = block(remainder, remainder.index('{', refusal_at))
     if not compact(refusal).endswith('continue;'):
         raise ValueError("refusal must skip every effect")
-    if not compact(remainder[refusal_end:]).startswith(';matchevent{'):
+    # One thing is asked in between, and it moves nothing: whether the lines of this end are printed.
+    if not compact(remainder[refusal_end:]).startswith(';letquiet:bool=node.ends_quietly(cause);matchevent{'):
         raise ValueError("the admitted event must be the effect match's scrutinee")
     if 'popped' in remainder or 'node.pop(' in remainder:
         raise ValueError("the raw event must be out of scope before effects")
@@ -123,7 +131,10 @@ def rejected_mutations(source):
     raw = '\t\tlet Some(event) = node.pop() else { break };\n'
     closure = ' || node.binding.is_none() && matches!(popped, BindingEvent::Closed { .. })'
     assert prefix.count(closure) == 1
+    settled = ' && !node.exchange.settled'
+    assert prefix.count(settled) == 1
     mutations = {
+        'a stop that ran out is dropped with the watchdog verdicts': source.replace(prefix, prefix.replace(settled, '', 1), 1),
         'a closure after the teardown is a second outcome': source.replace(closure, '', 1),
         'a closure of a live binding goes to the teardown': source.replace(closure, ' || matches!(popped, BindingEvent::Closed { .. })', 1),
         'deleted dispatch': source.replace(prefix, raw, 1),
@@ -194,6 +205,7 @@ def main():
             regression_mutations()
             subprocess.run([sys.executable, str(ROOT / 'src/tools/check-device-manager-progress.py')], check=True)
             subprocess.run([sys.executable, str(ROOT / 'src/tools/check-device-claim-result.py')], check=True)
+            subprocess.run([sys.executable, str(ROOT / 'src/tools/check-device-policy.py')], check=True)
             subprocess.run([sys.executable, str(ROOT / 'src/tools/check-driver-lifecycle.py')], check=True)
             subprocess.run([sys.executable, str(ROOT / 'src/tools/check-dev-channel-control.py')], check=True)
         print('driver-event-dispatch: passed')

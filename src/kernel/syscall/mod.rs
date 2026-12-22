@@ -45,7 +45,7 @@ use crate::sched;
 // defined once in the abi crate (the single source of truth) and re-exported
 // here so the rest of the kernel keeps referring to them as `syscall::SYS_*` /
 // `syscall::ERR_*`.
-pub use abi::{ABI_VERSION, ERR_ABI_MISMATCH, ERR_ACCESS_DENIED, ERR_BAD_HANDLE, ERR_BAD_SYSCALL, ERR_INTERRUPTED, ERR_INVALID, ERR_NO_MEMORY, ERR_NO_THREAD, ERR_NOT_MAPPED, ERR_PEER_CLOSED, ERR_RESOURCE_EXHAUSTED, ERR_TIMED_OUT, ERR_UNSUPPORTED, ERR_WOULD_BLOCK, PROC_STATE_FAILED, PROC_STATE_RUNNING, PROC_STATE_STOPPED, PROP_DMA_LIMIT, PROP_HANDLE_LIMIT, PROP_IPC_QUEUE_LIMIT, PROP_MEMORY_LIMIT, PROP_NAME, PROP_STACK_LIMIT, PROP_THREAD_LIMIT, SIG_CONT, SIG_INT, SIG_KILL, SIG_STOP, SIG_TERM, SYS_ABI_CHECK, SYS_BOOT_ID, SYS_BOOT_PROFILE, SYS_CHANNEL_CREATE, SYS_CHANNEL_PEEK, SYS_CHANNEL_RECV, SYS_CHANNEL_RECV_CAPS, SYS_CHANNEL_SEND, SYS_CHANNEL_SEND_ATTENUATED, SYS_CHANNEL_SEND_CAPS, SYS_CHANNEL_SEND_CAPS_ATTENUATED, SYS_CLOCK_GET, SYS_CLOCK_MONO_NS, SYS_CLOCK_RTC, SYS_CONSOLE_ATTACH, SYS_CONSOLE_FEED, SYS_CONSOLE_READLOG, SYS_CONSOLE_TAP_READ, SYS_CPU_IDLE_INFO, SYS_CPU_INFO, SYS_CPU_NAME, SYS_DEBUG_NOOP, SYS_DEBUG_WRITE, SYS_DEVICE_CLAIM, SYS_DEVICE_CLAIM_INFO, SYS_DEVICE_CLAIM_SNAPSHOT, SYS_DEVICE_COUNT, SYS_DEVICE_EVENTS, SYS_DEVICE_INFO, SYS_DEVICE_MEMORY_MAP, SYS_DEVICE_MSIX_ACQUIRE, SYS_DEVICE_PROPERTIES, SYS_DEVICE_QUIESCED, SYS_DEVICE_REGISTER_READ, SYS_DEVICE_REGISTER_WRITE, SYS_DEVICE_RELEASE, SYS_DMA_BUFFER_CREATE, SYS_DMA_BUFFER_MAP, SYS_DMA_BUFFER_PHYS, SYS_DMA_BUFFER_UNMAP, SYS_DOMAIN_CREATE, SYS_DOMAIN_KILL, SYS_DOMAIN_STATS_GET, SYS_ENTROPY_ADD, SYS_ENTROPY_HEALTH, SYS_EVENT_CREATE, SYS_EVENT_POLL, SYS_EVENT_SIGNAL, SYS_FAULT_INFO_GET, SYS_FRAMEBUFFER_MAP, SYS_HANDLE_CLOSE, SYS_HANDLE_DUPLICATE, SYS_INTERRUPT_ACK, SYS_INTERRUPT_BIND, SYS_IRQ_INFO, SYS_MEMMAP_GET, SYS_MEMORY_MAP, SYS_MEMORY_OBJECT_CREATE, SYS_MEMORY_STATS, SYS_MEMORY_UNMAP, SYS_OBJECT_INFO_GET, SYS_OBJECT_PROPERTY_SET, SYS_PCI_INFO, SYS_PERF_CONTROL, SYS_PERF_RECORD, SYS_PLATFORM_EVENTS, SYS_PROCESS_CREATE, SYS_PROCESS_GROUP_CREATE, SYS_PROCESS_GROUP_SIGNAL, SYS_PROCESS_GROUP_STATS, SYS_PROCESS_LIFECYCLE, SYS_PROCESS_LOAD, SYS_PROCESS_LOAD_MODULE, SYS_PROCESS_SELF, SYS_PROCESS_SIGNAL, SYS_PROCESS_STATS_GET, SYS_RANDOM_GET, SYS_RANDOM_INSECURE, SYS_SIGNAL_CATCH, SYS_SIGNAL_TAKE, SYS_SYSTEM_POWER, SYS_THREAD_CREATE, SYS_THREAD_START, SYS_TIMER_CREATE, SYS_TIMER_POLL, SYS_TIMER_SET, SYS_USER_EXIT, SYS_WAIT, SYS_WAIT_ANY, SYS_WAITSET_ADD, SYS_WAITSET_CREATE, SYS_WAITSET_REMOVE, SYS_WAITSET_WAIT, SYS_YIELD};
+pub use abi::{ABI_VERSION, ERR_ABI_MISMATCH, ERR_ACCESS_DENIED, ERR_BAD_HANDLE, ERR_BAD_SYSCALL, ERR_INTERRUPTED, ERR_INVALID, ERR_NO_MEMORY, ERR_NO_THREAD, ERR_NOT_MAPPED, ERR_PEER_CLOSED, ERR_RESOURCE_EXHAUSTED, ERR_TIMED_OUT, ERR_UNSUPPORTED, ERR_WOULD_BLOCK, PROC_STATE_FAILED, PROC_STATE_RUNNING, PROC_STATE_STOPPED, PROP_DMA_LIMIT, PROP_HANDLE_LIMIT, PROP_IPC_QUEUE_LIMIT, PROP_MEMORY_LIMIT, PROP_NAME, PROP_STACK_LIMIT, PROP_THREAD_LIMIT, SIG_CONT, SIG_INT, SIG_KILL, SIG_STOP, SIG_TERM, SYS_ABI_CHECK, SYS_BOOT_ID, SYS_BOOT_PROFILE, SYS_CHANNEL_CREATE, SYS_CHANNEL_PEEK, SYS_CHANNEL_RECV, SYS_CHANNEL_RECV_CAPS, SYS_CHANNEL_RECV_CAPS_STAMPED, SYS_CHANNEL_SEND, SYS_CHANNEL_SEND_ATTENUATED, SYS_CHANNEL_SEND_CAPS, SYS_CHANNEL_SEND_CAPS_ATTENUATED, SYS_CLOCK_GET, SYS_CLOCK_MONO_NS, SYS_CLOCK_RTC, SYS_CONSOLE_ATTACH, SYS_CONSOLE_FEED, SYS_CONSOLE_READLOG, SYS_CONSOLE_TAP_READ, SYS_CPU_IDLE_INFO, SYS_CPU_INFO, SYS_CPU_NAME, SYS_DEBUG_NOOP, SYS_DEBUG_WRITE, SYS_DEVICE_CLAIM, SYS_DEVICE_CLAIM_INFO, SYS_DEVICE_CLAIM_SNAPSHOT, SYS_DEVICE_COUNT, SYS_DEVICE_EVENTS, SYS_DEVICE_INFO, SYS_DEVICE_MEMORY_MAP, SYS_DEVICE_MSIX_ACQUIRE, SYS_DEVICE_PROPERTIES, SYS_DEVICE_QUIESCED, SYS_DEVICE_REGISTER_READ, SYS_DEVICE_REGISTER_WRITE, SYS_DEVICE_RELEASE, SYS_DMA_BUFFER_CREATE, SYS_DMA_BUFFER_MAP, SYS_DMA_BUFFER_PHYS, SYS_DMA_BUFFER_UNMAP, SYS_DOMAIN_CREATE, SYS_DOMAIN_KILL, SYS_DOMAIN_STATS_GET, SYS_ENTROPY_ADD, SYS_ENTROPY_HEALTH, SYS_EVENT_CREATE, SYS_EVENT_POLL, SYS_EVENT_SIGNAL, SYS_FAULT_INFO_GET, SYS_FRAMEBUFFER_MAP, SYS_HANDLE_CLOSE, SYS_HANDLE_DUPLICATE, SYS_INTERRUPT_ACK, SYS_INTERRUPT_BIND, SYS_IRQ_INFO, SYS_MEMMAP_GET, SYS_MEMORY_MAP, SYS_MEMORY_OBJECT_CREATE, SYS_MEMORY_STATS, SYS_MEMORY_UNMAP, SYS_OBJECT_INFO_GET, SYS_OBJECT_PROPERTY_SET, SYS_PCI_INFO, SYS_PERF_CONTROL, SYS_PERF_RECORD, SYS_PLATFORM_EVENTS, SYS_PROCESS_CREATE, SYS_PROCESS_GROUP_CREATE, SYS_PROCESS_GROUP_SIGNAL, SYS_PROCESS_GROUP_STATS, SYS_PROCESS_LIFECYCLE, SYS_PROCESS_LOAD, SYS_PROCESS_LOAD_MODULE, SYS_PROCESS_SELF, SYS_PROCESS_SIGNAL, SYS_PROCESS_STATS_GET, SYS_RANDOM_GET, SYS_RANDOM_INSECURE, SYS_SIGNAL_CATCH, SYS_SIGNAL_TAKE, SYS_SYSTEM_POWER, SYS_THREAD_CREATE, SYS_THREAD_START, SYS_TIMER_CREATE, SYS_TIMER_POLL, SYS_TIMER_SET, SYS_USER_EXIT, SYS_WAIT, SYS_WAIT_ANY, SYS_WAITSET_ADD, SYS_WAITSET_CREATE, SYS_WAITSET_REMOVE, SYS_WAITSET_WAIT, SYS_YIELD};
 
 // The sys_is_err helper is only consumed by the in-kernel test harness.
 #[cfg(test)]
@@ -610,7 +610,7 @@ pub extern "C" fn syscall_dispatch(num: u64, a0: u64, a1: u64, a2: u64, a3: u64)
 		SYS_PROCESS_CREATE => sys_process_create(a0),
 		SYS_PROCESS_LOAD => sys_process_load(a0, a1, a2),
 		SYS_PROCESS_LOAD_MODULE => sys_process_load_module(a0, a1, a2, a3),
-		SYS_BOOT_PROFILE => sys_boot_profile(a0, a1),
+		SYS_BOOT_PROFILE => sys_boot_profile(a0, a1, a2),
 		SYS_BOOT_ID => sys_boot_id(),
 		SYS_PROCESS_SIGNAL => sys_process_signal(a0, a1),
 		SYS_PROCESS_GROUP_CREATE => sys_process_group_create(a0, a1),
@@ -644,7 +644,8 @@ pub extern "C" fn syscall_dispatch(num: u64, a0: u64, a1: u64, a2: u64, a3: u64)
 		SYS_CHANNEL_SEND_CAPS_ATTENUATED => sys_channel_send_caps_attenuated(a0, a1, a2, a3),
 		SYS_CHANNEL_RECV => sys_channel_recv(a0, a1, a2, a3),
 		SYS_CHANNEL_SEND_CAPS => sys_channel_send_caps(a0, a1, a2, a3),
-		SYS_CHANNEL_RECV_CAPS => sys_channel_recv_caps(a0, a1, a2, a3),
+		SYS_CHANNEL_RECV_CAPS => sys_channel_recv_caps(a0, a1, a2, a3, false),
+		SYS_CHANNEL_RECV_CAPS_STAMPED => sys_channel_recv_caps(a0, a1, a2, a3, true),
 		SYS_WAITSET_CREATE => sys_waitset_create(),
 		SYS_WAITSET_ADD => sys_waitset_add(a0, a1),
 		SYS_WAITSET_REMOVE => sys_waitset_remove(a0, a1),
@@ -1107,7 +1108,27 @@ fn sys_boot_id() -> i64 {
 	(boot_id() & 0x7fff_ffff_ffff_ffff) as i64
 }
 
-fn sys_boot_profile(buf_ptr: u64, buf_len: u64) -> i64 {
+fn sys_boot_profile(buf_ptr: u64, buf_len: u64, which: u64) -> i64 {
+	// THE HARNESS'S DRILL, in a development build alone: a shipping kernel reads no such words from any machine.
+	#[cfg(liber_development)]
+	if which == abi::BOOT_PROFILE_DRILL {
+		let mut words = [0u8; 1024];
+		let length = if arch::boot_profile().is_some() { arch::fwcfg_read(b"opt/org.libersystem/drill", &mut words).unwrap_or(0) } else { 0 };
+		let length = length.min(buf_len as usize);
+		if length == 0 {
+			return 0;
+		}
+		if !user_buf_ok(buf_ptr, buf_len) {
+			return ERR_INVALID;
+		}
+		return match copy_to_user_exact(buf_ptr, words.as_ptr(), length) {
+			Ok(()) => length as i64,
+			Err(error) => error,
+		};
+	}
+	if which != 0 {
+		return ERR_INVALID;
+	}
 	let profile = match arch::boot_profile() {
 		Some(profile) => profile,
 		None => return 0,
@@ -4219,6 +4240,7 @@ fn receive_transactionally(thread: &crate::object::thread::Thread, channel: &Cha
 		if !thread.handles().lock().reserve(reserved) {
 			return Err(ERR_RESOURCE_EXHAUSTED);
 		}
+		crate::object::channel::at_race_point(channel, crate::object::channel::RacePoint::BeforeTake);
 		match channel.recv_identified(id, refuse_above_bytes, abi::MAX_MESSAGE_CAPS) {
 			Ok(message) => return Ok(message),
 			Err(refusal) => {
@@ -4242,9 +4264,14 @@ fn receive_transactionally(thread: &crate::object::thread::Thread, channel: &Cha
 // Receive a message and take EVERY capability it carried. `caps_ptr` is written as
 // `[count, handle0, ...]`. The ordinary `sys_channel_recv` takes the first and drops the rest,
 // which is right for a receiver expecting one and silent loss for a receiver expecting more.
-fn sys_channel_recv_caps(ch: u64, bytes_ptr: u64, bytes_cap: u64, caps_ptr: u64) -> i64 {
+//
+// BOTH RECEIVES THAT TAKE A LIST ARE THIS FUNCTION. `stamped` is the whole difference between them:
+// one word more in the same output, past the handles' fixed slots, holding the tick the message was
+// queued at. The layout before it is the same, so the older call reads and writes what it always did.
+fn sys_channel_recv_caps(ch: u64, bytes_ptr: u64, bytes_cap: u64, caps_ptr: u64, stamped: bool) -> i64 {
 	let thread = current_thread!();
-	if !user_buf_ok(bytes_ptr, bytes_cap) || !user_buf_ok(caps_ptr, ((abi::MAX_MESSAGE_CAPS + 1) * 8) as u64) {
+	let words = if stamped { abi::RECV_CAPS_STAMP_WORD + 1 } else { abi::MAX_MESSAGE_CAPS + 1 };
+	if !user_buf_ok(bytes_ptr, bytes_cap) || !user_buf_ok(caps_ptr, (words * 8) as u64) {
 		return ERR_INVALID;
 	}
 	let channel = match current_typed::<Channel>(ch, ObjectType::Channel, Rights::RECEIVE) {
@@ -4278,7 +4305,13 @@ fn sys_channel_recv_caps(ch: u64, bytes_ptr: u64, bytes_cap: u64, caps_ptr: u64)
 	//
 	// The message is put back at the head rather than destroyed. A short copy means the caller
 	// unmapped its own buffer, and that is not a reason to lose what somebody else sent.
-	if let Err(error) = copy_to_user_exact(bytes_ptr, message.bytes.as_ptr(), message.bytes.len()) {
+	//
+	// THE STAMP IS ON THIS SIDE OF THE COMMIT WITH THE PAYLOAD, because it is part of what is being
+	// delivered: a receiver handed the bytes and not their time would have to guess it, and the message
+	// that could still have told it would be gone. What went into the caller's buffer before a copy
+	// that failed means nothing, and the return value says so.
+	let copied = copy_to_user_exact(bytes_ptr, message.bytes.as_ptr(), message.bytes.len()).and_then(|()| if stamped { write_user(caps_ptr + (abi::RECV_CAPS_STAMP_WORD * 8) as u64, message.arrived()) } else { Ok(()) });
+	if let Err(error) = copied {
 		thread.handles().lock().release_reservation(message.caps.len().min(abi::MAX_MESSAGE_CAPS));
 		channel.return_to_head(message);
 		return error;

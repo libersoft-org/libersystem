@@ -551,7 +551,7 @@ pub extern "C" fn __user_main(bootstrap: u64) -> ! {
 	// activity signal, and the root the tool's connections are minted on.
 	let mut roles: [u64; BOOTSTRAP_ROLES.len()] = [0; BOOTSTRAP_ROLES.len()];
 	if let Err(error) = receive_roles(bootstrap, &BOOTSTRAP_ROLES, &mut roles) {
-		fail_bootstrap(bootstrap, error.tag(), error.reason());
+		refuse_role(bootstrap, error);
 	}
 	let [catalogue, read, control, config_client, power_client, activity, root] = roles;
 	let mut buf = alloc::vec![0u8; 8192];

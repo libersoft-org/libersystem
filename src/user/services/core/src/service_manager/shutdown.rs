@@ -8,12 +8,11 @@
 // transaction at its next step, as the admin door does, and runs once it has ended.
 
 use super::*;
-use core::sync::atomic::{AtomicU64, Ordering};
 use proto::system::system_shutdown;
 
 // THE NEAR ENDS OF EVERY CONNECTION, read by the standing loop's wait set each round.
-pub(super) const MAX_SHUTDOWN_CLIENTS: usize = 4;
-pub(super) static SHUTDOWN_CLIENTS: [AtomicU64; MAX_SHUTDOWN_CLIENTS] = [const { AtomicU64::new(0) }; MAX_SHUTDOWN_CLIENTS];
+const MAX_SHUTDOWN_CLIENTS: usize = 4;
+static SHUTDOWN_CLIENTS: [AtomicU64; MAX_SHUTDOWN_CLIENTS] = [const { AtomicU64::new(0) }; MAX_SHUTDOWN_CLIENTS];
 
 // A FRESH CONNECTION, as `sleep::mint` makes one. None when the table is full.
 pub(super) fn mint() -> Option<u64> {
@@ -21,6 +20,10 @@ pub(super) fn mint() -> Option<u64> {
 	let (near, far): (u64, u64) = channel()?;
 	slot.store(near, Ordering::Relaxed);
 	Some(far)
+}
+
+pub(super) fn clients() -> impl Iterator<Item = u64> {
+	SHUTDOWN_CLIENTS.iter().map(|slot| slot.load(Ordering::Relaxed)).filter(|&near| near != 0)
 }
 
 fn retire(near: u64) {
@@ -44,38 +47,33 @@ impl system_shutdown::Service for Api {
 }
 
 // ONE REQUEST: answered, and whether the orderly power-off was asked for. A closed connection is retired.
-pub(super) fn serve(near: u64, buf: &mut [u8]) -> bool {
-	let (len, mut handles) = match try_recv_caps(near, buf) {
-		PolledCaps::Message { len, handles } => (len, handles),
-		PolledCaps::Empty => return false,
-		PolledCaps::Closed => {
+pub(super) fn serve(near: u64) -> bool {
+	let (bytes, handles) = match take(near) {
+		Taken::Message { bytes, handles } => (bytes, handles),
+		Taken::Nothing => return false,
+		Taken::Gone => {
 			retire(near);
 			return false;
 		}
 	};
-	let op: u16 = if len >= 2 { u16::from_le_bytes([buf[0], buf[1]]) } else { 0 };
-	if op == CONNECT_OP || op == HEARTBEAT_OP {
-		for &leftover in handles.as_slice() {
-			close(leftover);
-		}
-		if op == HEARTBEAT_OP {
+	io::close_all(&handles);
+	match bytes.first_chunk().map(|op| u16::from_le_bytes(*op)) {
+		Some(HEARTBEAT_OP) => {
 			let _ = try_send(near, b"PONG", 0);
-		} else {
-			let minted: u64 = mint().unwrap_or(0);
-			if !try_send(near, &[], minted) && minted != 0 {
-				close(minted);
-			}
+			return false;
 		}
-		return false;
+		Some(CONNECT_OP) => {
+			let minted: u64 = mint().unwrap_or(0);
+			if !try_send(near, &[], minted) {
+				io::close_all(&[minted]);
+			}
+			return false;
+		}
+		_ => {}
 	}
 	let mut api = Api { asked: false };
 	let mut reply = [0u8; 64];
-	let mut reply_handles = wire::Handles::new();
-	let written = system_shutdown::dispatch(&mut api, &buf[..len], &mut handles, &mut reply, &mut reply_handles);
-	for &leftover in handles.as_slice().iter().chain(reply_handles.as_slice()) {
-		close(leftover);
-	}
-	if let Some(written) = written {
+	if let Some(written) = system_shutdown::dispatch(&mut api, &bytes, &mut wire::Handles::new(), &mut reply, &mut wire::Handles::new()) {
 		let _ = try_send(near, &reply[..written], 0);
 	}
 	api.asked

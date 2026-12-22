@@ -19,6 +19,21 @@ def item(source: str, start: str) -> str:
     return source[begin:end]
 
 
+# DEVICEMANAGER IS TWO FILES HERE: the program, and the module that says how often a device is bound again. One text, so a
+# mutation names its line and not its file; `split_source` takes them apart again where the module is compiled as one.
+SEAM = "\n// ---- device_manager/restarts.rs ----\n"
+
+
+def production() -> str:
+    core = ROOT / "src/user/services/core/src"
+    return (core / "device_manager.rs").read_text() + SEAM + (core / "device_manager/restarts.rs").read_text()
+
+
+def split_source(source: str) -> tuple[str, str]:
+    program, module = source.split(SEAM)
+    return program, module
+
+
 FIXTURE = r'''
 #![allow(dead_code, unused_unsafe, unused_variables)]
 // THE EXTRACTED HELPERS NAME `alloc` DIRECTLY, because the program they come from is `no_std`.
@@ -84,11 +99,15 @@ struct Binding { channel: u64, process: u64 }
 struct Teardown { pending: driver_binding::Pending, deadline: u64 }
 struct Offers;
 impl Offers { fn close_all(&mut self) {} }
-struct Node { record: BindingRecord, id: BindingId, binding: Option<Binding>, teardown: Option<Teardown>, ready_deadline: u64, stop_deadline: u64, retry_at: u64, restart_requested: bool, waiting_for_claim: bool, candidates: Vec<&'static Entry>, candidate: usize, info: u64, offers: Offers, queue: Vec<BindingEvent> }
+// What a binding was asked and how far its answers are read: `check-driver-lifecycle.py` drives it, and here nothing is
+// ever left half read.
+#[derive(Default)] struct Exchange { settled: bool, exited: bool, unfinished: bool }
+#[derive(Default)] struct Retries { carried: bool }
+struct Node { retries: Retries, record: BindingRecord, id: BindingId, binding: Option<Binding>, teardown: Option<Teardown>, ready_deadline: u64, stop_deadline: u64, exchange: Exchange, retry_at: u64, restart_requested: bool, waiting_for_claim: bool, candidates: Vec<&'static Entry>, candidate: usize, info: u64, offers: Offers, queue: Vec<BindingEvent> }
 impl Node {
-    fn new() -> Self { Self { record: BindingRecord::new(), id: BindingId::new(0,0,0,1), binding: None, teardown: None, ready_deadline: 1000, stop_deadline: 50, retry_at: 0, restart_requested: false, waiting_for_claim: false, candidates: vec![&NEEDS_BLOCK], candidate: 0, info: 0, offers: Offers, queue: Vec::new() } }
+    fn new() -> Self { Self { retries: Retries::default(), record: BindingRecord::new(), id: BindingId::new(0,0,0,1), binding: None, teardown: None, ready_deadline: 1000, stop_deadline: 50, exchange: Exchange::default(), retry_at: 0, restart_requested: false, waiting_for_claim: false, candidates: vec![&NEEDS_BLOCK], candidate: 0, info: 0, offers: Offers, queue: Vec::new() } }
     fn driver_name(&self) -> &'static [u8] { b"fixture" }
-    fn push(&mut self, event: BindingEvent) { self.queue.push(event); }
+    fn push(&mut self, event: BindingEvent) -> bool { self.queue.push(event); true }
     IN_FLIGHT
 }
 struct Closes;
@@ -112,7 +131,8 @@ fn advance(node: &mut Node, _: &[u8], _: &mut Catalogue) -> Step {
     if node.record.state == BindingState::Backoff { Step::Again } else { Step::Waiting }
 }
 fn tick_heartbeats(_: &mut [Node], _: &mut [u8]) -> u64 { 0 }
-fn tick_handshakes(_: &mut [Node], soonest: u64) -> u64 { soonest }
+fn tick_handshakes(_: &[Node], soonest: u64) -> u64 { soonest }
+fn window_of(node: &Node) -> u64 { if node.record.state == BindingState::Binding { node.ready_deadline } else { node.stop_deadline } }
 fn drain_channel(_: &mut Node, _: &mut [u8]) {}
 fn settle_dependencies(_: &mut [Node], _: &mut Catalogue) -> usize { 0 }
 // The firmware-connection needs a fixture node never has, and the lines a refusal prints.
@@ -178,8 +198,8 @@ fn main() { unsafe {
             assert!(nodes[0].record.state == BindingState::Quarantined);
         }
         "retry-dependencies" => {
-            // Both the deadline/restart pass and the immediate Step::Again branch must gate.
-            for (restart, due) in [(false, 10), (true, 0), (false, 0)] {
+            // A bind whose tick has come and one that was asked for gate alike.
+            for (restart, due) in [(false, 10), (true, 0)] {
                 let mut node = Node::new(); node.record.state = BindingState::Backoff; node.restart_requested = restart; node.retry_at = due;
                 let mut nodes = vec![node]; boot_retry_pass(&mut nodes, &mut catalogue);
                 assert!(nodes[0].record.state == BindingState::DependencyPending, "a boot retry must not claim without its requirement");
@@ -189,6 +209,19 @@ fn main() { unsafe {
             let mut node = Node::new(); node.record.state = BindingState::Backoff; node.retry_at = 10;
             boot_retry_pass(&mut [node], &mut catalogue);
             assert_eq!(RT.with_borrow(|rt| rt.binds), 1, "a present dependency permits exactly one bind");
+        }
+        "carried-retry" => {
+            // A BIND ITS CHAIN HAD NO TIME FOR IS THE STANDING LOOP'S, however long ago its tick came: a bring-up pass
+            // neither starts it nor stays for it - and one that is not carried it does both for.
+            catalogue.entries.push(provider(0, 1));
+            for restart in [false, true] {
+                let mut node = Node::new(); node.record.state = BindingState::Backoff; node.restart_requested = restart; node.retry_at = 5; node.retries.carried = true;
+                let mut nodes = vec![node]; boot_retry_pass(&mut nodes, &mut catalogue);
+                assert_eq!(RT.with_borrow(|rt| rt.binds), 0, "a bring-up pass must not start a carried bind");
+                assert!(!pump(&mut nodes, 0, &mut catalogue, &mut buf), "a bring-up pass must not be held open by a carried bind");
+                nodes[0].retries.carried = false;
+                assert!(pump(&mut nodes, 0, &mut catalogue, &mut buf));
+            }
         }
         "snapshot" => {
             for count in [0, 1, 64, 65, 128] {
@@ -219,23 +252,19 @@ def source_fixture(source: str) -> str:
     # EVERY ANCHOR HERE LOST ITS `unsafe` WITH THE SOURCE (P02M0178 removed propagated unsafe from
     # the runtime wrappers). What each anchor names and why is unchanged; only the spelling moved.
     boot = item(source, "fn launch_boot_drivers(")
-    loop_start = boot.index("while pump(")
-    first = boot.index("for at in first_node..nodes.len()", loop_start)
-    retry = item(boot[first:], "for at in first_node..nodes.len()")
-    second = first + len(retry)
-    retry += item(boot[second:], "for at in first_node..nodes.len()")
+    retry = item(boot[boot.index("while pump("):], "for at in first_node..nodes.len()")
     kernel = (ROOT / "src/kernel/object/channel/mod.rs").read_text()
     default = re.search(r"const CHANNEL_QUEUE_DEFAULT: usize = (\d+)", kernel)[1]
     maximum = re.search(r"const CHANNEL_QUEUE_MAX: usize = (\d+)", kernel)[1]
-    fixture = FIXTURE.replace("IN_FLIGHT", item(source, "fn in_flight(&self)")).replace("RETRY_LOOPS", retry)
+    fixture = FIXTURE.replace("IN_FLIGHT", item(source, "fn in_flight(&self)") + "\n" + item(source, "fn awaited_process(&self)") + "\n" + item(source, "fn retry_due(&self)") + "\n" + item(source, "fn retry_due_in_this_pass(&self)")).replace("RETRY_LOOPS", retry)
     fixture = fixture.replace("DEFAULT_DEPTH", default).replace("MAX_DEPTH", maximum)
-    functions = ["fn pump(", "fn requirements_met(", "fn gate_on_requirements(", "fn open_subscription(", "fn send_provider_frame(", "fn provider_info_wire("]
+    functions = ["fn pump(", "fn node_woke(", "fn settled_claim(", "fn requirements_met(", "fn gate_on_requirements(", "fn open_subscription(", "fn send_provider_frame(", "fn provider_info_wire("]
     methods = ["fn subscribe_stream(", "fn reap_dead_subscribers(", "fn announce(", "fn count_of("]
     return fixture + "\n".join(item(source, name) for name in functions) + "\nimpl Catalogue {\n" + "\n".join(item(source, name) for name in methods) + "\n}\n"
 
 
 def main() -> None:
-    source = (ROOT / "src/user/services/core/src/device_manager.rs").read_text()
+    source = production()
     ready = item(source, "if nodes.iter().any(|node| node.teardown.as_ref().is_some_and(")
     queued = item(source, "if nodes.iter().skip(in_flight_from).any(|node| !node.queue.is_empty())")
     requirement = "if !gate_on_requirements(&mut nodes[at], entry, catalogue)"
@@ -247,15 +276,16 @@ def main() -> None:
         ("confirmed exit remains in wait set", source.replace("if teardown.pending.process != 0 && !teardown.pending.exited", "if teardown.pending.process != 0", 1), "earlier-teardown"),
         ("queued event waits for another wake", source.replace(queued, "", 1), "queued-event"),
         ("unwaitable teardown loses deadline", source.replace("parked.into_iter().chain(nodes.iter().filter_map(|node| node.teardown.as_ref().map(|teardown| teardown.deadline))).min()", "parked", 1), "unwaitable-teardown"),
-        ("expired boot retry requirement omitted", source.replace(requirement, "if false", 1), "retry-dependencies"),
-        ("immediate boot retry requirement omitted", source[:source.index(requirement) + len(requirement)] + source[source.index(requirement) + len(requirement):].replace(requirement, "if false", 1), "retry-dependencies"),
+        ("boot retry requirement omitted", source.replace(requirement, "if false", 1), "retry-dependencies"),
+        ("a carried bind holds a bring-up pass", source.replace("if self.retries.carried { 0 } else { self.retry_due() }", "self.retry_due()", 1), "carried-retry"),
+        ("a carried restart holds a bring-up pass", source.replace("node.restart_requested && !node.retries.carried)", "node.restart_requested)", 1), "carried-retry"),
         ("default snapshot depth", source.replace("channel_with_depth(depth)", "channel()", 1), "snapshot"),
     ]
     with tempfile.TemporaryDirectory(prefix="device-manager-progress-") as folder:
         root = Path(folder)
         (root / "src").mkdir()
         (root / "Cargo.toml").write_text('[package]\nname="device-manager-progress"\nedition="2024"\n[dependencies]\ndriver-binding={path="' + str(ROOT / 'src/user/libs/driver/binding') + '"}\n')
-        for label, variant, cases in [("production", source, ["ready-teardown", "ready-beside-handshake", "earlier-teardown", "queued-event", "unwaitable-teardown", "retry-dependencies", "snapshot"])] + [(label, variant, [case]) for label, variant, case in mutations]:
+        for label, variant, cases in [("production", source, ["ready-teardown", "ready-beside-handshake", "earlier-teardown", "queued-event", "unwaitable-teardown", "retry-dependencies", "carried-retry", "snapshot"])] + [(label, variant, [case]) for label, variant, case in mutations]:
             (root / "src/main.rs").write_text(source_fixture(variant))
             built = subprocess.run(["cargo", "build", "--offline", "--manifest-path", str(root / "Cargo.toml"), "--target-dir", str(root / "target")], capture_output=True, text=True)
             if built.returncode:

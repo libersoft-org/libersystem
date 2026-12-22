@@ -1618,8 +1618,8 @@ fn serve_commands(audio: &mut Audio, voice: usize, request: &[u8], handles: &mut
 
 pub fn run(bootstrap: u64) -> ! {
 	let mut bootstrap_buf: [u8; 256] = [0; 256];
-	let admin: u64 = recv_tagged(bootstrap, &mut bootstrap_buf, b"ADMIN").unwrap_or_else(|| fail_bootstrap(bootstrap, b"admin", b"audio admin channel not delivered"));
-	let root: u64 = recv_tagged(bootstrap, &mut bootstrap_buf, b"SERVE").unwrap_or_else(|| fail_bootstrap(bootstrap, b"serve", b"missing serve channel"));
+	let admin: u64 = require_tagged(bootstrap, &mut bootstrap_buf, b"ADMIN");
+	let root: u64 = require_tagged(bootstrap, &mut bootstrap_buf, b"SERVE");
 	// THE DEVICES ARE DISCOVERED, NOT HANDED OVER: a connection to the provider catalogue, subscribed to the audio kind,
 	// so a sound card bound after this service started reaches it and a machine with two has two.
 	//

@@ -304,6 +304,158 @@ fn capability_tcb_a_user_buffer_that_ends_partway_through_a_receive() {
 	unsafe { crate::mem::frame::retire(&[frame]) };
 }
 
+// THE STAMPED RECEIVE'S BUFFERS, each failing in turn, and the message that has to survive the failures.
+//
+// The stamp is delivered with the payload, on the near side of the commit, so there are two copies that can fail before
+// it and one after. What each leaves is the whole contract: before it the SAME message is at the head - its bytes, its
+// capabilities, its charge and the tick it first arrived at, however late the retry - and after it the message is gone
+// and the handles it brought are closed.
+static STAMP_SEND: AtomicU64 = AtomicU64::new(0);
+static STAMP_RECV: AtomicU64 = AtomicU64::new(0);
+static STAMP_CHARGED: AtomicU64 = AtomicU64::new(0);
+static STAMP_DONE: AtomicUsize = AtomicUsize::new(0);
+
+// The call as RING 3 makes it, for the refusals that only a ring-3 caller can get: `invoke` marks the core as serving the
+// kernel, whose buffers are not checked. Interrupts stay off across it, because the mark belongs to the core and another
+// thread's own `invoke` would clear it.
+fn as_ring_3(num: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> i64 {
+	let enabled = crate::arch::interrupts_enabled();
+	crate::arch::disable_interrupts();
+	crate::arch::percpu::set_from_user(true);
+	let answer = crate::syscall::syscall_dispatch(num, a0, a1, a2, a3);
+	crate::arch::percpu::set_from_user(false);
+	if enabled {
+		crate::arch::enable_interrupts();
+	}
+	signed(answer)
+}
+
+extern "C" fn stamp_fault_thread(_argument: u64) {
+	use crate::syscall::{ERR_INVALID, ERR_NOT_MAPPED, SYS_CHANNEL_RECV_CAPS_STAMPED, SYS_CLOCK_GET};
+	const WORDS: usize = abi::RECV_CAPS_STAMP_WORD + 1;
+	let send_handle = STAMP_SEND.load(Ordering::SeqCst);
+	let recv_handle = STAMP_RECV.load(Ordering::SeqCst);
+	let page = crate::mem::frame::PAGE_SIZE;
+	let now = || unsafe { invoke(SYS_CLOCK_GET, 0, 0, 0, 0) };
+	let queued = || signed(unsafe { invoke(SYS_CHANNEL_PEEK, recv_handle, 0, 0, 0) });
+	let table = || {
+		let thread = crate::sched::current_thread().expect("a current thread");
+		let table = thread.handles().lock();
+		(table.entries().len(), table.booked_indices_for_test().len())
+	};
+	let charged = || crate::sched::current_thread().expect("a current thread").process().domain().account().ipc_queue().used();
+	let send = |mark: u8| {
+		let created = unsafe { invoke(SYS_EVENT_CREATE, 0, 0, 0, 0) };
+		assert!(!sys_is_err(created), "a capability to carry");
+		let caps = [1u64, created];
+		let body = [mark; PAYLOAD];
+		assert!(!sys_is_err(unsafe { invoke(SYS_CHANNEL_SEND_CAPS, send_handle, body.as_ptr() as u64, body.len() as u64, caps.as_ptr() as u64) }), "the message is queued");
+	};
+	// A send whose tick is known: made again, from an empty queue, until the clock did not move across it.
+	let mut room = [0u8; PAYLOAD];
+	let mut out = [0u64; WORDS];
+	let mut first = 0;
+	for attempt in 0..64 {
+		let before = now();
+		send(0x31);
+		if now() == before {
+			first = before;
+			break;
+		}
+		assert!(attempt < 63, "the clock moved across every one of 64 sends");
+		assert!(!sys_is_err(unsafe { invoke(SYS_CHANNEL_RECV_CAPS_STAMPED, recv_handle, room.as_mut_ptr() as u64, PAYLOAD as u64, out.as_mut_ptr() as u64) }), "the send is taken back");
+		assert!(!sys_is_err(unsafe { invoke(SYS_HANDLE_CLOSE, out[1], 0, 0, 0) }), "with what it carried");
+	}
+	crate::tests::advance_clock(20);
+	send(0x32);
+	let outstanding = charged();
+	STAMP_CHARGED.store(outstanding, Ordering::SeqCst);
+	let held = table();
+	let untouched = |what: &str| {
+		assert_eq!(queued(), PAYLOAD as i64, "{what}: the message is still at the head");
+		assert_eq!(table(), held, "{what}: no handle was installed and no reservation is left");
+		assert_eq!(charged(), outstanding, "{what}: the sender is still charged for both messages");
+	};
+
+	// 1. BEFORE THE DEQUEUE. A buffer the message does not fit, and an output that has room for the older layout and not
+	//    for the stamp's word. Neither took the message off the queue at all.
+	assert_eq!(signed(unsafe { invoke(SYS_CHANNEL_RECV_CAPS_STAMPED, recv_handle, room.as_mut_ptr() as u64, 8, out.as_mut_ptr() as u64) }), ERR_INVALID, "a buffer too small is refused");
+	untouched("a short buffer");
+	let old_layout_only = COPY_AT + page - ((CAPS + 1) * 8) as u64;
+	assert_eq!(as_ring_3(SYS_CHANNEL_RECV_CAPS_STAMPED, recv_handle, COPY_AT, PAYLOAD as u64, old_layout_only), ERR_INVALID, "an output one word short is an invalid range");
+	untouched("an output one word short");
+
+	// 2. AFTER IT AND BEFORE THE COMMIT: the payload runs off the mapped page, and then the stamp alone does.
+	crate::tests::advance_clock(20);
+	let straddling = COPY_AT + page - 64;
+	assert_eq!(signed(unsafe { invoke(SYS_CHANNEL_RECV_CAPS_STAMPED, recv_handle, straddling, PAYLOAD as u64, out.as_mut_ptr() as u64) }), ERR_NOT_MAPPED, "a payload that does not land is an error");
+	untouched("a payload fault");
+	crate::tests::advance_clock(20);
+	assert_eq!(signed(unsafe { invoke(SYS_CHANNEL_RECV_CAPS_STAMPED, recv_handle, room.as_mut_ptr() as u64, PAYLOAD as u64, old_layout_only) }), ERR_NOT_MAPPED, "a stamp that does not land is an error too");
+	untouched("a stamp fault");
+
+	// 3. THE RETRY, LATER STILL: the same message, first, with the tick it was queued at.
+	crate::tests::advance_clock(20);
+	let received = signed(unsafe { invoke(SYS_CHANNEL_RECV_CAPS_STAMPED, recv_handle, room.as_mut_ptr() as u64, PAYLOAD as u64, out.as_mut_ptr() as u64) });
+	assert_eq!(received, PAYLOAD as i64, "good buffers receive it whole");
+	assert_eq!(room, [0x31u8; PAYLOAD], "it is the first message, ahead of the second");
+	assert_eq!(out[abi::RECV_CAPS_STAMP_WORD], first, "stamped when it was queued - not when it went back, and not now");
+	assert_eq!(out[0], 1, "with its capability");
+	assert_eq!(table(), (held.0 + 1, 0), "installed once, and nothing left booked");
+	assert_eq!(charged(), outstanding / 2, "and its charge released");
+	assert!(!sys_is_err(unsafe { invoke(SYS_HANDLE_CLOSE, out[1], 0, 0, 0) }), "the capability is live");
+
+	// 4. PAST THE COMMIT, on the second message: the payload and the stamp land and the handles do not. The output lies
+	//    across the start of the mapped page with only its last word in it.
+	let handles_absent = COPY_AT - (abi::RECV_CAPS_STAMP_WORD * 8) as u64;
+	assert_eq!(signed(unsafe { invoke(SYS_CHANNEL_RECV_CAPS_STAMPED, recv_handle, room.as_mut_ptr() as u64, PAYLOAD as u64, handles_absent) }), ERR_NOT_MAPPED, "handles that do not land are an error");
+	assert_eq!(room, [0x32u8; PAYLOAD], "the second message was delivered");
+	assert_eq!(queued(), ERR_WOULD_BLOCK, "it cannot be received again");
+	assert_eq!(table(), held, "and the handle nobody was told about is closed");
+	assert_eq!(charged(), 0, "with no charge left for either message");
+
+	// 5. AND THE OLDER RECEIVE AT THE ADDRESS THE STAMPED ONE REFUSED, asked as ring 3 asks: its output is five words, and
+	//    five words are there. That it answers is what says nothing was added to it.
+	send(0x33);
+	assert_eq!(as_ring_3(SYS_CHANNEL_RECV_CAPS, recv_handle, COPY_AT, PAYLOAD as u64, old_layout_only), PAYLOAD as i64, "the older layout is what it was");
+	let mut named = [0u64; 2];
+	assert_eq!(crate::arch::paging::user_access(|| unsafe { crate::arch::usercopy::copy_from_user(named.as_mut_ptr() as *mut u8, old_layout_only, 16) }), 16, "its count and first handle read back");
+	assert_eq!(named[0], 1, "one capability");
+	assert!(!sys_is_err(unsafe { invoke(SYS_HANDLE_CLOSE, named[1], 0, 0, 0) }), "and a live one");
+	STAMP_DONE.store(1, Ordering::SeqCst);
+}
+
+crate::tagged_test!(capability_tcb_a_stamped_receive_that_fails_keeps_the_message_and_its_arrival, [CapabilityTcb, Object, Channel, Handle, Kernel, Syscall, Memory], id = "kernel.object.capability_tcb_a_stamped_receive_that_fails_keeps_the_message_and_its_arrival", covers = ["kernel"]);
+fn capability_tcb_a_stamped_receive_that_fails_keeps_the_message_and_its_arrival() {
+	use crate::arch::paging::{PRESENT, USER, WRITABLE};
+
+	STAMP_DONE.store(0, Ordering::SeqCst);
+	let frame = crate::mem::frame::allocate().expect("a frame for the mapped page");
+	crate::arch::paging::map_page(COPY_AT, frame, PRESENT | WRITABLE | USER);
+	// The pages on both sides of it are deliberately absent.
+
+	let (a, b) = Channel::create();
+	// A DOMAIN OF ITS OWN, so the queued-bytes figure is this test's messages and nobody else's.
+	let domain = crate::object::domain::Domain::new_child(&crate::sched::root_domain(), u64::MAX, u64::MAX, u64::MAX).expect("a child domain");
+	let (process, send_handle) = crate::sched::prepare_shared_process_in(domain.clone(), a.clone(), Rights::ALL);
+	let recv_handle = process.install(b.clone(), Rights::ALL).expect("a second endpoint in the same table");
+	STAMP_SEND.store(send_handle, Ordering::SeqCst);
+	STAMP_RECV.store(recv_handle, Ordering::SeqCst);
+
+	let driver = crate::sched::prepare_in_process(stamp_fault_thread, 0, &process);
+	crate::sched::start_thread(&driver);
+	crate::sched::run_until_idle();
+
+	assert_eq!(STAMP_DONE.load(Ordering::SeqCst), 1, "the receiving thread ran to completion");
+	assert_eq!(STAMP_CHARGED.load(Ordering::SeqCst), 2 * PAYLOAD as u64, "both messages were charged while they were queued");
+	assert_eq!(domain.account().ipc_queue().used(), 0, "and neither is now");
+
+	crate::arch::paging::unmap_page(COPY_AT);
+	// RETIRED RATHER THAN FREED, for the reason the case above gives.
+	// SAFETY: the frame was allocated by this test, mapped only at `COPY_AT`, and unmapped above.
+	unsafe { crate::mem::frame::retire(&[frame]) };
+}
+
 // The refusals, each one a path the model has an action for and the implementation an error code.
 //
 // A capability system is defined as much by what it declines as by what it does, and every one of

@@ -46,22 +46,13 @@ pub extern "C" fn __user_main(bootstrap: u64) -> ! {
 	//    does not use (log / device / config / time / audio, the resource client, ADMIN)
 	//    are not taken and close with the set.
 	let mut caps: CapSet = recv_caps(bootstrap);
-	let storage: u64 = match caps.take(CAP_STORAGE) {
-		0 => fail_bootstrap(bootstrap, b"storage", b"required capability not granted"),
-		h => h,
-	};
+	let storage: u64 = caps.require(bootstrap, CAP_STORAGE);
 	let media: u64 = caps.take(CAP_MEDIA);
 	let iso: u64 = caps.take(CAP_ISO);
 	let udf: u64 = caps.take(CAP_UDF);
 	let usb: u64 = caps.take(CAP_USB);
-	let procsvc: u64 = match caps.take(CAP_PROCESS) {
-		0 => fail_bootstrap(bootstrap, b"process", b"required capability not granted"),
-		h => h,
-	};
-	let netsvc: u64 = match caps.take(CAP_NET) {
-		0 => fail_bootstrap(bootstrap, b"net", b"required capability not granted"),
-		h => h,
-	};
+	let procsvc: u64 = caps.require(bootstrap, CAP_PROCESS);
+	let netsvc: u64 = caps.require(bootstrap, CAP_NET);
 	let inputsvc: u64 = caps.take(CAP_INPUT);
 	let graphsvc: u64 = caps.take(CAP_GRAPH);
 	let permsvc: u64 = caps.take(CAP_PERM);
@@ -79,18 +70,12 @@ pub extern "C" fn __user_main(bootstrap: u64) -> ! {
 	// The console channel to ConsoleService: the shell writes its output to it (routed
 	// via stdout) and reads its keystrokes from it. The userspace terminal renders the
 	// output and forwards the input, so the shell talks to the console, not the kernel.
-	let console: u64 = match caps.take(CAP_CONSOLE) {
-		0 => fail_bootstrap(bootstrap, b"console", b"required capability not granted"),
-		h => h,
-	};
+	let console: u64 = caps.require(bootstrap, CAP_CONSOLE);
 	set_stdout(console);
 	// The per-VT control channel to ConsoleService: the shell announces its foreground
 	// job on it (SET_FG / CLEAR_FG) so the tty signals it on Ctrl+C / Ctrl+Z / Ctrl+\,
 	// and learns of a Ctrl+Z suspend (JOB_STOPPED) so it can background the job.
-	let control: u64 = match caps.take(CAP_CONTROL) {
-		0 => fail_bootstrap(bootstrap, b"control", b"required capability not granted"),
-		h => h,
-	};
+	let control: u64 = caps.require(bootstrap, CAP_CONTROL);
 	// Kept here as well as threaded through the call chain, because `send_stdout` needs it to hand
 	// a send-only dup to an interactive foreground job and is called from places that never had a
 	// reason to carry it. One shell, one terminal, one process - a global is what that is.
@@ -840,6 +825,7 @@ const TOOLS: &[(&[u8], Shape)] = &[
 	(b"log", Shape::Rest),
 	(b"config", Shape::Rest),
 	(b"lssvc", Shape::Rest),
+	(b"restartctl", Shape::Rest),
 	(b"beep", Shape::Rest),
 	(b"play", Shape::InteractiveArgs),
 	// The recorder takes the INTERACTIVE shape because Ctrl+C is how a recording without `--seconds`

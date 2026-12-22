@@ -5,8 +5,8 @@
 // one capability - a ServiceManager admin channel (the supervisor capability) - and forwards
 // it the shell's stdout console and the argument string (the name of the service to stop).
 // stop drives the admin channel's bare request/reply protocol: it sends the service name and
-// prints the supervisor's reply - the newline-joined teardown order on success, or a
-// not-found notice - then exits. A standalone command, not a shell built-in: it reaches the
+// prints the supervisor's reply - the newline-joined teardown order on success, the same with
+// what is still up where not all of it ended in time, or a not-found notice - then exits. A standalone command, not a shell built-in: it reaches the
 // supervisor only through the one capability the permission store granted it, and renders on
 // the same terminal as the shell that launched it. The admin channel is not a serve_multi
 // service; the granted client is a direct channel to the supervisor's admin handler.
@@ -39,8 +39,8 @@ pub extern "C" fn __user_main(bootstrap: u64) -> ! {
 }
 
 // Ask ServiceManager to stop a service and its dependents over the admin channel: send the
-// bare service name and print the reply - the newline-joined teardown order on success, or a
-// not-found notice.
+// bare service name and print the reply - the newline-joined teardown order on success, the
+// same with what is still up, or a not-found notice.
 fn stop_service(admin: u64, name: &[u8]) {
 	if name.is_empty() {
 		eprint(b"stop: usage: stop <service>\n");
@@ -57,6 +57,12 @@ fn stop_service(admin: u64, name: &[u8]) {
 				print(b"stopped:\n");
 				print(&rbuf[8..len]);
 				print(b"\n");
+			} else if rbuf[..len].starts_with(b"INCOMPLETE\n") {
+				// SOMETHING OF IT HAS NOT ENDED, and the last line says what: the rest is down, and that one is still being
+				// seen to after this answer.
+				eprint(b"stop: not all of it is down:\n");
+				eprint(&rbuf[b"INCOMPLETE\n".len()..len]);
+				eprint(b"\n");
 			} else if len >= 8 && &rbuf[..8] == b"NOTFOUND" {
 				eprint(b"stop: no such running service\n");
 			} else {

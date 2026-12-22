@@ -2028,7 +2028,7 @@ fn map_facs(service: &mut Service) {
 pub extern "C" fn __user_main(bootstrap: u64) -> ! {
 	let mut roles: [u64; BOOTSTRAP_ROLES.len()] = [0; BOOTSTRAP_ROLES.len()];
 	if let Err(error) = receive_roles(bootstrap, &BOOTSTRAP_ROLES, &mut roles) {
-		fail_bootstrap(bootstrap, error.tag(), error.reason());
+		refuse_role(bootstrap, error);
 	}
 	let (privilege, admin_root, processors_root) = (roles[0], roles[1], roles[2]);
 	let mut service = Service { aml: Aml::new(Limits::default()), host: Firmware { privilege, fixed: Fixed::default(), current: None, regions: Vec::new(), ports: Vec::new(), companions: Vec::new(), ec: None, ec_glk: false, held: Vec::new(), notifications: Vec::new(), facs_lock: None, refused: Vec::new() }, instance: 0, events: 0, admin_root, admins: Vec::new(), channels: Vec::new(), published: Vec::new(), ec_gpe: None, ec_node: None, sleeper: Sleeper::default(), power: Resources::new(), processors_root, processor_clients: Vec::new(), processors: Vec::new(), madt: Vec::new() };
@@ -2038,11 +2038,11 @@ pub extern "C" fn __user_main(bootstrap: u64) -> ! {
 		serve(&mut service, bootstrap);
 	}
 	// THE INSTANCE ATTACHES FIRST: every report comes from the running instance, and its events arrive on this channel.
-	let Some((events, theirs)) = channel() else { fail_bootstrap(bootstrap, b"FIRMWARE", b"no channel for the firmware's events") };
+	let Some((events, theirs)) = channel() else { fail_bootstrap(bootstrap, FailureClass::Transient, b"FIRMWARE", b"no channel for the firmware's events") };
 	let instance = unsafe { syscall(SYS_FIRMWARE_EVENTS, privilege, theirs, 0, 0) } as i64;
 	close(theirs);
 	if instance <= 0 {
-		fail_bootstrap(bootstrap, b"FIRMWARE", b"the kernel refused to attach this instance");
+		fail_bootstrap(bootstrap, FailureClass::Permanent, b"FIRMWARE", b"the kernel refused to attach this instance");
 	}
 	service.instance = instance as u64;
 	service.events = events;

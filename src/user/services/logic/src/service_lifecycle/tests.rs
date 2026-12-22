@@ -35,3 +35,22 @@ fn cycles_and_malformed_orders_are_rejected() {
 	assert!(!verify_reverse_dependency_order(&[1, 1], 2, |_| true, |_, _| false));
 	assert!(!verify_reverse_dependency_order(&[0], 2, |_| true, |_, _| false));
 }
+
+#[test]
+fn the_restore_barrier_admits_only_what_the_verdict_needs() {
+	let waits = Candidate { pending: true, wanted: true, before_verdict: false, spent_inputs: false };
+	let needed = Candidate { before_verdict: true, ..waits };
+	let owed = Barrier { verdict_owed: true, ..Barrier::default() };
+	assert!(!may_start(waits, owed) && may_start(needed, owed));
+	assert!(may_start(waits, Barrier::default()));
+}
+
+#[test]
+fn nothing_starts_in_a_sleep_a_shutdown_or_against_the_operator() {
+	let ready = Candidate { pending: true, wanted: true, before_verdict: true, spent_inputs: false };
+	assert!(!may_start(ready, Barrier { sleeping: true, ..Barrier::default() }));
+	assert!(!may_start(ready, Barrier { shutting_down: true, ..Barrier::default() }));
+	for held in [Candidate { pending: false, ..ready }, Candidate { wanted: false, ..ready }, Candidate { spent_inputs: true, ..ready }] {
+		assert!(!may_start(held, Barrier::default()), "{held:?}");
+	}
+}

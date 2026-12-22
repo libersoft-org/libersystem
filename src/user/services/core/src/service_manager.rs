@@ -3,24 +3,24 @@
 // SystemManager spawns this program from the init package and hands it a bootstrap
 // channel, then over it the init package itself as a shared buffer. ServiceManager
 // maps the package and brings up the core services in dependency order: a service
-// is started only once every service it depends on is up. Each service is spawned
-// with its own report channel; ServiceManager waits for its "online" report,
-// records its state, keeps that channel as the service's control channel, and
-// relays the report up to SystemManager. In a test boot (per the "MODE" flag the
-// kernel sends down the chain) it then exercises the stop path on a leaf service
-// and the restart policy and watchdog on a managed canary; a production boot skips
-// those drills. It reports in itself and then stands as a supervisor for the life
-// of the system.
+// is started only once every service it depends on is up, keeps its report channel as
+// the service's control channel, and has its report relayed up to SystemManager.
 //
-// As a supervisor it does not exit after bring-up: it blocks on every live control
-// channel at once and reacts when one needs it. A real service that crashes peer-
-// closes its control channel, which the supervisor observes and records. The managed
-// canary additionally proves the recovery machinery an unattended edge node depends
-// on: a crashed canary is restarted per a back-off policy (escalating once a restart
-// budget is spent), and a hung one - detected by a missed heartbeat - is killed and
-// restarted. The shell can drive a reverse-dependency `stop <service>` over an admin
-// channel (dependents stop before their dependencies), and SystemGraphService can
-// query restart / watchdog counters over the `supervisor` interface for observability.
+// ONE LOOP, FROM THE FIRST SERVICE TO THE LAST SHUTDOWN. Bring-up, a retry an hour later, an operator's start and the
+// replacement of a service that crashed are the same steps - see `start` - taken by the same pass over everything that
+// is under way, and nothing in that pass waits: it moves whatever can move, and then sleeps on every channel and every
+// deadline at once. So a service that never reports, a volume that takes a minute and a journal nobody reads each hold
+// up what depends on them and nothing else - and the hardware watchdog's question is answered throughout.
+//
+// WHAT HAPPENS WHEN A SERVICE FAILS is its restart policy's - see `service_logic::restart_policy` - and `stop`'s to
+// carry out. The policies are stored in the configuration tree and this program is their one writer: see `policy`.
+//
+// In a test boot (per the "MODE" flag the kernel sends down the chain) it exercises, after bring-up, the stop path on
+// DeviceManager and the restart policy and watchdog on a managed canary - see `drills`; a production boot skips those.
+//
+// The shell can drive a reverse-dependency `stop <service>` over an admin channel (dependents stop before their
+// dependencies), and SystemGraphService and `lssvc` query what is known of every service over the `supervisor`
+// interface.
 
 #![no_std]
 #![no_main]
@@ -29,34 +29,60 @@ extern crate alloc;
 
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, Ordering};
 use ipc_client::ChannelTransport;
-use proto::system::config;
-use proto::system::log;
-use proto::system::network;
-use proto::system::permission;
-use proto::system::process;
-use proto::system::supervisor;
-use proto::system::system_power;
-use proto::system::{Entry, Error, Field, Severity, SupervisorStat};
-use proto::system::{Grant as TpmGrant, tpm_admin};
+use proto::system::Grant as TpmGrant;
+use proto::system::{Entry, Error, Field, Severity, SupervisorStat, log, supervisor, system_power};
 use rt::*;
+use service_logic::phase_two::MediaRoles;
+use service_logic::request_line::{Ended, Lines, Ticket};
+use service_logic::restart_policy::{Kind, Policy, Then};
+use service_logic::restart_schedule::Streak;
 use services::capability_names::*;
 
-#[path = "service_manager/bootstrap.rs"]
-mod bootstrap;
+#[path = "service_manager/broker.rs"]
+mod broker;
+#[path = "service_manager/doors.rs"]
+mod doors;
+#[path = "service_manager/drills.rs"]
+mod drills;
+#[path = "service_manager/io.rs"]
+mod io;
+#[path = "service_manager/journal.rs"]
+mod journal;
 #[path = "service_manager/lifecycle.rs"]
 mod lifecycle;
+#[path = "service_manager/phase.rs"]
+mod phase;
+#[path = "service_manager/policy.rs"]
+mod policy;
 #[path = "service_manager/provider_checks.rs"]
 mod provider_checks;
 #[path = "service_manager/restore.rs"]
 mod restore;
+#[path = "service_manager/roles.rs"]
+mod roles;
 #[path = "service_manager/shutdown.rs"]
 mod shutdown;
 #[path = "service_manager/sleep.rs"]
 mod sleep;
+#[path = "service_manager/start.rs"]
+mod start;
+#[path = "service_manager/stop.rs"]
+mod stop;
 
-use bootstrap::{Kept, bootstrap_serve, bootstrap_system_graph_service, console_report, drive_runtime_drivers, emit_event, emit_event_within, launch_from_volume, open_storage_directory, start_service, stop_service};
-use lifecycle::{depends_on_scoped, has_running_dependent, serve_stats_once, shutdown_all, shutdown_order, verify_shutdown_order};
+use broker::{Resolve, is_resolve};
+use doors::Door;
+use io::{Outbox, Taken, take};
+use journal::Journal;
+use lifecycle::depends;
+use phase::{Errands, Phase, Reservations};
+use policy::Settings;
+use restore::Restore;
+use roles::{Scope, Scopes};
+use sleep::Sleeper;
+use start::Attempt;
+use stop::{Reap, StopJob};
 
 // A service in the boot manifest: its package entry name, the supervisor's crash
 // policy for it, and the names of the services that must be up before it may start.
@@ -90,7 +116,6 @@ enum Restart {
 // The manifest row order is deliberately NOT the start order: DeviceManager, the shell
 // and others are listed before LogService though all depend on it, so the dependency
 // resolver derives the real order (proving it is driven by declared deps, not position).
-// (A fixed size keeps the state arrays on the stack.)
 // THE CAPABILITY ROLES ONE SERVICE MUST BE HANDED, generated beside the manifest table from the
 // same declaration. `ROLES[i]` belongs to `MANIFEST[i]`, in the order the bootstrap must send it.
 //
@@ -151,24 +176,27 @@ include!(concat!(env!("OUT_DIR"), "/driver_names.rs"));
 // rather than by a count of disks written here. See `build.rs`.
 
 // The lifecycle state ServiceManager tracks for each service.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum State {
 	// Not started yet (its dependencies are not all up).
 	Absent,
-	// The process exists and its bootstrap has been sent; its report has not arrived.
+	// A start of it is under way - see `start` - and nothing of it is published.
 	//
 	// STARTED IS NOT READY, and this state is the difference. Before it there was one `Running`
 	// meaning both, so a service that launched and never reported in was indistinguishable from
 	// one serving its clients - and the supervisor had nothing to name while it waited.
 	Starting,
 	// Started, reported in, and serving. The readiness condition for every managed service is that
-	// report: the service itself says when it is able to answer, because nothing outside it knows.
+	// report, and whatever its start owes after it: the service itself says when it is able to answer,
+	// because nothing outside it knows.
 	Ready,
-	// A stop was asked for and the process is not gone yet.
+	// It failed, and is started again when its policy says.
+	Waiting,
+	// It is being ended and is not gone yet.
 	Stopping,
 	// Stopped on request after having run.
 	Stopped,
-	// Could not be started, or did not report in.
+	// It failed, and nothing starts it but an operator or the next boot.
 	Failed,
 }
 
@@ -177,7 +205,7 @@ enum State {
 // Two values and no more. Without this a service the operator deliberately stopped is
 // indistinguishable from one that is missing, and anything comparing the running system against
 // the declared one reports the deliberate act as a fault.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Desired {
 	Running,
 	Stopped,
@@ -211,7 +239,7 @@ struct Transition {
 // incremented for `watchdog_probe` alone - and the canary has no row in this log. Naming a reason
 // no transition can carry is the same defect as a field nothing reads, and giving managed services
 // a watchdog is a feature, not a warning to silence.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Reason {
 	// Its dependencies came up and the supervisor started it.
 	Started,
@@ -225,9 +253,7 @@ enum Reason {
 	Faulted,
 	// A stop was asked for.
 	StopRequested,
-	// It was restarted and this record is about the instance that was replaced.
-	Replaced,
-	// Its restart budget ran out.
+	// Every attempt its restart policy allows has been made.
 	BudgetSpent,
 }
 
@@ -278,78 +304,13 @@ impl LifecycleLog {
 // reuses, so an instance identity needs no allocator, no persistence and no wraparound rule - and
 // a report tagged with a koid that is not the current one is recognisably about an instance that
 // no longer exists.
-unsafe fn epoch_of(process: u64) -> u64 {
-	if process == 0 {
-		return 0;
-	}
-	let mut info = ObjectInfo { koid: 0, object_type: 0, rights: 0, generation: 0, size: 0 };
-	let read: i64 = unsafe { syscall(SYS_OBJECT_INFO_GET, process, &mut info as *mut ObjectInfo as u64, core::mem::size_of::<ObjectInfo>() as u64, 0) } as i64;
-	if read < 0 { 0 } else { info.koid }
-}
-
-// The watchdog's heartbeat deadline: a healthy service answers a probe in one
-// synchronous round-trip, far inside this window; a service that misses it is hung.
-// (~1s at the 100-ticks-per-second monotonic clock.) The live window is the
-// operator's policy (the `service.watchdog-ticks` config key); this is the default
-// when the config tree does not answer.
-const WATCHDOG_TICKS: u64 = 100;
-
-// The restart budget the supervisor spends on a managed service before it escalates
-// (gives up and leaves it failed) rather than restarting it again. The live budget
-// is the `service.restart-budget` config key; this is the default when the config
-// tree does not answer.
-const MAX_RESTARTS: u32 = 3;
-
-// The base back-off between restart attempts, scaled by the attempt count so repeated
-// failures wait progressively longer. A bounded one-shot sleep, idle-friendly under the
-// test scheduler (which advances finite deadlines).
-const RESTART_BACKOFF_TICKS: u64 = 10;
-
-// The supervision knobs read from the config tree once ConfigService serves, with
-// the compiled-in constants as defaults. Read once per boot: the supervisor holds
-// them for its whole standing life, so a later `set` applies at the next boot.
-struct Policy {
-	watchdog_ticks: u64,
-	restart_budget: u32,
-	// The one bound the orderly shutdown waits for its notices' answers under (`service.shutdown-notice-ticks`).
-	shutdown_notice_ticks: u64,
-}
-
-// Two seconds at the monotonic clock's hundred ticks: the shutdown notice's bound when the config tree does not answer.
-const SHUTDOWN_NOTICE_TICKS: u64 = 200;
-
-// Read the supervision policy (`service.watchdog-ticks`, `service.restart-budget`)
-// over the supervisor's ConfigService client; defaults stand when the tree is not
-// up (config_client 0) or a key does not parse.
-fn read_policy(config_client: u64) -> Policy {
-	let mut policy: Policy = Policy { watchdog_ticks: WATCHDOG_TICKS, restart_budget: MAX_RESTARTS, shutdown_notice_ticks: SHUTDOWN_NOTICE_TICKS };
-	if config_client == 0 {
-		return policy;
-	}
-	let mut client = config::Client::new(ChannelTransport { chan: config_client });
-	if let Some(Ok(value)) = client.get("service.watchdog-ticks") {
-		if let Ok(ticks) = value.parse::<u64>() {
-			if ticks > 0 {
-				policy.watchdog_ticks = ticks;
-			}
-		}
-	}
-	if let Some(Ok(value)) = client.get("service.restart-budget") {
-		if let Ok(budget) = value.parse::<u32>() {
-			policy.restart_budget = budget;
-		}
-	}
-	if let Some(Ok(value)) = client.get("service.shutdown-notice-ticks") {
-		if let Ok(ticks) = value.parse::<u64>() {
-			policy.shutdown_notice_ticks = ticks;
-		}
-	}
-	policy
+fn epoch_of(process: u64) -> u64 {
+	if process == 0 { 0 } else { object_info(process).map_or(0, |info| info.koid) }
 }
 
 // What last took a managed component down, surfaced to observability as a string the
 // component itself could not report (a crashed component reports nothing).
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Failure {
 	None,
 	Crashed,
@@ -359,312 +320,176 @@ enum Failure {
 }
 
 impl Failure {
-	fn as_bytes(self) -> &'static [u8] {
+	fn text(self) -> &'static str {
 		match self {
-			Failure::None => b"",
-			Failure::Crashed => b"crashed",
-			Failure::Hung => b"hung",
-			Failure::Stopped => b"stopped",
-			Failure::Bootstrap => b"bootstrap failed",
+			Failure::None => "",
+			Failure::Crashed => "crashed",
+			Failure::Hung => "hung",
+			Failure::Stopped => "stopped",
+			Failure::Bootstrap => "bootstrap failed",
 		}
 	}
 }
-// The supervisor's per-component bookkeeping: how often it has had to intervene and
-// why. Surfaced over the `supervisor` interface and folded into the System Graph.
-#[derive(Clone, Copy)]
-struct Supervised {
-	restarts: u32,
-	watchdog_trips: u32,
+
+// THE BOOT WINDOW'S LENGTH, KEPT FOR THE LIFE OF THIS SUPERVISOR: what every bound written for the machine the window
+// was measured on is scaled by, and what a DeviceManager started long after the boot binds within.
+//
+// AN ABSOLUTE DEADLINE EXPIRES. A driver that crashes an hour into the system's life still needs a budget to be rebound
+// with, and deriving one from a boot that finished long ago gives it a negative number - a recovery that fails on
+// arithmetic rather than on anything about the device. DeviceManager cannot keep the length itself either: it is the
+// process being restarted, so whatever it held died with it.
+static BOOT_WINDOW: AtomicU64 = AtomicU64::new(0);
+
+// ---- what is known of each service -------------------------------------------------
+
+// THE PROBE'S ROW, after every managed service's: the canary this supervisor owns outright and that no manifest lists. It
+// is started, watched and started again like the others, under the services' default policy.
+const PROBE: usize = N;
+const ALL: usize = N + 1;
+const PROBE_NAME: &[u8] = b"watchdog_probe";
+
+fn name_of(idx: usize) -> &'static [u8] {
+	if idx == PROBE { PROBE_NAME } else { MANIFEST[idx].name }
+}
+
+// The manifest index of the service named `name`, if any.
+fn index_of(name: &[u8]) -> Option<usize> {
+	MANIFEST.iter().position(|service| service.name == name)
+}
+
+struct Row {
+	state: State,
+	desired: Desired,
+	// Whether what it is waiting for is its policy's next attempt.
+	retry: bool,
+	// Whether something it is handed exactly once has been handed over and is gone.
+	spent: bool,
+	streak: Streak,
+	attempt: Option<Attempt>,
+	// What is left of its last instance. Nothing new is started over it.
+	reap: Option<Reap>,
 	failure: Failure,
+	// Why the last start failed: what it said over its bootstrap channel, or what this program saw. Shown rather than a
+	// bare "failed".
+	reason: String,
+	// The running instance: its control channel, its Process, the Domain that is its own where it has one, and its epoch.
+	channel: u64,
+	task: u64,
+	domain: u64,
+	epoch: u64,
+	// Whether it has been up this boot, and whether its last failure was said.
+	served: bool,
+	said: bool,
+	// How often it came up again, and how often it was found alive and not answering.
+	restarts: u32,
+	trips: u32,
 }
 
-impl Supervised {
-	const fn new() -> Supervised {
-		Supervised { restarts: 0, watchdog_trips: 0, failure: Failure::None }
-	}
-}
-
-// THE BOOT WINDOW, KEPT FOR THE LIFE OF THIS SUPERVISOR.
-//
-// Statics rather than two more parameters through `start_service`, which already takes sixty: this
-// is one value per PROCESS, set once from the bootstrap and read wherever a service is launched.
-// `console_service` keeps its sink the same way and for the same reason.
-//
-// THE DEADLINE IS SPENT ONCE, WHICH IS WHAT MAKES THE TWO DIFFERENT. `BOOT_WINDOW` is the LENGTH
-// the kernel allowed this machine's boot and it never changes; `BOOT_DEADLINE` is the instant that
-// boot's window closes, and it is handed to the FIRST DeviceManager and swapped to zero as it goes.
-// Only that first bind competes with the boot. A DeviceManager restarted an hour later gets the
-// length and no deadline, because a deadline an hour in the past is not a budget - it is a
-// guarantee that every recovery fails on arithmetic before it reaches a device.
-// WHAT THE LOADER CHOSE AS THIS BOOT'S SYSTEM VOLUME - kind, module and uuid, as three words of the
-// wire form. Kept undecoded, because this supervisor does not act on it: it hands it to the process
-// that mounts volumes, and a value this one interpreted would be a second reader of a decision the
-// loader already made.
-static ROOT_HEAD: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-static ROOT_UUID_LOW: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-static ROOT_UUID_HIGH: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-
-// The trusted keyboard sink DeviceManager handed over, until InputService is started with it.
-pub(crate) static TRUSTED_KEYS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-static BOOT_DEADLINE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-static BOOT_WINDOW: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-// THE BOOT MODE AS THE KERNEL SENT IT: a test boot runs the bring-up drills. Kept for the roles only this supervisor
-// fills, which hand the mode on at every start of the service that reads it.
-static SELFTEST: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-// THE FIRMWARE INTERPRETER'S PRIVILEGE, as the boot chain handed it over: the one copy the ACPI service's are
-// duplicated from. Zero when the kernel sent none.
-static FIRMWARE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-// THE SYSTEMPOWER CONNECTION THIS SUPERVISOR HOLDS, as a factory: the power-state service's `system-power` role is minted
-// from it at every start - see `supervisor_role`.
-static SYSTEM_POWER: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-// THE CLOCK SOURCE'S PRIVILEGE, likewise kept: DeviceManager is handed a duplicate at every start.
-pub(crate) static CLOCK_SOURCE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-// THE HIBERNATION PRIVILEGE, kept: the image component - the one holder, which reads the snapshot and replaces memory -
-// is given a duplicate at every start.
-pub(crate) static HIBERNATION: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-// PROCESSOR POWER'S TWO PRIVILEGES, kept the same way: ProcessorPowerService's tables, and the idle-latency bound a
-// service such as AudioService holds - each duplicated for its service's every start.
-pub(crate) static PROCESSOR_POWER: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-pub(crate) static IDLE_LATENCY: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-
-// A KEPT PRIVILEGE'S DUPLICATE for a role - the role going carrying nothing where none was kept, which its service says.
-fn kept_privilege(kept: &core::sync::atomic::AtomicU64, tag: &[u8]) -> Option<(Vec<u8>, u64)> {
-	let held = kept.load(core::sync::atomic::Ordering::Relaxed);
-	if held == 0 {
-		return Some((Vec::from(tag), 0));
-	}
-	let copy: i64 = duplicate(held, RIGHT_TRANSFER | RIGHT_DUPLICATE);
-	(copy > 0).then(|| (Vec::from(tag), copy as u64))
-}
-// THE `supervisor-liveness` END THIS SUPERVISOR ANSWERS ON, in the standing loop's wait set. Minted again at every
-// start of the watchdog service, the new end replacing the old one - see `supervisor_role`.
-static LIVENESS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-// THE `supervisor` STATUS END THE BMC SERVICE READS, in the standing loop's wait set: minted again at every start of the
-// BMC service, the new end replacing the old one, as the liveness channel is.
-static STATUS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-// A development build's hook: `alive` goes unanswered, and nothing else changes - what the watchdog gate needs to see
-// the machine reset by the hardware rather than by anything this supervisor does.
-#[cfg(feature = "development")]
-static LIVENESS_SILENT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-// AND THE SLEEP GATE'S: the next sleep's resume hangs once the drivers are back - the watchdog re-armed, `alive` still
-// unanswered - so the hardware's expiry is what ends it.
-#[cfg(feature = "development")]
-pub(crate) static SLEEP_HANG: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-
-// The boot mode's name, as the watchdog service's policy defaults follow it: a test boot, a development image, or a
-// shipping one.
-fn boot_mode() -> &'static [u8] {
-	if SELFTEST.load(core::sync::atomic::Ordering::Relaxed) {
-		b"test"
-	} else if cfg!(feature = "development") {
-		b"development"
-	} else {
-		b"shipping"
+impl Row {
+	fn new() -> Row {
+		Row { state: State::Absent, desired: Desired::Running, retry: false, spent: false, streak: Streak::new(), attempt: None, reap: None, failure: Failure::None, reason: String::new(), channel: 0, task: 0, domain: 0, epoch: 0, served: false, said: false, restarts: 0, trips: 0 }
 	}
 }
 
-// THE ROLES ONLY THIS SUPERVISOR CAN FILL - one function, called by the first start's role delivery and by
-// `relaunch_planned` alike, so a relaunched instance is handed exactly what the first start gave: a payload's bytes
-// built again, a client of an interface this supervisor serves minted afresh. `None` for every other role, which
-// then resolves as the plan says.
-//
-// The watchdog service's two: the boot mode's bytes, since a payload the plan resolves arrives as its bare tag and a
-// relaunched instance in a test boot would otherwise read no mode at all; and its `supervisor-liveness` channel,
-// whose near end REPLACES the one the standing loop answered on - the old one died with the instance that held its
-// peer.
-// A CLIENT END NARROWED TO A CLIENT ROLE'S CEILING - send, receive, wait and transfer - and the full end it was copied
-// from closed. A connection this supervisor mints carries every right, as a root's `CONNECT` answers one, so that a
-// grant's holder can narrow it again; a service reading its ROLES refuses one that arrives with more than its kind
-// allows, so a client minted for a role is narrowed here before it is handed over.
-fn client_end(handle: u64) -> Option<u64> {
-	let narrowed: i64 = duplicate(handle, RIGHT_SEND | RIGHT_RECEIVE | RIGHT_WAIT | RIGHT_TRANSFER);
-	close(handle);
-	(narrowed > 0).then_some(narrowed as u64)
+struct Set {
+	rows: Vec<Row>,
 }
 
-// `proc` is the started process's handle and `tpm_admin` the client end kept of TpmService's minting root, 0 where there is
-// none: the image component's seal grant is minted for its component and dies with its task, as PermissionManager's are.
-fn supervisor_role(service: &[u8], role: &Role, proc: u64, tpm_admin: u64) -> Option<(Vec<u8>, u64)> {
-	// THE ACPI SERVICE'S PRIVILEGE, duplicated from the copy kept here - so a relaunched instance holds it as the
-	// first did. None kept, the tag goes carrying nothing, and the service says so.
-	if service == b"acpi_service" && role.tag == ROLE_FIRMWARE {
-		let kept = FIRMWARE.load(core::sync::atomic::Ordering::Relaxed);
-		if kept == 0 {
-			return Some((Vec::from(role.tag), 0));
-		}
-		let copy: i64 = duplicate(kept, RIGHT_TRANSFER | RIGHT_DUPLICATE);
-		return (copy > 0).then(|| (Vec::from(role.tag), copy as u64));
+impl Set {
+	fn ready(&self, idx: usize) -> bool {
+		self.rows[idx].state == State::Ready
 	}
-	// THE BMC SERVICE'S STATUS CHANNEL: the `supervisor` interface's `status`, served from the standing loop on the near
-	// end, which replaces the one a dead instance held the peer of.
-	if service == b"bmc_service" && role.tag == ROLE_STATUS {
-		let (near, far): (u64, u64) = channel()?;
-		let narrowed: i64 = duplicate(far, RIGHT_SEND | RIGHT_RECEIVE | RIGHT_WAIT | RIGHT_TRANSFER);
-		close(far);
-		if narrowed <= 0 {
-			close(near);
-			return None;
-		}
-		let old: u64 = STATUS.swap(near, core::sync::atomic::Ordering::Relaxed);
-		if old != 0 {
-			close(old);
-		}
-		return Some((Vec::from(role.tag), narrowed as u64));
-	}
-	// THE POWER-STATE SERVICE'S THREE CLIENT ROLES, which only this supervisor can fill - `system-sleep` and
-	// `system-shutdown` are served here and `system-power` is reached through the connection held of SystemManager's - a
-	// fresh client each at the first start and at every relaunch, so a relaunched policy still suspends on a closed lid
-	// and still powers off on a critical battery.
-	if service == b"power_service" {
-		return match role.tag {
-			b"SLEEP" => Some((Vec::from(role.tag), client_end(sleep::mint()?)?)),
-			b"SHUTDOWN" => Some((Vec::from(role.tag), client_end(shutdown::mint()?)?)),
-			b"SYSPOWER" => Some((Vec::from(role.tag), client_end(service_connect(SYSTEM_POWER.load(core::sync::atomic::Ordering::Relaxed))?)?)),
-			_ => None,
-		};
-	}
-	// THE HIBERNATION IMAGE COMPONENT'S THREE: the privilege it reads a snapshot and replaces memory under, duplicated from
-	// the copy kept here; the restore's door, minted afresh; and its `tpm-seal` grant, minted from TpmService's root for
-	// its component name - the one name its key is sealed and unsealed under - and tied to this start's task.
-	if service == b"hibernation_service" {
-		return match role.tag {
-			b"HIBERNATE" => {
-				let kept = HIBERNATION.load(core::sync::atomic::Ordering::Relaxed);
-				if kept == 0 {
-					return Some((Vec::from(role.tag), 0));
-				}
-				let copy: i64 = duplicate(kept, RIGHT_TRANSFER | RIGHT_DUPLICATE);
-				(copy > 0).then(|| (Vec::from(role.tag), copy as u64))
-			}
-			b"RESTORE" => Some((Vec::from(role.tag), client_end(restore::mint()?)?)),
-			b"TPMSEAL" => {
-				if tpm_admin == 0 || proc == 0 {
-					return Some((Vec::from(role.tag), 0));
-				}
-				let admin = service_connect(tpm_admin)?;
-				let owner: i64 = duplicate(proc, RIGHT_WAIT | RIGHT_TRANSFER);
-				if owner < 0 {
-					close(admin);
-					return Some((Vec::from(role.tag), 0));
-				}
-				let minted = tpm_admin::Client::new(ChannelTransport { chan: admin }).mint(&TpmGrant::TpmSeal, "hibernation_service", &(owner as u64));
-				close(admin);
-				match minted {
-					Some(Ok(connection)) => Some((Vec::from(role.tag), client_end(connection)?)),
-					_ => Some((Vec::from(role.tag), 0)),
-				}
-			}
-			_ => None,
-		};
-	}
-	// PROCESSOR POWER: ProcessorPowerService's privilege and its three clients of what this supervisor serves or relays -
-	// `system-power` for the forced deadline, `system-shutdown` for the orderly power-off, `system-sleep` for `_HOT`'s
-	// hibernation - each filled again at every relaunch, so a relaunched policy still powers the machine off at `_CRT`.
-	if service == b"processor_power_service" {
-		return match role.tag {
-			b"PROCPOWER" => kept_privilege(&PROCESSOR_POWER, role.tag),
-			b"SLEEP" => Some((Vec::from(role.tag), client_end(sleep::mint()?)?)),
-			b"SHUTDOWN" => Some((Vec::from(role.tag), client_end(shutdown::mint()?)?)),
-			b"SYSPOWER" => Some((Vec::from(role.tag), client_end(service_connect(SYSTEM_POWER.load(core::sync::atomic::Ordering::Relaxed))?)?)),
-			_ => None,
-		};
-	}
-	// THE IDLE-LATENCY BOUND, for the services whose manifest row asks for it.
-	if role.tag == b"LATENCY" && service == b"audio_service" {
-		return kept_privilege(&IDLE_LATENCY, role.tag);
-	}
-	if service != b"watchdog_service" {
-		return None;
-	}
-	if role.tag == ROLE_MODE {
-		let mut message: Vec<u8> = Vec::from(role.tag);
-		message.extend_from_slice(boot_mode());
-		return Some((message, 0));
-	}
-	if role.tag == ROLE_LIVENESS {
-		let (near, far): (u64, u64) = channel()?;
-		let narrowed: i64 = duplicate(far, RIGHT_SEND | RIGHT_RECEIVE | RIGHT_WAIT | RIGHT_TRANSFER);
-		close(far);
-		if narrowed <= 0 {
-			close(near);
-			return None;
-		}
-		let old: u64 = LIVENESS.swap(near, core::sync::atomic::Ordering::Relaxed);
-		if old != 0 {
-			close(old);
-		}
-		return Some((Vec::from(role.tag), narrowed as u64));
-	}
-	None
-}
 
-// `alive`, answered with the sequence it asked about: an answer is the proof - the kernel schedules and delivers, and
-// this supervisor's standing loop runs.
-struct Liveness;
+	// The control channel of `name`'s running instance, with its index.
+	fn at(&self, name: &[u8]) -> Option<(usize, u64)> {
+		index_of(name).filter(|&idx| self.ready(idx)).map(|idx| (idx, self.rows[idx].channel))
+	}
 
-impl proto::system::supervisor_liveness::Service for Liveness {
-	fn alive(&mut self, sequence: u64) -> Result<u64, Error> {
-		Ok(sequence)
+	fn channel(&self, idx: usize) -> u64 {
+		if self.ready(idx) { self.rows[idx].channel } else { 0 }
 	}
 }
 
-// One `alive` request off the liveness channel. False when the channel's peer is gone - the watchdog service ended,
-// and its next start mints the channel again.
-fn serve_liveness(chan: u64, buf: &mut [u8]) -> bool {
-	let (len, mut handles) = match try_recv_caps(chan, buf) {
-		PolledCaps::Message { len, handles } => (len, handles),
-		PolledCaps::Empty => return true,
-		PolledCaps::Closed => return false,
-	};
-	#[cfg(feature = "development")]
-	if LIVENESS_SILENT.load(core::sync::atomic::Ordering::Relaxed) {
-		for &handle in handles.as_slice() {
-			close(handle);
-		}
-		return true;
-	}
-	let mut reply: [u8; 64] = [0u8; 64];
-	let mut reply_handles = wire::Handles::new();
-	let request: Vec<u8> = buf[..len].to_vec();
-	if let Some(written) = proto::system::supervisor_liveness::dispatch(&mut Liveness, &request, &mut handles, &mut reply, &mut reply_handles) {
-		let _ = try_send(chan, &reply[..written], 0);
-	}
-	for &handle in handles.as_slice().iter().chain(reply_handles.as_slice()) {
-		close(handle);
-	}
-	true
+// ---- the client ends kept ----------------------------------------------------------
+
+// ONE KEPT CLIENT END PER SERVE ROOT, indexed the same way `MANIFEST` is. It is what every role of a service that is a
+// client of another is resolved against, what a resolve by name is minted from, and what a replacement's new roots go
+// into. One table, because a root a restart replaced and a root somebody still minted from would be two answers to
+// "which instance is live".
+struct Kept {
+	ends: [[u64; MAX_ROLES]; N],
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn __user_main(bootstrap: u64) -> ! {
+// The most roles any one service declares, which `check-bootstrap-plan` holds the manifest to.
+const MAX_ROLES: usize = 32;
+
+impl Kept {
+	fn slot_of(provider: &[u8], tag: &[u8]) -> Option<(usize, usize)> {
+		let index = index_of(provider)?;
+		let slot = ROLES[index].iter().position(|role| role.tag == tag && role.kind == RoleKind::ServeRoot)?;
+		Some((index, slot))
+	}
+
+	// The client end kept from `provider`'s serve root called `tag`, or 0 when there is none.
+	fn end_of(&self, provider: &[u8], tag: &[u8]) -> u64 {
+		Kept::slot_of(provider, tag).map_or(0, |(index, slot)| self.ends[index][slot])
+	}
+
+	// The same end, GIVEN UP: returned and forgotten, so nothing here holds it any more. What an
+	// exclusive role needs, and the reason it is a separate call - a `take` that read like a `get`
+	// would be a handle two places believe they own.
+	fn take_end_of(&mut self, provider: &[u8], tag: &[u8]) -> u64 {
+		Kept::slot_of(provider, tag).map_or(0, |(index, slot)| core::mem::take(&mut self.ends[index][slot]))
+	}
+}
+
+// ---- what the boot chain handed over -----------------------------------------------
+
+struct Boot {
+	package: Package<'static>,
+	package_handle: u64,
+	package_length: usize,
+	// The channel this process was started with, which reports are relayed up.
+	up: u64,
+	// A CLIENT OF SYSTEMPOWER, NOT THE ROOT DOMAIN. This supervisor used to hold a capability that could kill the whole
+	// system, for no reason other than being on the path between the kernel and the keyboard driver. What it holds now
+	// can ask for a reboot and nothing else.
+	power: u64,
+	// A LIBERFS IMAGE THE LOADER PUT IN MEMORY, for a boot from a medium that is read-only, until StorageService has it;
+	// and whether there was one.
+	live_volume: u64,
+	in_memory: bool,
+	// Whether this is a test boot, which runs the drills.
+	selftest: bool,
+	// THE PRIVILEGES THIS PROGRAM HANDS ON AND NEVER USES, each kept so that every start of the service that exercises it
+	// is given a copy. Zero where the kernel sent none, which each holder treats as not granted.
+	display: u64,
+	console_input: u64,
+	console_sink: u64,
+	devices: u64,
+	firmware: u64,
+	clock_source: u64,
+	hibernation: u64,
+	processor_power: u64,
+	idle_latency: u64,
+	// When this boot's window closes.
+	deadline: u64,
+	// WHAT THE LOADER CHOSE AS THIS BOOT'S SYSTEM VOLUME - kind, module and uuid, as three words of the wire form. Kept
+	// undecoded, because this supervisor does not act on it: it hands it to the process that mounts volumes, and a value
+	// this one interpreted would be a second reader of a decision the loader already made.
+	root: [u64; 3],
+}
+
+// THE HAND-OFF, READ POSITIONALLY: the boot chain sends these in this order and no other, and anything inserted in the
+// middle shifts every read after it. This is the one place this program waits for a message, and nothing is running yet.
+fn receive_boot(bootstrap: u64) -> Boot {
 	let mut buf: [u8; 256] = [0u8; 256];
-	// The development agent's end of the registry resolution channel, held here until the agent
-	// exists. ProcessService takes the other end at its bootstrap and the agent takes this one much
-	// later, so neither depends on the order the other comes up in.
-	//
-	// FILLED IN BY THE BOOTSTRAP THAT HANDS PROCESSSERVICE ITS END, and not made here. This used to
-	// be a pair created before any service started - and the plan-based bootstrap made a SECOND pair
-	// for ProcessService's `REGISTRY` role, overwriting this variable with the new pair's far end
-	// while the agent was still being sent the old pair's near end. The agent then announced itself
-	// into a channel nobody held, ProcessService never armed, and EVERY LAUNCH SILENTLY SKIPPED THE
-	// REGISTRY: a published generation was accepted, listed, reported hot-publishable, and never
-	// loaded. Zero when ProcessService did not start, which leaves resolution reading the volume.
-	let mut registry_far: u64 = 0;
-
-	// 1. receive the init package shared buffer and map it. Keep the handle so we
-	//    can share the package with DeviceManager (which spawns drivers from it).
-	let (pkg_handle, archive): (u64, &[u8]) = unsafe { recv_package(bootstrap, &mut buf) }.unwrap_or_else(|| exit());
-	let pkg_len: usize = archive.len();
-	let package: Package = Package::parse(archive).unwrap_or_else(|| exit());
-
-	// 1b. receive (and release) the legacy ramdisk volume buffer. StorageService now
-	//     reads its volume from the virtio-blk disk over the block service channel
-	//     routed up from DeviceManager, so the embedded ramdisk is no longer used in
-	//     the boot path; we drop the capability rather than delegate it. (The kernel's
-	//     direct StorageService test still drives the older RAMDISK bootstrap mode.)
-	// A LIVE medium sends `LIVEVOL` instead: a whole LiberFS image the running system copies into
-	// memory, because the medium it booted from is read-only. That one is KEPT and handed to the
-	// storage service; the legacy archive is still dropped, since the volume comes off the disk.
+	// The init package's shared buffer. The handle is kept: DeviceManager and ProcessService launch from it too.
+	let (package_handle, archive): (u64, &'static [u8]) = unsafe { recv_package(bootstrap, &mut buf) }.unwrap_or_else(|_| exit());
+	let package: Package<'static> = Package::parse(archive).unwrap_or_else(|| exit());
+	// A LIVE medium sends `LIVEVOL`: a whole LiberFS image the running system copies into memory, because the medium it
+	// booted from is read-only. An installed one sends the legacy archive, which is dropped, since the volume comes off
+	// the disk.
 	let live_volume: u64 = match recv_blocking(bootstrap, &mut buf) {
 		Received::Message { len, handle } if handle != 0 && len >= 7 && &buf[..7] == b"LIVEVOL" => handle,
 		Received::Message { len, handle } if handle != 0 && len >= 7 && &buf[..7] == b"RAMDISK" => {
@@ -673,48 +498,24 @@ pub extern "C" fn __user_main(bootstrap: u64) -> ! {
 		}
 		_ => exit(),
 	};
-
-	// 1b2. receive the power capability - a root-Domain handle carrying MANAGE, relayed down
-	//     from the kernel. `SYS_SYSTEM_POWER` checks it, so this is what makes the graceful
-	//     `!poweroff` / `!reboot` path work; a duplicate goes to DeviceManager for the
-	//     keyboard driver's Power key, which must keep working when this supervisor does not.
 	let power: u64 = match recv_blocking(bootstrap, &mut buf) {
-		// A CLIENT OF SYSTEMPOWER, NOT THE ROOT DOMAIN. This supervisor used to hold a capability
-		// that could kill the whole system, for no reason other than being on the path between the
-		// kernel and the keyboard driver. What it holds now can ask for a reboot and nothing else.
 		Received::Message { len, handle } if len == 8 && &buf[..8] == b"SYSPOWER" && handle != 0 => handle,
 		_ => exit(),
 	};
-	SYSTEM_POWER.store(power, core::sync::atomic::Ordering::Relaxed);
-
-	// 1c. receive the boot mode flag ("MODE" + one byte, relayed down the chain from
-	//     the kernel). The bring-up self-tests - the stop-path exercise and the canary
-	//     crash / hang drills - run only in a test boot (1); a production boot (0)
-	//     never deliberately faults a process or stops a service.
+	// "MODE" + one byte, relayed down the chain from the kernel: a production boot (0) never deliberately faults a process
+	// or stops a service.
 	let selftest: bool = match recv_blocking(bootstrap, &mut buf) {
 		Received::Message { len, .. } if len == 5 && &buf[..4] == b"MODE" => buf[4] == 1,
 		_ => exit(),
 	};
-	SELFTEST.store(selftest, core::sync::atomic::Ordering::Relaxed);
-
-	// 1d. receive the three console/display capabilities, in the kernel's order:
-	//     DisplayController, ConsoleInputSource, ConsoleSink. This supervisor holds none of
-	//     them for itself; each goes to the one component that should have it - the display to
-	//     DisplayService, the sink to ConsoleService, the input source to DeviceManager for the
-	//     keyboard drivers.
+	// The three console and display capabilities, in the kernel's order, and the device authority appended after them. This
+	// supervisor holds none of them for itself.
 	//
-	//     LAST in the sequence, because the bootstrap is read positionally and anything
-	//     inserted in the middle shifts every read after it.
-	// FOUR now: the device authority joined them, appended after the three so every reader that
-	// counted three still finds the same three in the same places. A boot that hands over fewer
-	// leaves the missing ones zero, which each holder already treats as "not granted".
-	//
-	// A BLOCKING RECEIVE, like every other read of this sequence. It was `recv_message_caps`, which
-	// answers at once when the queue is empty - and SystemManager sends this message after MODE, with
-	// nothing ordering its send before this read. When the read won, this message stayed queued and
-	// every read below took the one before its own: no display, no console, no device or firmware
-	// privilege and no boot window, a boot with no shell, and nothing in the log said why.
-	let (display_ctl, console_input, console_sink, device_manager): (u64, u64, u64, u64) = match recv_caps_blocking(bootstrap, &mut buf) {
+	// A BLOCKING RECEIVE, like every other read of this sequence. It was `recv_message_caps`, which answers at once when
+	// the queue is empty - and SystemManager sends this message after MODE, with nothing ordering its send before this
+	// read. When the read won, this message stayed queued and every read below took the one before its own: no display, no
+	// console, no device or firmware privilege and no boot window, a boot with no shell, and nothing in the log said why.
+	let (display, console_input, console_sink, devices): (u64, u64, u64, u64) = match recv_caps_blocking(bootstrap, &mut buf) {
 		ReceivedCaps::Message { len, handles } if len >= 11 && &buf[..11] == b"CONSOLECAPS" => match *handles.as_slice() {
 			[display, input, sink, device] => (display, input, sink, device),
 			[display, input, sink] => (display, input, sink, 0),
@@ -722,1044 +523,562 @@ pub extern "C" fn __user_main(bootstrap: u64) -> ! {
 		},
 		_ => (0, 0, 0, 0),
 	};
-
-	// 1e. the boot window, in monotonic ticks: when THIS boot's window closes, and how long it was.
-	//
-	//     THIS SUPERVISOR IS WHERE THE LENGTH LIVES, and that is the whole reason it is read here
-	//     rather than passed straight through. An absolute deadline expires. A driver that crashes
-	//     an hour into the system's life still needs a budget to be rebound with, and deriving one
-	//     from a boot that finished long ago gives it a negative number - a recovery that fails on
-	//     arithmetic rather than on anything about the device. DeviceManager cannot keep the length
-	//     itself either: it is the process being restarted, so whatever it held died with it.
-	//
-	//     So: the length is kept here for the life of the system and handed to every DeviceManager
-	//     this supervisor starts, and the deadline goes with it only for the first one - that is
-	//     the bind that really does compete with the boot.
-	let (boot_deadline, boot_window): (u64, u64) = match recv_blocking(bootstrap, &mut buf) {
-		Received::Message { len, .. } if len >= 7 + 16 && &buf[..7] == b"BOOTWIN" => (u64::from_le_bytes(buf[7..15].try_into().unwrap_or([0; 8])), u64::from_le_bytes(buf[15..23].try_into().unwrap_or([0; 8]))),
-		_ => (0, 0),
+	// `count` words behind `tag`, or none of them.
+	let mut words = |tag: &[u8]| -> [u64; 3] {
+		let mut out = [0u64; 3];
+		if let Received::Message { len, .. } = recv_blocking(bootstrap, &mut buf)
+			&& let Some(body) = buf[..len].strip_prefix(tag)
+		{
+			for (word, bytes) in out.iter_mut().zip(body.chunks_exact(8)) {
+				*word = u64::from_le_bytes(bytes.try_into().unwrap_or([0; 8]));
+			}
+		}
+		out
 	};
-	BOOT_DEADLINE.store(boot_deadline, core::sync::atomic::Ordering::Relaxed);
-	BOOT_WINDOW.store(boot_window, core::sync::atomic::Ordering::Relaxed);
-
-	// 1f. which volume the loader chose. Kept for the life of this supervisor and handed to
-	//     StorageService, which is the process that mounts one - and the only one that should,
-	//     because matching a `Block(uuid)` means reading a LiberFS superblock and keeping a
-	//     filesystem out of the process that hands out device authority is worth one hand-off.
-	if let Received::Message { len, .. } = recv_blocking(bootstrap, &mut buf)
-		&& len >= 7 + 24
-		&& &buf[..7] == b"ROOTSEL"
-	{
-		let word = |at: usize| -> u64 { u64::from_le_bytes(buf[at..at + 8].try_into().unwrap_or([0; 8])) };
-		ROOT_HEAD.store(word(7), core::sync::atomic::Ordering::Relaxed);
-		ROOT_UUID_LOW.store(word(15), core::sync::atomic::Ordering::Relaxed);
-		ROOT_UUID_HIGH.store(word(23), core::sync::atomic::Ordering::Relaxed);
-	}
-
-	// 1g. the firmware interpreter's privilege, KEPT for the life of this supervisor: the ACPI service is given a
-	//     duplicate of it at every start - the first and every relaunch - by `supervisor_role`.
-	if let Received::Message { len, handle } = recv_blocking(bootstrap, &mut buf)
-		&& len >= 8
-		&& &buf[..8] == b"FIRMWARE"
-	{
-		FIRMWARE.store(handle, core::sync::atomic::Ordering::Relaxed);
-	}
-	// 1h. and the clock source's, kept the same way for DeviceManager.
-	if let Received::Message { len, handle } = recv_blocking(bootstrap, &mut buf)
-		&& len >= 8
-		&& &buf[..8] == b"CLOCKSRC"
-	{
-		CLOCK_SOURCE.store(handle, core::sync::atomic::Ordering::Relaxed);
-	}
-	// 1i. and hibernation's, kept the same way for the image component, which is given a duplicate at every start.
-	if let Received::Message { len, handle } = recv_blocking(bootstrap, &mut buf)
-		&& len >= 9
-		&& &buf[..9] == b"HIBERNATE"
-	{
-		HIBERNATION.store(handle, core::sync::atomic::Ordering::Relaxed);
-	}
-	// 1j. and processor power's two, kept the same way: ProcessorPowerService's, and the idle-latency bound's.
-	if let Received::Message { len, handle } = recv_blocking(bootstrap, &mut buf)
-		&& len >= 9
-		&& &buf[..9] == b"PROCPOWER"
-	{
-		PROCESSOR_POWER.store(handle, core::sync::atomic::Ordering::Relaxed);
-	}
-	if let Received::Message { len, handle } = recv_blocking(bootstrap, &mut buf)
-		&& len >= 11
-		&& &buf[..11] == b"IDLELATENCY"
-	{
-		IDLE_LATENCY.store(handle, core::sync::atomic::Ordering::Relaxed);
-	}
-
-	// 2. bring the services up in dependency order. Each pass starts every pending
-	//    service whose dependencies are all Running; repeat until a pass makes no
-	//    progress (everything started, or what is left is blocked on a failed or
-	//    missing dependency). StorageService's service-channel client end is kept
-	//    alive in `storage_client` so the service stays standing after it reports in.
-	let mut state: [State; N] = [State::Absent; N];
-	// WHAT THE SUPERVISOR WANTS, beside what it sees. Every managed service is wanted running until
-	// somebody says otherwise; `stop` is the only thing that says otherwise. Without this a service
-	// deliberately stopped and one that never came up are the same observation.
-	let mut desired: [Desired; N] = [Desired::Running; N];
-	// The lifecycle record: which boot, which instance, in what order, and why.
-	let mut lifecycle = LifecycleLog::new();
-	// The client ends kept from every serve root, so a service the plan wires can be a client of a
-	// provider a hand-written branch still wires. One table for the whole bring-up, because a role
-	// resolves against what was kept BEFORE it, which is what the start order already guarantees.
-	let mut kept = Kept::new();
-	let mut channels: [u64; N] = [0u64; N];
-	// The spawned Process handle of each component, kept so SystemGraphService can be
-	// handed a read-only duplicate of every component it observes (the live data source
-	// for that component's graph node).
-	let mut procs: [u64; N] = [0u64; N];
-	// The reason each service that failed to bootstrap gave for going down - the failing
-	// step and error it reported over its bootstrap channel before exiting (or a note that
-	// it closed without reporting). Empty for a service that came up. Surfaced in the log
-	// and the supervisor status view, so a failure is explained rather than silent.
-	let mut failure_reason: [String; N] = core::array::from_fn(|_| String::new());
-	let mut storage_client: u64 = 0;
-	let mut storage_admin: u64 = 0;
-	let mut block_client: u64 = 0;
-	let mut media_client: u64 = 0;
-	let mut iso_client: u64 = 0;
-	let mut udf_client: u64 = 0;
-	let mut ram_client: u64 = 0;
-	let mut tmp_client: u64 = 0;
-	// The USB stick's block channel, handed up by the xhci driver in DeviceManager's
-	// phase 2 (0 when no mass-storage device is attached), and the usb StorageService
-	// instance's client end minted when that instance bootstraps.
-	let mut usb_online = false;
-	// ONE PROBE CONNECTION PER BLOCK PROVIDER, from DeviceManager - see `mint_connection`.
-	//
-	// SIZED BY THE REGISTRY'S OWN BOUND, NOT BY A NUMBER OF DISKS (2026-09-03). This was four,
-	// matching the four volumes this supervisor declares - but the two are different questions: the
-	// volumes are what the manifest names, and the probes are how many block providers the machine
-	// HAS. A fifth had its probe closed here, and the instance that matches the loader's root uuid
-	// can only match it on a disk it was given a connection to, so the paired volume at a later bus
-	// address was unreachable again - the exact defect the probe hand-off exists to remove.
-	let mut probe_blocks: Vec<u64> = Vec::new();
-	let mut role_blocks: Vec<u64> = Vec::new();
-	// M2'S FORMAT TABLE, one byte per block provider in the order the hand-off used. Filled from the
-	// system StorageService instance's own report - it is the only component that may read a
-	// filesystem - and read by the three volume roles below instead of their bus positions.
-	let mut block_formats: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
-	// WHETHER A SOUND DRIVER IS BOUND, said by DeviceManager rather than inferred from a handle this
-	// supervisor no longer holds. See the driver status view below.
-	let mut snd_online: bool = false;
-	let mut usb_client: u64 = 0;
-	// The xHCI driver's USB bus query channel (the typed `usb` inventory), handed up
-	// with the phase-2 driver channels and granted to the `lsusb` command through
-	// PermissionManager.
-
-	// WHETHER THIS MACHINE HAS A NETWORK DRIVER BOUND, not a channel to it - see the `NET` tag in
-	// `drive_runtime_drivers`, and `gpu_online` and `snd_online` beside it for the same shape.
-	let mut net_online: bool = false;
-	let mut net_client: u64 = 0;
-	// WHETHER THIS MACHINE HAS A DISPLAY DRIVER BOUND, not a channel to it. DisplayService reaches
-	// its device through the provider catalogue now, so nothing here routes one - see the `GPU` tag
-	// in `drive_runtime_drivers`, and `snd_online` beside it for the same shape.
-	let mut gpu_online: bool = false;
-	let mut display_client: u64 = 0;
-	let mut display_admin: u64 = 0;
-	let mut display_stats: u64 = 0;
-	// WHETHER THIS MACHINE HAS POINTING DEVICES BOUND, not channels to them - see the `INPUT` and
-	// `INPUT2` tags in `drive_runtime_drivers`.
-	let mut input_online: bool = false;
-	let mut usb_pointer_online: bool = false;
-	let mut raw_keys: u64 = 0;
-	let mut input_client: u64 = 0;
-	let mut input_admin: u64 = 0;
-	let mut input_focus: u64 = 0;
-	let mut input_kill: u64 = 0;
-	// The xhci driver's pointer-event channel (a USB pointing device), folded by
-	// InputService alongside the virtio pointer's raw channel.
-	// The console end of the InputService -> ConsoleService pointer-forward channel,
-	// minted when InputService bootstraps and handed to ConsoleService when it bootstraps
-	// (InputService is a declared dependency of ConsoleService, so it starts first).
-	let mut pointer_console: u64 = 0;
-	let mut audio_client: u64 = 0;
-	let mut audio_admin: u64 = 0;
-	let mut time_client: u64 = 0;
-	let mut console_client: u64 = 0;
-	let mut console_control: u64 = 0;
-	let mut log_client: u64 = 0;
-	let mut device_client: u64 = 0;
-	let mut process_client: u64 = 0;
-	let mut config_client: u64 = 0;
-	let mut graph_client: u64 = 0;
-	// The PermissionManager service-channel client end, kept after PermissionManager
-	// bootstraps and later handed to the shell for its `perm` command.
-	let mut perm_client: u64 = 0;
-	// The ResourceManager service-channel client end, kept after ResourceManager
-	// bootstraps and later handed to the shell for its `usage` command.
-	let mut res_client: u64 = 0;
-	// The SessionService service-channel client end (the session factory), kept after
-	// SessionService bootstraps and handed to ConsoleService (so it can mint a session
-	// per VT it spawns); the shell's VT 1 session is minted from it into `session1`.
-	let mut session_client: u64 = 0;
-	// VT 1's session channel, minted once from the session factory and reused across
-	// every restart of the VT 1 shell: the supervisor holds it, so the session - and thus
-	// the cwd - survives a shell crash / restart. A fresh duplicate is handed to each
-	// shell the supervisor (re)starts.
-	let mut session1: u64 = 0;
-	// The admin channel the shell drives `stop <service>` over (the supervisor keeps the
-	// server end), and the channel SystemGraphService queries the `supervisor` interface
-	// on (the supervisor serves it). Both are minted when the shell and SystemGraphService
-	// bootstrap, and stood on in the supervise loop.
-	// THE DEVICEMANAGER SUBTREE, owned here. DeviceManager launches every driver into a child
-	// Domain of its own, so killing this one takes the drivers with it - which is what has to happen
-	// before a replacement manager binds anything, or the old drivers would still hold claims the
-	// new one is about to hand out.
-	let mut device_manager_domain: u64 = 0;
-	// The server end of DeviceManager's operator endpoint. This supervisor holds it so
-	// PermissionManager can mint the operator's connection from it - and from nowhere else.
-	//
-	// NOT A SERVER THIS PROGRAM SERVES: it is DeviceManager's endpoint, and this end is held only to
-	// be handed on. What that buys is the authority property the milestone is about - one path to
-	// the four verbs, and PermissionManager is on it.
-	let mut policy_admin_server: u64 = 0;
-	let mut admin_server: u64 = 0;
-	// A second admin channel: the one PermissionManager grants to the sandboxed `stop`
-	// command (the supervisor capability), so `stop` run as its own ELF reaches the
-	// supervisor's teardown path. The supervisor keeps this server end too and stands on
-	// it alongside the shell's in the supervise loop; minted when PermissionManager
-	// bootstraps.
-	let mut admin_server2: u64 = 0;
-	let mut stats_server: u64 = 0;
-	// A second supervisor-status channel: the one PermissionManager grants to the sandboxed
-	// `lssvc` command (the services capability), so `lssvc` run as its own ELF queries the
-	// supervisor's typed status view. The supervisor keeps this server end and stands on it
-	// alongside SystemGraphService's in the supervise loop; minted when PermissionManager
-	// bootstraps.
-	let mut stats_server2: u64 = 0;
-	// The supervisor's OWN ProcessService connection - the broker launches transparent-
-	// restart replacements through it. Minted right when ProcessService comes up, BEFORE
-	// the root is transferred to the shell at its bootstrap (a transferred handle is gone
-	// from our table, so a late mint would find nothing to mint from).
-	let mut broker_process: u64 = 0;
-	// The supervisor's private StorageService admin endpoint. A restarted ConfigService
-	// receives a new client confined to its own persistence directory through this endpoint.
-	let mut broker_storage_admin: u64 = 0;
-	// A drill-only PermissionManager connection (test boots drive the `run` op through it
-	// to prove a governed tool's grant survives a service restart), minted like the
-	// process connection above, before the root transfers to the shell.
-	let mut drill_perm: u64 = 0;
-	// UNTIL THE IMAGE COMPONENT'S VERDICT only what it needs starts - see `restore`.
-	let before_verdict: [bool; N] = restore::before_verdict();
-	let mut verdict_owed: bool = index_of(b"hibernation_service").is_some();
-	loop {
-		let mut progress: bool = false;
-		let mut cursor: usize = 0;
-		while let Some(i) = service_logic::service_lifecycle::next_startable(cursor, N, |i| state[i] == State::Absent && (!verdict_owed || before_verdict[i]), |i| MANIFEST[i].deps, |dep| index_of(dep).is_some_and(|idx| state[idx] == State::Ready)) {
-			cursor = i + 1;
-			let mut proc_handle: u64 = 0;
-			let (started, why): (State, Reason) = start_service(&package, &mut kept, MANIFEST[i].name, MANIFEST[i].program, MANIFEST[i].pinned, &mut device_manager_domain, &mut probe_blocks, &mut role_blocks, &mut block_formats, policy_admin_server, power, display_ctl, console_input, console_sink, device_manager, live_volume, bootstrap, pkg_handle, pkg_len, &mut registry_far, &mut block_client, &mut media_client, &mut iso_client, &mut udf_client, &mut ram_client, &mut tmp_client, &mut usb_client, &mut net_client, &mut display_client, &mut display_admin, &mut display_stats, &mut audio_client, &mut audio_admin, &mut time_client, &mut console_client, &mut console_control, &mut storage_client, &mut storage_admin, &mut log_client, &mut device_client, &mut process_client, &mut config_client, &mut raw_keys, &mut input_client, &mut input_admin, &mut input_focus, &mut input_kill, &mut pointer_console, &mut graph_client, &mut perm_client, &mut res_client, &mut session_client, &mut session1, &mut admin_server, &mut admin_server2, &mut stats_server, &mut stats_server2, &procs, &state, &mut proc_handle, &mut channels[i], &mut failure_reason[i], &mut buf);
-			// ABSENT -> STARTING -> READY OR FAILED. The middle state is brief here because
-			// bring-up waits for the report, but it is the honest name for the window between
-			// a process existing and a service answering, and it is what a later non-blocking
-			// bring-up would sit in.
-			//
-			// THE EPOCH OF THE INSTANCE THESE RECORDS ARE ABOUT, which is the one just started
-			// and not the one in `procs[i]`. That slot still holds the PREVIOUS instance here -
-			// zero on a first start - so both records carried epoch 0 and the identity M2 added
-			// to tell instances apart was absent from the first two entries of every service's
-			// history.
-			let epoch: u64 = unsafe { epoch_of(proc_handle) };
-			lifecycle.record(i, state[i], State::Starting, epoch, Reason::Started);
-			state[i] = State::Starting;
-			lifecycle.record(i, State::Starting, started, epoch, why);
-			state[i] = started;
-			procs[i] = proc_handle;
-			progress = true;
-			// THE OPERATOR ENDPOINT IS MINTED THE MOMENT DEVICEMANAGER CAN ANSWER, which is
-			// here and not after the bring-up loop: PermissionManager starts near the END of
-			// that loop and is the only thing allowed to hand this connection on, so an endpoint
-			// created afterwards would have nobody to give it to.
-			if MANIFEST[i].name == b"device_manager" && started == State::Ready && policy_admin_server == 0 {
-				match channel() {
-					Some((server, client)) => {
-						if send_blocking(channels[i], b"POLICY", client) {
-							policy_admin_server = server;
-						} else {
-							close(server);
-						}
-					}
-					None => print(b"ServiceManager: no channel for the device policy endpoint; the operator verbs are unreachable this boot\n"),
-				}
-			}
-			// A SERVICE THAT DID NOT START SAYS SO, on the console, by name.
-			//
-			// It was silent: the boot printed every service that came up and nothing at all
-			// for one that did not, so a failed PermissionManager showed as a gap between two
-			// lines nobody counts - and the first visible symptom was the shell never
-			// appearing, four services later. The journal had the event; the console, which is
-			// what a person is watching while a machine boots, did not.
-			if started == State::Failed {
-				print(b"ServiceManager: ");
-				print(MANIFEST[i].name);
-				print(b": FAILED to start\n");
-				if !failure_reason[i].is_empty() {
-					print(b"ServiceManager: ");
-					print(MANIFEST[i].name);
-					print(b": ");
-					print(failure_reason[i].as_bytes());
-					print(b"\n");
-				}
-			}
-			if MANIFEST[i].name == b"process_service" && started == State::Ready {
-				broker_process = service_connect(process_client).unwrap_or(0);
-			}
-			// THE IMAGE COMPONENT'S VERDICT, waited for before anything else starts.
-			if MANIFEST[i].name == b"hibernation_service" {
-				if started == State::Ready {
-					restore::await_verdict(&channels, &state, power, &mut buf);
-				}
-				verdict_owed = false;
-			}
-			if MANIFEST[i].name == b"storage_service" && started == State::Ready {
-				broker_storage_admin = storage_admin;
-			}
-			if MANIFEST[i].name == b"permission_manager" && started == State::Ready && selftest {
-				drill_perm = service_connect(perm_client).unwrap_or(0);
-			}
-			// The development agent launches through PermissionManager like anything else,
-			// so it needs a client of it - and cannot have been given one when it started,
-			// because it starts with the drivers and PermissionManager comes up later. It
-			// is delivered here on DeviceManager's control channel, the same late hand-off
-			// LogService's journal uses below, and DeviceManager passes it on to the agent.
-			// Ignored entirely by a boot that has no agent.
-			if MANIFEST[i].name == b"permission_manager" && started == State::Ready {
-				if let Some(dm) = index_of(b"device_manager") {
-					let launcher: u64 = service_connect(perm_client).unwrap_or(0);
-					if launcher != 0 {
-						send_blocking(channels[dm], b"DEVPERM", launcher);
-					}
-					// The other end of the pair ProcessService already holds. Sending it now
-					// connects the two without either having had to wait for the other.
-					if registry_far != 0 {
-						send_blocking(channels[dm], b"DEVREG", registry_far);
-						registry_far = 0;
-					}
-				}
-			}
-			// THE ACPI SERVICE'S ADMIN ROOT, a connection of it for DeviceManager - which started long before this service
-			// and so holds no role on it: the same late hand-off `DEVPERM` takes. Again at every relaunch.
-			if MANIFEST[i].name == b"acpi_service" && started == State::Ready {
-				hand_acpi_admin(&kept, &channels);
-			}
-			// Once the system StorageService is up, drive DeviceManager's phase
-			// 2 - it now loads the non-bootstrap drivers from the volume, which is only
-			// mountable now. This runs before the driver-consuming services (which depend
-			// on process_service, so come up later), so their driver channels are ready.
-			if MANIFEST[i].name == b"storage_service" && started == State::Ready {
-				if let Some(dm) = index_of(b"device_manager") {
-					drive_runtime_drivers(channels[dm], storage_client, &mut net_online, &mut gpu_online, &mut snd_online, &mut input_online, &mut usb_online, &mut usb_pointer_online, &mut raw_keys, &mut buf);
-				}
-				// LogService starts before StorageService, so its volume client (the
-				// on-disk journal) is delivered late, like its config client: minted
-				// from the freshly mounted system volume and sent on LogService's
-				// control channel.
-				// AND OWED, NOT SENT, WHERE AN IMAGE COMPONENT RUNS: until its verdict on an image found at mount, the system
-				// volume's writes are held, and a journal flush that waited on them would stall LogService - see `restore`.
-				if let Some(lg) = index_of(b"log_service") {
-					let journal: u64 = open_storage_directory(storage_admin, "vol://system/log");
-					if journal != 0 && index_of(b"hibernation_service").is_some() {
-						restore::JOURNAL_OWED.store(journal, core::sync::atomic::Ordering::Release);
-					} else if journal != 0 {
-						send_blocking(channels[lg], b"STORAGE", journal);
-					}
-				}
-			}
+	// When this boot's window closes, and how long it was, in monotonic ticks.
+	let [deadline, window, _] = words(b"BOOTWIN");
+	BOOT_WINDOW.store(window, Ordering::Relaxed);
+	let root = words(b"ROOTSEL");
+	let mut privilege = |tag: &[u8]| -> u64 {
+		match recv_blocking(bootstrap, &mut buf) {
+			Received::Message { len, handle } if buf[..len].starts_with(tag) => handle,
+			_ => 0,
 		}
-		if !progress {
-			// AN IMAGE COMPONENT THAT CANNOT START - a dependency failed - gives no verdict: the rest starts without it.
-			if verdict_owed {
-				verdict_owed = false;
-				continue;
-			}
-			break;
-		}
-	}
-
-	// THE JOURNAL OWED TO AN IMAGE COMPONENT THAT DID NOT START: nothing will give the verdict, so nothing is waited for.
-	if index_of(b"hibernation_service").is_none_or(|index| state[index] != State::Ready) {
-		restore::release_journal(&channels);
-	}
-
-	// WHAT NEVER STARTED, AND WHY. The loop above stops when no service can make progress, and a
-	// service still Pending at that point is one whose dependency never came up - it is not
-	// failed, it was never attempted, and until now that was completely silent.
-	//
-	// The pair matters more than either line alone: a boot that ends without a shell shows one
-	// service that FAILED and four that were WAITING FOR IT, which points at the first rather than
-	// leaving an operator to guess which of the five is the cause.
-	{
-		let mut i: usize = 0;
-		while i < N {
-			if state[i] == State::Absent {
-				print(b"ServiceManager: ");
-				print(MANIFEST[i].name);
-				print(b": never started - waiting for");
-				for dependency in MANIFEST[i].deps {
-					if let Some(idx) = index_of(dependency) {
-						if state[idx] != State::Ready {
-							print(b" ");
-							print(dependency);
-						}
-					}
-				}
-				print(b"\n");
-			}
-			i += 1;
-		}
-	}
-
-	// The drivers' online facts, snapshotted after bring-up: a non-zero client channel means the
-	// driver came up and handed its channel over (DeviceManager launched it and it reported in).
-	// Folded into the supervisor's status view, so `lssvc` lists the drivers alongside the managed
-	// services - drivers are services too.
-	//
-	// THE LIST COMES FROM THE MANIFEST, not from a literal here. It was a
-	// `[(&'static [u8], bool); 6]` written in Rust, with an arity to edit when a driver was added -
-	// and it was already wrong: `virtio_console` and `dev_channel` are drivers in the image and were
-	// missing from it, which nothing could detect because the list and the image had no common
-	// source. `DRIVER_NAMES` is generated from the same manifest rows DeviceManager binds from, so
-	// a driver cannot be in the image and absent from the status view.
-	//
-	// The online FACT is still per-driver, and honestly so: each is a different channel handed over
-	// by a different service, which is the provider-routing item and not this one. A driver whose
-	// fact nothing here knows reads as offline rather than being silently dropped from the list.
-	//
-	// AUDIO IS THE ONE THAT IS NOT A CHANNEL ANY MORE (2026-08-31). AudioService subscribes to the
-	// provider catalogue for its device, so this supervisor is handed no sound-driver channel and
-	// there is no handle here to test. DeviceManager says the fact instead - one byte behind the
-	// `SND` tag it already sends in the same positional hand-off.
-	//
-	// NOT AN RPC. Asking DeviceManager for its binding snapshot here would answer all six from the
-	// one program that decides them, which is the better shape - and it DEADLOCKS: this runs on the
-	// boot path, the call blocks until DeviceManager answers, and DeviceManager can be inside a
-	// `send_blocking` to this supervisor at the same moment. Measured: the boot stopped at exactly
-	// this line. A fact that travels with a message already being sent costs nothing and cannot wait
-	// on anybody.
-	let driver_state: Vec<(&'static [u8], bool)> = DRIVER_NAMES
-		.iter()
-		.map(|name| {
-			let online = match *name {
-				// The offered handles have moved to their volume roles; retained catalogue
-				// positions still record that the boot block providers came online.
-				b"driver.virtio_blk" => block_client != 0 || !role_blocks.is_empty(),
-				b"driver.virtio_net" => net_online,
-				b"driver.virtio_gpu" => gpu_online,
-				b"driver.virtio_snd" => snd_online,
-				b"driver.virtio_input" => input_online,
-				b"driver.xhci" => usb_online,
-				_ => false,
-			};
-			(*name, online)
-		})
-		.collect();
-
-	// 3. in a test boot, exercise the stop path on a leaf service. DeviceManager is the
-	//    safe choice: nothing depends on it, so stopping it does not tear down the running
-	//    system (stopping log_service, storage_service, or the interactive shell would).
-	//    This proves the supervisor can stop a service and track the transition, and
-	//    the transition is recorded in the journal like the startup events. A production
-	//    boot skips the exercise and leaves DeviceManager running.
-	let mut sup: [Supervised; N] = [Supervised::new(); N];
-	// Fold any bring-up failure into the supervisor's status: a service that reported a
-	// bootstrap failure (or closed without reporting) is Failed with its reason already in
-	// `failure_reason`, so `lssvc` and the System Graph show why rather than a bare "failed".
-	for idx in 0..N {
-		if state[idx] == State::Failed {
-			sup[idx].failure = Failure::Bootstrap;
-		}
-	}
-
-	if selftest {
-		let valid = provider_checks::routed_volumes(storage_client, media_client, iso_client, udf_client, usb_client);
-		send_blocking(bootstrap, if valid { b"ServiceManager: routed volumes read correctly" } else { b"ServiceManager: routed volume read FAILED" }, 0);
-	}
-
-	// 3. bring up the managed canary and, in a test boot, exercise the restart policy
-	//    and the watchdog on it. The supervisor owns the canary outright (it is not in
-	//    the manifest), so it can crash it, hang it, and restart it without disturbing
-	//    the running system - proving the unattended-recovery machinery an edge node
-	//    depends on. A crash is detected by the control channel peer-closing and
-	//    recovered by a policy restart with back-off; a hang is caught by a missed
-	//    heartbeat and recovered by a kill + restart. Each transition is reported up
-	//    the boot chain and journaled. A production boot spawns and supervises the
-	//    canary but never deliberately faults it.
-	let (park, _park_peer): (u64, u64) = match channel() {
-		Some(pair) => pair,
-		None => (0, 0),
 	};
-	// The supervision knobs, read from the freshly-serving config tree (the canary
-	// below and the standing supervisor both run under them).
-	let policy: Policy = read_policy(config_client);
-	let mut canary_proc: u64 = 0;
-	let mut canary_ctrl: u64 = 0;
-	let mut canary_sup: Supervised = Supervised::new();
-	{
-		let (proc, ctrl): (u64, u64) = spawn_canary(&package, &mut buf);
-		if proc != 0 {
-			canary_proc = proc;
-			canary_ctrl = ctrl;
-			send_blocking(bootstrap, b"WatchdogProbe: online", 0);
-			emit_event(log_client, b"watchdog_probe", b"online");
-			if selftest {
-				// prove the heartbeat path on a healthy canary: it answers the probe in time.
-				let _alive: bool = heartbeat(canary_ctrl, clock() + policy.watchdog_ticks);
-				// crash -> restart: command a real fault, observe the peer-close, restart per policy.
-				send_blocking(canary_ctrl, b"CRASH", 0);
-				if restart_canary(&package, &mut canary_proc, &mut canary_ctrl, &mut canary_sup, Failure::Crashed, policy.restart_budget, park, &mut buf) {
-					send_blocking(bootstrap, b"WatchdogProbe: restarted", 0);
-					emit_event(log_client, b"watchdog_probe", b"restarted");
-				}
-				// hang -> watchdog -> restart: command a hang, miss the heartbeat, kill the hung
-				// process, then restart per policy.
-				send_blocking(canary_ctrl, b"HANG", 0);
-				if !heartbeat(canary_ctrl, clock() + policy.watchdog_ticks) {
-					canary_sup.watchdog_trips += 1;
-					signal(canary_proc, SIG_KILL);
-					if restart_canary(&package, &mut canary_proc, &mut canary_ctrl, &mut canary_sup, Failure::Hung, policy.restart_budget, park, &mut buf) {
-						send_blocking(bootstrap, b"WatchdogProbe: recovered", 0);
-						emit_event(log_client, b"watchdog_probe", b"recovered");
-					}
-				}
-			}
-		}
-	}
-
-	// 3b. the transparent-restart drill (a test boot only): kill a REAL standing service
-	//     other components hold channels to - ConfigService - restart it per policy, and
-	//     prove a live client survives: the canary re-resolves CONFIG through the broker
-	//     (its bootstrap channel), round-trips a typed get against the restarted
-	//     instance, and proves an un-granted name is denied. This runs BEFORE the
-	//     DeviceManager stop drill below, because the replacement is launched from the
-	//     system volume, which stopping DeviceManager makes unavailable. The broker
-	//     stands for the life of the system (the supervise loop serves resolves and
-	//     restarts config on a runtime crash the same way).
-	let mut broker: Broker = Broker { config: config_client, device: device_client, device_manager: kept.end_of(b"device_manager", b"SERVE"), display_stats, graph: graph_client, process: broker_process, storage_admin: broker_storage_admin, lifecycle, kept };
-	if selftest && canary_ctrl != 0 {
-		if let Some(cfg) = index_of(b"config_service") {
-			if state[cfg] == State::Ready && procs[cfg] != 0 {
-				unsafe {
-					// The epoch of the instance about to be killed, so the replacement can be
-					// shown to be a DIFFERENT instance rather than assumed to be one.
-					let before: u64 = epoch_of(procs[cfg]);
-					// A real crash: kill the live instance out from under its clients.
-					signal(procs[cfg], SIG_KILL);
-					if restart_service(&mut broker, cfg, &mut state, &mut channels, &mut procs, &mut sup, &mut stats_server, policy.restart_budget, park, &mut device_manager_domain, &mut buf) {
-						send_blocking(bootstrap, b"ConfigService: restarted", 0);
-						// REPORTED ONLY IF IT IS TRUE. The epoch is the process koid and the kernel
-						// never reuses one, so a replacement that shared its predecessor's epoch
-						// would mean the restart had not produced a new process at all - and an
-						// endpoint held from before would be indistinguishable from a live one.
-						// This message is the assertion, not a description of it.
-						let after: u64 = epoch_of(procs[cfg]);
-						if before != 0 && after != 0 && before != after {
-							send_blocking(bootstrap, b"ConfigService: new epoch", 0);
-						}
-						emit_event(log_client, b"config_service", b"restarted");
-						// The client-survives proof: the canary resolves and queries the
-						// restarted instance, and its STORAGE resolve is denied.
-						let vlen: usize = drive_check(canary_ctrl, &broker, &state, &mut buf);
-						if vlen > 0 && &buf[..vlen] == b"CONFIG-OK DENIED-OK" {
-							send_blocking(bootstrap, b"WatchdogProbe: config client survived", 0);
-							emit_event(log_client, b"watchdog_probe", b"config client survived");
-						}
-						// The first REAL client migration proof: run the governed `config`
-						// tool through PermissionManager. PM's config grant died with the
-						// killed instance, so mid-launch it re-resolves CONFIG through the
-						// broker (served by the DrillTransport, since the supervisor is both
-						// the caller and the broker here), and the tool prints the live value
-						// from the restarted instance to the captured stdout.
-						if drill_perm != 0 {
-							if let (Some(pm), Some((output, console))) = (index_of(b"permission_manager"), channel()) {
-								let mut perm_drill = permission::Client::new(DrillTransport { perm: drill_perm, pm_ctrl: channels[pm], broker: &broker, state: &state });
-								match perm_drill.run("config", "system.name", "vol://system", &alloc::vec::Vec::new(), &console) {
-									Some(Ok(started)) => {
-										// The tool prints in pieces (the value, then the newline)
-										// and exits, closing its stdout - collect to the close.
-										let mut printed: Vec<u8> = Vec::new();
-										loop {
-											match recv_blocking(output, &mut buf) {
-												Received::Message { len, .. } => printed.extend_from_slice(&buf[..len]),
-												Received::Closed => break,
-											}
-										}
-										if printed == b"LiberSystem\n" {
-											send_blocking(bootstrap, b"PermissionManager: config client reconnected", 0);
-											emit_event(log_client, b"permission_manager", b"config client reconnected");
-										}
-										close(started.task);
-									}
-									_ => {}
-								}
-								close(output);
-							}
-						}
-					}
-				}
-			}
-		}
-	}
-
-	// 3c. in a test boot, exercise the stop path on a leaf service. DeviceManager is the
-	//     safe choice: nothing depends on it at this point, so stopping it does not tear
-	//     down the running system (stopping log_service, storage_service, or the
-	//     interactive shell would). This proves the supervisor can stop a service and
-	//     track the transition, and the transition is recorded in the journal like the
-	//     startup events. A production boot skips the exercise and leaves DeviceManager
-	//     running.
-	if selftest {
-		if let Some(dev) = index_of(b"device_manager") {
-			if state[dev] == State::Ready {
-				state[dev] = stop_service(channels[dev], bootstrap, &mut buf);
-				sup[dev].failure = Failure::Stopped;
-				channels[dev] = 0;
-				emit_event(log_client, b"device_manager", b"stopped");
-			}
-		}
-	}
-
-	// 3d. verify the graceful-shutdown ordering (a test boot only). The graceful
-	//     `poweroff` / `reboot` tears the service tree down in reverse-dependency order
-	//     (dependents before their dependencies) before powering the machine off; the
-	//     actual teardown + power cannot run under the test harness (system_power would
-	//     stop QEMU mid-suite), so this exercises the ordering logic against the live
-	//     manifest instead: it computes the order the graceful power path would use and
-	//     confirms it covers every running service (no dependency cycle strands one) and
-	//     lists each dependent before its dependency. Non-destructive - nothing is torn
-	//     down or powered off.
-	if selftest {
-		let order: Vec<usize> = shutdown_order(&state);
-		if verify_shutdown_order(&order, &state) {
-			send_blocking(bootstrap, b"ServiceManager: shutdown order ok", 0);
-		}
-	}
-
-	// 4. report in once the whole set has settled - every service either Running or,
-	//    for the leaf we exercised the stop path on, Stopped, with none left Failed.
-	//    Keep `storage_client` alive in case the shell never took it (e.g. a spawn
-	//    failure), so StorageService's service channel does not peer-close prematurely;
-	//    once the shell owns it, the shell keeps the service standing.
-	if all_settled(&state) {
-		send_blocking(bootstrap, b"ServiceManager: online", 0);
-	}
-	let _ = storage_client;
-
-	// DEVICEMANAGER'S OWN CONFIGSERVICE CONNECTION, AFTER CONFIGSERVICE EXISTS AND NOT BEFORE.
-	//
-	// DeviceManager cannot take a ConfigService client at its own bootstrap: ConfigService depends
-	// on StorageService, which depends on the block driver DeviceManager binds - so declaring it as
-	// a role would be a dependency cycle. The policy is about the NEXT bind in any case, and
-	// boot-critical bindings are explicitly out of it, so arriving late costs nothing.
-	//
-	// Two messages, in the order DeviceManager reads them: the endpoint its clients reach the four
-	// verbs on, then its OWN ConfigService connection - the bytes live there, the decision lives in
-	// DeviceManager, and that division is what stops a component holding `CAP_CONFIG` from changing
-	// a binding.
-	if let Some(dm) = index_of(b"device_manager")
-		&& channels[dm] != 0
-		&& state[dm] == State::Ready
-	{
-		// A connection of DeviceManager's own, so its writes are its own. Sent whether or not
-		// one could be minted: the read is positional.
-		// THE OWNER CONNECTION, NOT AN ORDINARY ONE. `service_connect` mints a connection
-		// indistinguishable from every other component's, so ConfigService could not tell whose
-		// request was whose and `set` let any `CAP_CONFIG` holder write under `device.policy.`.
-		// ConfigService mints this pair itself and hands the client end up under `POLICYOWNER`;
-		// routing it here is what makes the namespace DeviceManager's.
-		// TAKEN, not read: it is handed to DeviceManager below, and a handle two places believe
-		// they own is exactly what `take_end_of` exists to prevent.
-		let owner: u64 = broker.kept.take_end_of(b"config_service", b"POLICYOWNER");
-		let config_for_dm: u64 = if owner != 0 {
-			owner
-		} else if config_client != 0 {
-			service_connect(config_client).unwrap_or(0)
-		} else {
-			0
-		};
-		send_blocking(channels[dm], b"POLICYCFG", config_for_dm);
-	}
-
-	// 5. stand as the supervisor. Unlike the earlier design, ServiceManager does not
-	//    exit after bring-up: it blocks on every live control channel at once so it can
-	//    react when something needs it - a real service crashing (its channel peer-closes),
-	//    the canary failing (restart per policy), the shell asking to `stop` a service
-	//    (reverse-dependency teardown), or SystemGraphService querying the supervisor state.
-	//    No timer stands here, so the loop sleeps at ~0% CPU until an event arrives.
-	// AND THE ONE CONSOLESERVICE HANDS TO EVERY SHELL IT SPAWNS. Read from the plan's own table
-	// rather than threaded out through `start_service`: the end is recorded there when the role
-	// is delivered, and this is the only place that needs it.
-	let admin_server3: u64 = broker.kept.end_of(b"console_service", b"ADMIN");
-	supervise(power, bootstrap, &mut state, &mut desired, &mut channels, &mut sup, &failure_reason, &mut procs, &package, &mut broker, &mut canary_proc, &mut canary_ctrl, &mut canary_sup, &policy, admin_server, admin_server2, admin_server3, stats_server, stats_server2, &driver_state, log_client, park, &mut device_manager_domain, &mut buf);
-	exit();
+	let (firmware, clock_source, hibernation) = (privilege(b"FIRMWARE"), privilege(b"CLOCKSRC"), privilege(b"HIBERNATE"));
+	let (processor_power, idle_latency) = (privilege(b"PROCPOWER"), privilege(b"IDLELATENCY"));
+	Boot { package, package_handle, package_length: archive.len(), up: bootstrap, power, live_volume, in_memory: live_volume != 0, selftest, display, console_input, console_sink, devices, firmware, clock_source, hibernation, processor_power, idle_latency, deadline, root }
 }
 
-// Whether every service reached a healthy end state - Running, or Stopped for a
-// service the supervisor deliberately stopped - with none left Failed or Pending.
-// ServiceManager announces itself online only once its whole set is accounted for.
-fn all_settled(state: &[State; N]) -> bool {
-	let mut i: usize = 0;
-	while i < N {
-		if state[i] != State::Ready && state[i] != State::Stopped {
+// ---- the supervisor ----------------------------------------------------------------
+
+struct Supervisor {
+	boot: Boot,
+	set: Set,
+	kept: Kept,
+	lifecycle: LifecycleLog,
+	// EVERY REQUEST THIS PROGRAM MAKES ON A CONNECTION SOMEBODY ELSE COULD ALSO BE WAITING ON, one at a time on each; and
+	// every message owed to a peer that is not reading yet.
+	lines: Lines,
+	out: Outbox,
+	doors: Vec<(Door, u64)>,
+	resolves: Vec<Resolve>,
+	// The development agent's end of the registry resolution channel, from ProcessService's start until the agent is
+	// given it.
+	registry: u64,
+	// DEVICEMANAGER'S OPERATOR ENDPOINT, held so PermissionManager can be given a connection to it - and nobody else. Not
+	// a server this program serves: what holding it here buys is that there is one path to the four verbs.
+	policy_admin: u64,
+	// VT 1's session, minted once and handed to each of its holders, so its working directory outlives them all.
+	session: u64,
+	scopes: Scopes,
+	reservations: Reservations,
+	errands: Errands,
+	// THE DISKS DEVICEMANAGER REPORTED: those offered to the media volumes, a probe connection to each for the system's
+	// StorageService, what that said is on each, and which of them each media volume is given.
+	offered: Vec<u64>,
+	probes: Vec<u64>,
+	formats: Vec<u8>,
+	media: MediaRoles,
+	// The key channels phase two brought, until InputService is started with them.
+	keys: u64,
+	trusted_keys: u64,
+	facts: phase::Facts,
+	phase: Option<Phase>,
+	// The services started before a hibernation image's verdict, and whether that is still owed.
+	before_verdict: [bool; N],
+	verdict_owed: bool,
+	restore: Restore,
+	sleeper: Sleeper,
+	journal: Journal,
+	settings: Settings,
+	stops: Vec<StopJob>,
+	stop_order: Vec<usize>,
+	// Where in the manifest the next first start is looked for.
+	cursor: usize,
+	// Whether every first start that could be made has been, when that was, and whether the drills still hold the probe and
+	// the last report back.
+	brought_up: bool,
+	well_since: u64,
+	probe_held: bool,
+	report_held: bool,
+	waiting_said: bool,
+	announced: bool,
+	shutting_down: bool,
+	power_due: Option<(u64, bool)>,
+	// The service whose next message on its control channel a drill waits for, and that message.
+	listening: Option<usize>,
+	heard: Option<Vec<u8>>,
+	// And a request a drill made, with its end once it has one, and another channel it reads itself.
+	drill: Option<(Ticket, Option<Ended>)>,
+	watching: u64,
+	#[cfg(feature = "development")]
+	faults: start::faults::Faults,
+	// Where the wait set starts, one further each pass, so no ready channel is passed over for ever.
+	round: usize,
+	// A channel nothing is ever sent on, for a wait that is only for time.
+	park: u64,
+	_park_peer: u64,
+}
+
+// The earlier of two ticks, 0 being never.
+fn sooner(one: u64, other: u64) -> u64 {
+	if one == 0 || other == 0 { one.max(other) } else { one.min(other) }
+}
+
+// WHO A READY CHANNEL BELONGS TO, where taking what is on it is this loop's: everything else in the wait set is read by the
+// pass over what is under way, and only has to wake it.
+#[derive(Clone, Copy)]
+enum Source {
+	Control(usize),
+	Door(Door),
+	Sleep,
+	Shutdown,
+	Restore,
+	Answer(sleep::Target),
+	Pass,
+}
+
+// How many passes over everything one wake may take before the loop sleeps again. Each ends early when nothing moved; this
+// is what keeps two things that keep moving each other from holding the liveness answer back.
+const PASSES: usize = 64;
+
+impl Supervisor {
+	fn new(boot: Boot) -> Supervisor {
+		let (park, park_peer): (u64, u64) = channel().unwrap_or((0, 0));
+		let drilled = boot.selftest;
+		let up = boot.up;
+		Supervisor {
+			boot,
+			set: Set { rows: (0..ALL).map(|_| Row::new()).collect() },
+			kept: Kept { ends: [[0; MAX_ROLES]; N] },
+			lifecycle: LifecycleLog::new(),
+			lines: Lines::new(),
+			out: Outbox::new(),
+			doors: Vec::new(),
+			resolves: Vec::new(),
+			registry: 0,
+			policy_admin: 0,
+			session: 0,
+			scopes: Scopes::new(),
+			reservations: Reservations::new(),
+			errands: Errands::new(),
+			offered: Vec::new(),
+			probes: Vec::new(),
+			formats: Vec::new(),
+			media: MediaRoles::default(),
+			keys: 0,
+			trusted_keys: 0,
+			facts: phase::Facts::default(),
+			phase: None,
+			before_verdict: restore::before_verdict(),
+			verdict_owed: index_of(b"hibernation_service").is_some(),
+			restore: Restore::new(),
+			sleeper: Sleeper::new(up),
+			journal: Journal::new(),
+			settings: Settings::new(),
+			stops: Vec::new(),
+			stop_order: Vec::new(),
+			cursor: 0,
+			brought_up: false,
+			well_since: 0,
+			probe_held: drilled,
+			report_held: drilled,
+			waiting_said: false,
+			announced: false,
+			shutting_down: false,
+			power_due: None,
+			listening: None,
+			heard: None,
+			drill: None,
+			watching: 0,
+			#[cfg(feature = "development")]
+			faults: start::faults::Faults::new(),
+			round: 0,
+			park,
+			_park_peer: park_peer,
+		}
+	}
+
+	// THE END OF THE BOOT WHILE THE BOOT LASTS, and 0 afterwards: until every service is accounted for or the window has
+	// closed. Every start made in that time ends by it, and none moves it.
+	fn boot_deadline(&self) -> u64 {
+		if self.announced || clock() >= self.boot.deadline { 0 } else { self.boot.deadline }
+	}
+
+	fn policy_of(&self, idx: usize) -> Policy {
+		self.settings.policy_of(idx)
+	}
+
+	// SOMETHING HAPPENED to `source`, for the gates' faults and their trace - see `start::faults`. Nobody listens in a
+	// shipping build.
+	#[cfg(not(feature = "development"))]
+	#[inline(always)]
+	fn mark(&mut self, _source: &[u8], _event: &str) {}
+
+	// Answer on a door, whenever its peer reads.
+	fn reply(&mut self, channel: u64, bytes: &[u8]) {
+		self.out.post(channel, bytes, 0, 0);
+	}
+
+	// CLOSE A CHANNEL SOMETHING MAY BE ASKED ON, ending what is.
+	fn retire(&mut self, channel: u64) {
+		if channel == 0 {
+			return;
+		}
+		self.out.retire(channel);
+		let ended = self.lines.retire(channel, &mut io::Wire);
+		close(channel);
+		for (ticket, ended) in ended {
+			self.answered(ticket, ended);
+		}
+	}
+
+	// A REQUEST ON A SHARED CONNECTION HAS ENDED: whoever made it is told.
+	fn answered(&mut self, ticket: Ticket, ended: Ended) {
+		if let Some(idx) = (0..ALL).find(|&idx| self.set.rows[idx].attempt.as_ref().is_some_and(|attempt| attempt.owns(ticket))) {
+			self.start_answered(idx, ended);
+		} else if self.resolves.iter().any(|resolve| resolve.owns(ticket)) {
+			self.resolve_answered(ticket, ended);
+		} else if self.journal.owns(ticket) {
+			self.journal_answered(ended);
+		} else if let Some(drill) = self.drill.as_mut().filter(|drill| drill.0 == ticket) {
+			drill.1 = Some(ended);
+		} else {
+			#[cfg(feature = "development")]
+			if self.faults.owns(ticket) {
+				self.fault_answered(ended);
+				return;
+			}
+			self.errand_answered(ticket, ended);
+		}
+	}
+
+	// An instance has gone, or is being taken down: what this program was doing with it in particular.
+	fn lost(&mut self, idx: usize, channel: u64) {
+		self.well_since = clock();
+		if idx == PROBE {
+			return;
+		}
+		match MANIFEST[idx].name {
+			b"device_manager" => {
+				let policy_admin = core::mem::take(&mut self.policy_admin);
+				self.retire(policy_admin);
+				self.phase_lost();
+				self.settings.drivers_lost();
+			}
+			b"storage_service" => {
+				for client in self.scopes.take() {
+					self.retire(client);
+				}
+				self.restore_volume_lost();
+			}
+			b"config_service" => self.settings.owner_lost(),
+			b"log_service" => {
+				let connection = self.journal.lost();
+				self.retire(connection);
+			}
+			b"process_service" => {
+				let freezer = self.sleeper.take_process();
+				self.retire(freezer);
+			}
+			b"acpi_service" => self.sleeper.acpi_lost(),
+			b"hibernation_service" => self.restore_lost(),
+			_ => {}
+		}
+		self.image_lost(channel);
+	}
+
+	// ---- one pass ------------------------------------------------------------------
+
+	// MOVE WHATEVER CAN MOVE NOW. Whether anything did.
+	fn pass(&mut self) -> bool {
+		let now = clock();
+		let mut moved = false;
+		#[cfg(feature = "development")]
+		{
+			moved |= self.drive_faults(now);
+		}
+		for (ticket, ended) in self.lines.drive(now, &mut io::Wire) {
+			moved = true;
+			self.answered(ticket, ended);
+		}
+		self.out.drive(now);
+		for idx in 0..ALL {
+			moved |= self.drive_reap(idx, now);
+			if self.set.rows[idx].attempt.is_some() {
+				moved |= self.drive_start(idx, now);
+			}
+		}
+		moved |= self.drive_stops();
+		moved |= self.drive_phase(now);
+		moved |= self.drive_restore(now);
+		moved |= self.drive_reservations(now);
+		moved |= self.drive_settings(now);
+		moved |= self.drive_journal(now);
+		moved |= self.drive_resolves(now);
+		moved |= self.drive_sleep(now);
+		// A MACHINE THAT IS GOING DOWN STARTS NOTHING MORE, and goes down before anything else is decided.
+		if let Some((action, without_notice)) = self.power_due.take() {
+			self.run_power(action, without_notice);
 			return false;
 		}
-		i += 1;
+		moved |= self.dispatch_starts(now);
+		moved |= self.settle(now);
+		moved
 	}
-	true
-}
 
-// The manifest index of the service named `name`, if any.
-fn index_of(name: &[u8]) -> Option<usize> {
-	let mut i: usize = 0;
-	while i < N {
-		if MANIFEST[i].name == name {
-			return Some(i);
+	// WHERE THE BRING-UP STANDS: over once no first start is left to make, and said to be complete once every service is
+	// accounted for.
+	fn settle(&mut self, now: u64) -> bool {
+		if !self.brought_up && !self.first_starts_left() {
+			self.brought_up = true;
+			self.well_since = now;
+			return true;
 		}
-		i += 1;
-	}
-	None
-}
-
-// Spawn the managed watchdog canary from the init package, keeping its control channel
-// (the canary serves directly on its bootstrap channel, so the supervisor's end is both
-// the bootstrap peer and the control channel). Returns (Process, control), or (0, 0) on
-// failure. Waits for the canary's "online" report so the caller knows it is up before
-// exercising the restart and watchdog paths against it. The canary is raw-spawned from
-// the package (not loaded from the volume) because the supervisor exercises it after
-// stopping DeviceManager - which drops virtio_blk, so the system volume is unavailable.
-fn spawn_canary(package: &Package, buf: &mut [u8]) -> (u64, u64) {
-	let elf: &[u8] = match package.lookup(b"watchdog_probe.lsexe") {
-		Some(e) => e,
-		None => return (0, 0),
-	};
-	let (ctrl, probe_side): (u64, u64) = match channel() {
-		Some(pair) => pair,
-		None => return (0, 0),
-	};
-	let proc: i64 = spawn(elf, probe_side);
-	if proc < 0 {
-		return (0, 0);
-	}
-	// Label it, because this is the process a booted system faults on purpose: the
-	// self-test commands it to CRASH so the restart path is exercised on every boot.
-	// Unlabelled it reported as `unnamed` in the fault line and read like an unexplained
-	// null-pointer write in a booted system, which is exactly how it was mistaken for
-	// one. The supervisor spawns it directly rather than through ProcessService, so this
-	// is the only place its name is known.
-	set_object_name(proc as u64, "watchdog_probe");
-	match recv_blocking(ctrl, buf) {
-		Received::Message { .. } => (proc as u64, ctrl),
-		Received::Closed => {
-			close(proc as u64);
-			(0, 0)
+		let under_way = |row: &Row| matches!(row.state, State::Starting | State::Waiting) || row.attempt.is_some();
+		if self.brought_up && !self.waiting_said && !self.set.rows[..N].iter().any(under_way) {
+			self.waiting_said = true;
+			self.say_what_never_started();
 		}
+		// THE PROBE'S FIRST START COMES BEFORE THIS LINE and does not hold it up beyond that: it is no part of the system,
+		// and a canary that cannot be started says so by itself.
+		let probe_tried = self.set.rows[PROBE].state != State::Absent && self.set.rows[PROBE].attempt.is_none();
+		if self.brought_up && !self.announced && !self.report_held && probe_tried && self.is_settled() {
+			self.announced = true;
+			self.out.post(self.boot.up, b"ServiceManager: online", 0, 0);
+			return true;
+		}
+		false
 	}
-}
 
-// Restart the managed canary per the restart policy: record what took it down, drain
-// and release its dead endpoints, then - unless the restart budget is spent - back off
-// (longer after repeated failures) and respawn, charging one restart. Returns true if a
-// replacement is running, false if the budget is exhausted (the caller escalates). The
-// canary stands in for the policy a real service restart would follow.
-fn restart_canary(package: &Package, proc: &mut u64, ctrl: &mut u64, sup: &mut Supervised, failure: Failure, budget: u32, park: u64, buf: &mut [u8]) -> bool {
-	sup.failure = failure;
-	// Reap the old endpoints so the dead process is fully gone before its replacement.
-	drain_closed(*ctrl, buf);
-	if *ctrl != 0 {
-		close(*ctrl);
-		*ctrl = 0;
+	// Whether every service reached a healthy end state: up, or deliberately stopped.
+	fn is_settled(&self) -> bool {
+		self.set.rows[..N].iter().all(|row| matches!(row.state, State::Ready | State::Stopped))
 	}
-	if *proc != 0 {
-		close(*proc);
-		*proc = 0;
-	}
-	// Spend from the restart budget; once exhausted, escalate rather than restart again.
-	if sup.restarts >= budget {
-		return false;
-	}
-	// Back off before the respawn, scaled by the attempt count. A bounded one-shot
-	// sleep, so the test scheduler still advances it deterministically.
-	sleep_ticks(park, RESTART_BACKOFF_TICKS * (sup.restarts as u64 + 1));
-	let (new_proc, new_ctrl): (u64, u64) = spawn_canary(package, buf);
-	if new_proc == 0 {
-		return false;
-	}
-	*proc = new_proc;
-	*ctrl = new_ctrl;
-	sup.restarts += 1;
-	true
-}
 
-// Drain a channel until its peer is gone, discarding any queued messages. Used to wait
-// out a dying process so its control channel is fully closed before it is replaced.
-fn drain_closed(channel: u64, buf: &mut [u8]) {
-	if channel == 0 {
-		return;
-	}
-	loop {
-		match recv_blocking(channel, buf) {
-			Received::Message { .. } => {}
-			Received::Closed => return,
+	// WHAT NEVER STARTED, AND WHY. A service that was never attempted is one whose dependency never came up - it is not
+	// failed, and until this line that was completely silent.
+	//
+	// The pair matters more than either line alone: a boot that ends without a shell shows one service that FAILED and
+	// four that were WAITING FOR IT, which points at the first rather than leaving an operator to guess which of the five
+	// is the cause.
+	fn say_what_never_started(&self) {
+		for idx in (0..N).filter(|&idx| self.set.rows[idx].state == State::Absent) {
+			let mut line: Vec<u8> = b"ServiceManager: ".to_vec();
+			line.extend_from_slice(MANIFEST[idx].name);
+			line.extend_from_slice(b": never started - waiting for");
+			for dependency in MANIFEST[idx].deps.iter().filter(|dep| index_of(dep).is_some_and(|at| !self.set.ready(at))) {
+				line.push(b' ');
+				line.extend_from_slice(dependency);
+			}
+			line.push(b'\n');
+			print(&line);
 		}
 	}
-}
 
-// How long a SIG_KILLed service's control channel is given to report its peer gone, in a stop or a shutdown.
-const KILL_DRAIN_TICKS: u64 = 200;
+	// ---- the wait ------------------------------------------------------------------
 
-// THE SAME DRAIN, BOUNDED - for a service this supervisor has just SIG_KILLed. A process whose channel does not close
-// within the bound has not ended, and waiting on it without one stopped the whole orderly shutdown at that service:
-// the machine never powered off, and every request that needed this supervisor waited behind it. So the stop goes on,
-// and the caller says which service it left behind. True when the channel reported its peer gone.
-fn drain_closed_within(channel: u64, ticks: u64, buf: &mut [u8]) -> bool {
-	if channel == 0 {
-		return true;
+	// ONE TURN: everything moved as far as it goes, and then a wait for the next thing to happen - no later than `until`,
+	// where that is not 0.
+	fn turn(&mut self, until: u64) {
+		let still = (0..PASSES).any(|_| !self.pass());
+		if until != 0 && clock() >= until {
+			return;
+		}
+		let now = clock();
+		let sources = self.sources();
+		let handles: Vec<u64> = sources.iter().map(|(handle, _)| *handle).collect();
+		// WORK THAT IS OWED AND WORK THAT IS ONLY HOUSEKEEPING are waited for differently: a test boot's scheduler moves its
+		// clock on for the first, and would never let the machine come to rest for the second.
+		//
+		// AND WITH WORK LEFT OVER NOTHING IS WAITED FOR: what is ready is taken, and round again.
+		let owed = if still { sooner(self.owed_at(now), until) } else { 1 };
+		let chore = self.settings.chore_at(self);
+		let ready: i64 = if owed == 0 && chore != 0 { wait_any_periodic(&handles, chore) } else { wait_any(&handles, sooner(owed, chore)) };
+		if ready == ERR_TIMED_OUT {
+			return;
+		}
+		if ready < 0 {
+			// NOTHING CAN BE WAITED ON, and a supervisor that cannot wait would spin. It does not happen to a set built from
+			// handles this program holds, so it ends here and says so rather than go on blind.
+			print(alloc::format!("ServiceManager: the wait on {} channels was refused ({ready}) - it ends here\n", handles.len()).as_bytes());
+			exit();
+		}
+		let Some(&(channel, source)) = sources.get(ready as usize) else { return };
+		self.take_from(channel, source);
 	}
-	let deadline: u64 = clock() + ticks;
-	loop {
-		match try_recv(channel, buf) {
-			Polled::Message { handle, .. } => {
-				if handle != 0 {
-					close(handle);
+
+	// Turn until `done`, or until `deadline`. Whether it was done.
+	fn turn_until(&mut self, deadline: u64, mut done: impl FnMut(&mut Supervisor) -> bool) -> bool {
+		loop {
+			if done(self) {
+				return true;
+			}
+			if clock() >= deadline {
+				return false;
+			}
+			self.turn(deadline);
+		}
+	}
+
+	// EVERY CHANNEL SOMETHING COULD ARRIVE ON. The liveness question first, since the hardware's patience is behind it, and
+	// the rest from a different one each round.
+	fn sources(&mut self) -> Vec<(u64, Source)> {
+		let mut first: Vec<(u64, Source)> = Vec::new();
+		let mut rest: Vec<(u64, Source)> = Vec::new();
+		let sleeping = self.sleeper.running();
+		for &(door, channel) in &self.doors {
+			match door {
+				// NO `alive` IS ANSWERED WHILE A SLEEP'S TRANSACTION RUNS - the watchdog service set its longest timeouts at the
+				// announcement.
+				Door::Liveness if sleeping => {}
+				Door::Liveness => first.push((channel, Source::Door(door))),
+				_ => rest.push((channel, Source::Door(door))),
+			}
+		}
+		for (idx, row) in self.set.rows.iter().enumerate() {
+			if row.state == State::Ready {
+				rest.push((row.channel, Source::Control(idx)));
+			}
+			if let Some(attempt) = &row.attempt {
+				rest.push((attempt.control(), Source::Pass));
+			}
+			if let Some(reap) = &row.reap {
+				rest.push((reap.task(), Source::Pass));
+			}
+		}
+		rest.extend(self.lines.watched().map(|channel| (channel, Source::Pass)));
+		rest.extend(sleep::clients().map(|near| (near, Source::Sleep)));
+		rest.extend(shutdown::clients().map(|near| (near, Source::Shutdown)));
+		rest.extend(restore::clients().map(|near| (near, Source::Restore)));
+		rest.extend(self.restore.watched().map(|channel| (channel, Source::Pass)));
+		rest.extend(self.sleeper.wait_handles().into_iter().map(|(channel, target)| (channel, Source::Answer(target))));
+		rest.extend(self.settings.watched().map(|channel| (channel, Source::Pass)));
+		rest.push((self.watching, Source::Pass));
+		#[cfg(feature = "development")]
+		rest.push((self.faults.watched(), Source::Pass));
+		rest.retain(|(channel, _)| *channel != 0);
+		self.round = self.round.wrapping_add(1);
+		if !rest.is_empty() {
+			let start = self.round % rest.len();
+			rest.rotate_left(start);
+		}
+		first.append(&mut rest);
+		first.truncate(MAX_WAIT_HANDLES);
+		if first.is_empty() {
+			first.push((self.park, Source::Pass));
+		}
+		first
+	}
+
+	// When the next thing that is owed is due if nothing arrives.
+	fn owed_at(&self, now: u64) -> u64 {
+		let mut wake = sooner(self.lines.wake_at(now), self.out.wake_at(now));
+		for row in &self.set.rows {
+			wake = sooner(wake, row.attempt.as_ref().map_or(0, |attempt| attempt.wake_at(now)));
+			wake = sooner(wake, row.reap.as_ref().map_or(0, Reap::wake_at));
+		}
+		wake = sooner(wake, self.next_retry());
+		wake = sooner(wake, self.phase.as_ref().map_or(0, Phase::wake_at));
+		wake = sooner(wake, self.reservations.wake_at(now));
+		wake = sooner(wake, if self.verdict_owed { self.restore.wake_at(now) } else { 0 });
+		wake = sooner(wake, self.journal.wake_at(now));
+		wake = sooner(wake, self.resolves.iter().fold(0, |wake, resolve| sooner(wake, resolve.deadline())));
+		wake = sooner(wake, self.settings.wake_at(now));
+		#[cfg(feature = "development")]
+		{
+			wake = sooner(wake, self.faults.wake_at());
+		}
+		sooner(wake, self.sleeper.wake_at(now))
+	}
+
+	fn take_from(&mut self, channel: u64, source: Source) {
+		match source {
+			Source::Control(idx) => self.read_control(idx),
+			Source::Door(door) => self.serve_door(door, channel),
+			Source::Sleep => self.serve_sleep(channel),
+			Source::Shutdown => {
+				// THE ORDERLY POWER-OFF, ASKED THROUGH `system-shutdown`: answered, then taken as the admin door's is.
+				if shutdown::serve(channel) {
+					console_report(b"system-shutdown", b"asked for the orderly power-off");
+					self.ask_power(POWER_OFF, false, String::from("system-shutdown's power-off"));
 				}
 			}
-			Polled::Closed => return true,
-			Polled::Empty => {
-				if clock() >= deadline {
-					return false;
+			Source::Restore => self.serve_restore(channel),
+			Source::Answer(target) => match take(channel) {
+				Taken::Message { bytes, handles } => {
+					io::close_all(&handles);
+					self.sleeper.answer(target, &bytes);
 				}
-				wait(channel, deadline);
+				Taken::Gone => {
+					self.sleeper.lost(target);
+					if target == sleep::Target::Process {
+						let freezer = self.sleeper.take_process();
+						self.retire(freezer);
+					}
+				}
+				Taken::Nothing => {}
+			},
+			Source::Pass => {}
+		}
+	}
+
+	// ONE MESSAGE FROM A RUNNING SERVICE on its control channel: a name it wants resolved, its goodbye, or an answer to
+	// something it was asked there - each of which says whose it is. The channel closing is the service ending.
+	fn read_control(&mut self, idx: usize) {
+		let channel = self.set.rows[idx].channel;
+		let (bytes, handles) = match take(channel) {
+			Taken::Message { bytes, handles } => (bytes, handles),
+			Taken::Nothing => return,
+			Taken::Gone => {
+				self.crashed(idx);
+				return;
 			}
+		};
+		if is_resolve(&bytes) {
+			io::close_all(&handles);
+			self.ask_resolve(channel, idx, &bytes);
+			return;
+		}
+		if is_goodbye(&bytes) {
+			io::close_all(&handles);
+			self.left(idx);
+			return;
+		}
+		let name = name_of(idx);
+		// LOGSERVICE ANSWERS A MINT WITH A CHANNEL AND NO BYTES, and nothing else on its control channel has none.
+		if name == b"log_service" && bytes.is_empty() {
+			self.journal.minted(handles);
+			return;
+		}
+		if name == b"device_manager" && self.phase.is_some() && !self.sleeper.awaits(sleep::Target::Service(idx)) {
+			self.phase_answer(&bytes, handles);
+			return;
+		}
+		// NOBODY ELSE'S ANSWER CARRIES ANYTHING, and one to an exchange that ended without it is nobody's either.
+		io::close_all(&handles);
+		if self.listening == Some(idx) {
+			self.listening = None;
+			self.heard = Some(bytes);
+		} else if !self.sleeper.answer(sleep::Target::Service(idx), &bytes) && !self.image_answered(channel, &bytes) {
+			self.restore_stopped(channel, &bytes);
 		}
 	}
-}
 
-// ---- the transparent-restart broker (the Resolver) ---------------------------------
-//
-// The durable reference a client holds to a service is the capability NAME, not the
-// live channel: a component (re-)resolves a name over its kept-alive bootstrap channel
-// (RESOLVE_OP + tag), and the supervisor - the one process that spawns every service,
-// holds its factory root, and runs the restart ladder - answers with a fresh client
-// channel to the CURRENT live instance, minted through the service's CONNECT_OP
-// factory. A resolve is answered only if the requester's grant set carries that name
-// (the capability discipline enforced on every connect, not just once at spawn), and
-// the supervisor is single-threaded, so a resolve aimed at a service it is currently
-// restarting is simply answered once the replacement serves - the client experiences
-// the crash as latency, not an error.
-
-// The live serve roots the broker mints resolved connections from, updated when a
-// restart replaces an instance (the old root died with it). `process` is the
-// supervisor's OWN ProcessService connection (minted at bring-up, before the root
-// is transferred to the shell), which volume-staged replacements are launched through;
-// `storage_admin` mints the restarted ConfigService's directory-scoped persistence
-// backing without exposing a full-volume client.
-struct Broker {
-	config: u64,
-	device: u64,
-	// DeviceManager's provider-catalogue client, held so a restarted SystemGraphService gets the
-	// binding snapshot again rather than falling back to reporting a constant.
-	device_manager: u64,
-	// DisplayService's OBSERVATION root, held for the same reason: a graph that came back after a
-	// restart would otherwise report no display resources for the rest of the boot.
-	display_stats: u64,
-	graph: u64,
-	process: u64,
-	storage_admin: u64,
-	// The lifecycle record travels with the broker because the broker is what restarts a service,
-	// and a restart is the transition the record exists for.
-	lifecycle: LifecycleLog,
-	// EVERY SERVE ROOT THE PLAN MADE, moved here when bring-up is over. It is what a restart of a
-	// plan-driven service re-runs the plan against - the providers it is a client of are found here,
-	// and the replacement's new roots are kept here - and it is what the broker mints a resolved
-	// connection from for the names that belong to such a service. One table for both, because a
-	// root the restart replaced and a root the broker still minted from would be two answers to
-	// "which instance is live".
-	kept: Kept,
-}
-
-// The grant set of each resolving component: which capability names its resolves may
-// answer. The canary is the standing client that proves the broker; PermissionManager
-// re-resolves the grantable clients it mints for governed tools (`config` / `set` /
-// `lsdev`); ConsoleService re-resolves its per-VT config/device factories;
-// SystemGraphService re-resolves its device-nodes connection. A component migrating
-// to the SvcTransport / connect_or_resolve wrappers adds its row here.
-fn cap_grants(requester: &[u8]) -> &'static [&'static [u8]] {
-	match requester {
-		b"watchdog_probe" => &[CAP_CONFIG],
-		// AND BLUETOOTHSERVICE'S READ AND OPERATOR ROOTS, resolved rather than handed over at bring-up:
-		// a role from a service is a dependency on it, and PermissionManager depending on the Bluetooth
-		// stack would make every tool on the machine wait for a radio. It mints each grant from the
-		// resolved root, which also keeps its grants working across a restart of that service.
-		// POWERSERVICE'S STATE AND CONTROL ROOTS the same way, for the same two reasons.
-		// AND SMARTCARDSERVICE'S MINTING ROOT, from which every smart-card grant is minted per launch, and
-		// TPMSERVICE'S, from which every TPM grant is.
-		// AND MODEMSERVICE'S OBSERVATION AND MINTING ROOTS.
-		// AND SPOOLSERVICE'S ROOT, from which every `spool` grant is a fresh connection, and MEDIAIMPORTSERVICE'S,
-		// from which every `media-import` grant is.
-		// AND ADMINSERVICE'S REQUEST FACTORY, which mints each `admin-request` connection bound to the task a
-		// launch prepared; its journal view; and its test controls, which only a development image serves.
-		// AND PROCESSORPOWERSERVICE'S OPERATOR ROOT, from which every `processor-power` grant is.
-		b"permission_manager" => &[
-			CAP_CONFIG,
-			CAP_DEVICE,
-			CAP_BT_READ,
-			CAP_BT_OPERATOR,
-			CAP_BT_ADMIN,
-			CAP_AUDIO_CONTROL,
-			CAP_INPUT,
-			CAP_POWER_STATE,
-			CAP_POWER_CONTROL,
-			CAP_SMARTCARD_ADMIN,
-			CAP_TPM_ADMIN,
-			CAP_MODEM_STATE,
-			CAP_MODEM_ADMIN,
-			CAP_CAMERA,
-			CAP_CAMERA_ADMIN,
-			CAP_MIDI,
-			CAP_MIDI_ADMIN,
-			CAP_SPOOL,
-			CAP_MEDIA_IMPORT,
-			CAP_ADMIN_FACTORY,
-			CAP_ADMIN_AUDIT,
-			CAP_ADMIN_TEST,
-			CAP_BMC,
-			CAP_TYPEC,
-			CAP_TYPEC_CONTROL,
-			CAP_SLEEP,
-			CAP_SLEEP_WAKE,
-			CAP_PROCESSOR_POWER,
-			CAP_BRIGHTNESS,
-			CAP_BRIGHTNESS_CONTROL,
-		],
-		// THE PROFILE AUTHORITY, re-resolved when the stack has been restarted and the connection handed
-		// over at bring-up went with the instance that ended.
-		b"input_service" => &[CAP_BT_PROFILE],
-		// THE AUDIO ENDPOINTS, re-resolved in the same way after a restart of the stack.
-		b"audio_service" => &[CAP_BT_AUDIO],
-		// THE PAN LINKS, likewise.
-		b"network_service" => &[CAP_BT_NETWORK],
-		b"console_service" => &[CAP_CONFIG, CAP_DEVICE],
-		b"system_graph_service" => &[CAP_DEVICE],
-		// The shell resolves the system graph rather than holding the connection it was given
-		// at bring-up, so `graph` survives that service being stopped and started again.
-		b"shell" => &[CAP_GRAPH],
-		_ => &[],
+	// A DELIBERATE EXIT (the shell on logout), not a crash: recorded as a clean stop. ConsoleService reloads a fresh shell
+	// on the VT, so nothing here starts it again - and nothing here ends it: it has said it is going.
+	fn left(&mut self, idx: usize) {
+		let abandoned = self.withdraw(idx);
+		io::close_all(&[abandoned.task, abandoned.domain]);
+		let row = &mut self.set.rows[idx];
+		let (from, epoch) = (row.state, row.epoch);
+		row.state = State::Stopped;
+		row.desired = Desired::Stopped;
+		row.failure = Failure::None;
+		self.lifecycle.record(idx, from, State::Stopped, epoch, Reason::StopRequested);
+		self.record_event(name_of(idx), b"exited");
 	}
-}
-
-// The manifest service serving a resolvable capability name.
-fn service_of_cap(name: &[u8]) -> Option<&'static [u8]> {
-	match name {
-		CAP_CONFIG => Some(b"config_service"),
-		CAP_DEVICE => Some(b"device_service"),
-		CAP_GRAPH => Some(b"system_graph_service"),
-		CAP_BT_READ | CAP_BT_OPERATOR | CAP_BT_PROFILE | CAP_BT_ADMIN | CAP_BT_AUDIO | CAP_BT_NETWORK => Some(b"bluetooth_service"),
-		CAP_AUDIO_CONTROL => Some(b"audio_service"),
-		CAP_INPUT => Some(b"input_service"),
-		CAP_POWER_STATE | CAP_POWER_CONTROL => Some(b"power_service"),
-		CAP_SMARTCARD_ADMIN => Some(b"smartcard_service"),
-		CAP_TPM_ADMIN => Some(b"tpm_service"),
-		CAP_MODEM_STATE | CAP_MODEM_ADMIN => Some(b"modem_service"),
-		CAP_CAMERA | CAP_CAMERA_ADMIN => Some(b"camera_service"),
-		CAP_MIDI | CAP_MIDI_ADMIN => Some(b"midi_service"),
-		CAP_SPOOL => Some(b"spool_service"),
-		CAP_MEDIA_IMPORT => Some(b"media_import_service"),
-		CAP_ADMIN_FACTORY | CAP_ADMIN_AUDIT | CAP_ADMIN_TEST => Some(b"admin_service"),
-		CAP_BMC => Some(b"bmc_service"),
-		CAP_TYPEC | CAP_TYPEC_CONTROL => Some(b"typec_service"),
-		CAP_PROCESSOR_POWER => Some(b"processor_power_service"),
-		CAP_BRIGHTNESS => Some(b"display_service"),
-		CAP_BRIGHTNESS_CONTROL => Some(b"brightness_policy"),
-		_ => None,
-	}
-}
-
-// Answer one RESOLVE request from `requester` arriving on `chan`: check the grant,
-// check the service is alive, and mint a fresh client connection from its live root.
-// The reply is b"OK" + the minted channel, or b"DENIED" / b"DOWN" with no handle.
-fn serve_resolve(chan: u64, requester: &[u8], request: &[u8], broker: &Broker, state: &[State; N]) {
-	let name: &[u8] = &request[2..];
-	if !cap_grants(requester).iter().any(|&g| g == name) {
-		send_blocking(chan, b"DENIED", 0);
-		return;
-	}
-	// THIS SUPERVISOR'S OWN AUTHORITY: minted here, since it serves the interface itself.
-	if name == CAP_SLEEP || name == CAP_SLEEP_WAKE {
-		match sleep::mint_with(name == CAP_SLEEP_WAKE) {
-			Some(minted) => {
-				send_blocking(chan, b"OK", minted);
-			}
-			None => {
-				send_blocking(chan, b"DOWN", 0);
-			}
-		}
-		return;
-	}
-	let root: u64 = match name {
-		CAP_CONFIG => broker.config,
-		CAP_DEVICE => broker.device,
-		CAP_GRAPH => broker.graph,
-		CAP_BT_READ => broker.kept.end_of(b"bluetooth_service", b"SERVE"),
-		CAP_BT_OPERATOR => broker.kept.end_of(b"bluetooth_service", b"OPERATOR"),
-		CAP_BT_PROFILE => broker.kept.end_of(b"bluetooth_service", b"PROFILE"),
-		CAP_BT_ADMIN => broker.kept.end_of(b"bluetooth_service", b"ADMIN"),
-		CAP_BT_AUDIO => broker.kept.end_of(b"bluetooth_service", b"AUDIO"),
-		CAP_BT_NETWORK => broker.kept.end_of(b"bluetooth_service", b"NETWORK"),
-		CAP_AUDIO_CONTROL => broker.kept.end_of(b"audio_service", b"CONTROL"),
-		// INPUTSERVICE'S ORDINARY ROOT, for the one grant that could never deliver anything. The
-		// `input` capability has been in the vocabulary with no client behind it - PermissionManager's
-		// table held zero - so a component granted it received nothing and could not subscribe to a
-		// pointer at all. Resolved like the others, it is a real connection.
-		CAP_INPUT => broker.kept.end_of(b"input_service", b"SERVE"),
-		CAP_POWER_STATE => broker.kept.end_of(b"power_service", b"SERVE"),
-		CAP_POWER_CONTROL => broker.kept.end_of(b"power_service", b"CONTROL"),
-		CAP_SMARTCARD_ADMIN => broker.kept.end_of(b"smartcard_service", b"ADMIN"),
-		CAP_TPM_ADMIN => broker.kept.end_of(b"tpm_service", b"ADMIN"),
-		CAP_MODEM_STATE => broker.kept.end_of(b"modem_service", b"SERVE"),
-		CAP_MODEM_ADMIN => broker.kept.end_of(b"modem_service", b"ADMIN"),
-		CAP_CAMERA => broker.kept.end_of(b"camera_service", b"SERVE"),
-		CAP_CAMERA_ADMIN => broker.kept.end_of(b"camera_service", b"ADMIN"),
-		CAP_MIDI => broker.kept.end_of(b"midi_service", b"SERVE"),
-		CAP_MIDI_ADMIN => broker.kept.end_of(b"midi_service", b"ADMIN"),
-		CAP_SPOOL => broker.kept.end_of(b"spool_service", b"SERVE"),
-		CAP_MEDIA_IMPORT => broker.kept.end_of(b"media_import_service", b"SERVE"),
-		CAP_ADMIN_FACTORY => broker.kept.end_of(b"admin_service", b"FACTORY"),
-		CAP_ADMIN_AUDIT => broker.kept.end_of(b"admin_service", b"AUDIT"),
-		CAP_ADMIN_TEST => broker.kept.end_of(b"admin_service", b"TEST"),
-		CAP_BMC => broker.kept.end_of(b"bmc_service", b"SERVE"),
-		CAP_TYPEC => broker.kept.end_of(b"typec_service", b"SERVE"),
-		CAP_TYPEC_CONTROL => broker.kept.end_of(b"typec_service", b"CONTROL"),
-		CAP_PROCESSOR_POWER => broker.kept.end_of(b"processor_power_service", b"CONTROL"),
-		CAP_BRIGHTNESS => broker.kept.end_of(b"display_service", b"BRIGHTNESS"),
-		CAP_BRIGHTNESS_CONTROL => broker.kept.end_of(b"brightness_policy", b"CONTROL"),
-		_ => 0,
-	};
-	let alive: bool = match service_of_cap(name).and_then(index_of) {
-		Some(idx) => state[idx] == State::Ready,
-		None => false,
-	};
-	if root == 0 || !alive {
-		send_blocking(chan, b"DOWN", 0);
-		return;
-	}
-	match service_connect(root) {
-		Some(minted) => {
-			send_blocking(chan, b"OK", minted);
-		}
-		None => {
-			send_blocking(chan, b"DOWN", 0);
-		}
-	}
-}
-
-// Whether a RESOLVE request opens `request` (the reserved broker opcode).
-fn is_resolve(request: &[u8]) -> bool {
-	request.len() > 2 && u16::from_le_bytes([request[0], request[1]]) == RESOLVE_OP
 }
 
 // Whether `request` is a service's clean-exit announcement (the shell on logout). A
@@ -1769,981 +1088,41 @@ fn is_goodbye(request: &[u8]) -> bool {
 	request.len() >= 2 && u16::from_le_bytes([request[0], request[1]]) == GOODBYE_OP
 }
 
-// Restart a crashed service under the Transparent policy - the ladder a real service
-// follows (the Tier-1 shape: a self-contained bootstrap, a volume launch plus a fresh
-// serve root, so a replacement serves correctly from scratch). Records the crash,
-// reaps the dead endpoints (control, Process, the broker's dead root), and - unless
-// the restart budget is spent - backs off, relaunches from the volume through the
-// supervisor's own ProcessService connection, re-runs the SERVE bootstrap, and waits
-// for the replacement's online report. On success the control channel, Process
-// handle, broker root and state are all replaced and one restart is charged; on
-// failure the service is left Failed (the caller escalates). Clients holding
-// channels to the dead instance reconnect through the broker (serve_resolve above) -
-// that is the whole point.
-fn restart_service(broker: &mut Broker, idx: usize, state: &mut [State; N], channels: &mut [u64; N], procs: &mut [u64; N], sup: &mut [Supervised; N], stats_server: &mut u64, budget: u32, park: u64, device_manager_domain: &mut u64, buf: &mut [u8]) -> bool {
-	unsafe {
-		sup[idx].failure = Failure::Crashed;
-		// THE INSTANCE BEING REPLACED IS RECORDED BEFORE IT IS GONE, with its own epoch, so a late
-		// report from it can be matched to the instance it belongs to rather than to its successor.
-		//
-		// AND THE STATE IT RECORDS IS ENTERED. This wrote the transition to `Stopping` and then set
-		// `Failed`, so the history named a state the service was never in and `Stopping` had no
-		// producer anywhere in the system - a lifecycle value that could not occur, in a record
-		// whose whole purpose is to say what occurred. Reaping the endpoints is the window it
-		// describes, so the state is held across exactly that.
-		let epoch: u64 = epoch_of(procs[idx]);
-		broker.lifecycle.record(idx, state[idx], State::Stopping, epoch, Reason::Replaced);
-		state[idx] = State::Stopping;
-		// Reap every endpoint of the dead instance: the control channel, our Process
-		// handle, and the broker's serve root (it died with the instance).
-		drain_closed(channels[idx], buf);
-		if channels[idx] != 0 {
-			close(channels[idx]);
-			channels[idx] = 0;
-		}
-		if procs[idx] != 0 {
-			close(procs[idx]);
-			procs[idx] = 0;
-		}
-		// WHY IT IS FAILED, and the two answers are not the same fact. A service whose budget is
-		// spent stays down deliberately; one that is about to be relaunched is merely being
-		// replaced. This recorded `Replaced` either way, so `last_reason` - which goes out over the
-		// supervisor stat contract - could never say "restart budget spent" about a service that
-		// had just spent it, which is the first thing anyone looks for.
-		let budget_spent: bool = restartable(idx) && sup[idx].restarts >= budget;
-		broker.lifecycle.record(idx, State::Stopping, State::Failed, epoch, if budget_spent { Reason::BudgetSpent } else { Reason::Replaced });
-		state[idx] = State::Failed;
-		// THE SUBTREE GOES WITH THE SERVICE THAT OWNED IT, before anything else is decided.
-		//
-		// DeviceManager's drivers live in child Domains of the one this supervisor created for it,
-		// and every one of them holds a device claim. A manager that dies while its drivers keep
-		// running leaves those claims held by processes nobody supervises - so whatever happens
-		// next, a replacement or an escalation, must not happen with them still live.
-		if MANIFEST[idx].name == b"device_manager" && *device_manager_domain != 0 {
-			print(b"ServiceManager: DeviceManager is gone; killing the driver subtree beneath it before anything rebinds\n");
-			domain_kill(*device_manager_domain);
-			close(*device_manager_domain);
-			*device_manager_domain = 0;
-		}
-		if !restartable(idx) {
-			return false;
-		}
-		// Spend from the restart budget; once exhausted, escalate rather than restart.
-		if budget_spent {
-			return false;
-		}
-		sleep_ticks(park, RESTART_BACKOFF_TICKS * (sup[idx].restarts as u64 + 1));
-		if !relaunch_service(broker, idx, state, channels, procs, stats_server, buf) {
-			return false;
-		}
-		sup[idx].restarts += 1;
-		sup[idx].failure = Failure::None;
-		true
+// The boot mode's name, as the watchdog service's policy defaults follow it: a test boot, a development image, or a
+// shipping one.
+fn boot_mode(selftest: bool) -> &'static [u8] {
+	if selftest {
+		b"test"
+	} else if cfg!(feature = "development") {
+		b"development"
+	} else {
+		b"shipping"
 	}
 }
 
-// Start a service that was deliberately stopped. The difference from a crash restart is what
-// it is answering rather than what it does: a crash spends the restart budget and records a
-// failure, an asked-for start records neither, and there is nothing to reap because the stop
-// already did it. Refused for anything not stopped, and for anything this ladder cannot bring
-// back - saying no is better than a service that starts with clients holding dead channels.
-fn start_stopped_service(broker: &mut Broker, idx: usize, state: &mut [State; N], channels: &mut [u64; N], procs: &mut [u64; N], sup: &mut [Supervised; N], stats_server: &mut u64, buf: &mut [u8]) -> bool {
-	if state[idx] != State::Stopped || !restartable(idx) {
-		return false;
-	}
-	if !relaunch_service(broker, idx, state, channels, procs, stats_server, buf) {
-		return false;
-	}
-	sup[idx].failure = Failure::None;
-	true
+// Mirror a runtime service transition to the debug console, so an operator watching
+// the console sees a service stop, crash, or restart the moment it happens - the
+// journal carries the same event for `log`, but a state change must never be silent.
+// Bring-up reports are not mirrored here: the boot chain already prints those.
+fn console_report(source: &[u8], event: &[u8]) {
+	let mut line: Vec<u8> = Vec::new();
+	line.extend_from_slice(b"supervisor: ");
+	line.extend_from_slice(source);
+	line.push(b' ');
+	line.extend_from_slice(event);
+	line.push(b'\n');
+	print(&line);
 }
 
-// Whether this ladder can bring a service back at all. It can when the supervisor holds a
-// serve root for it and knows how to re-run its bootstrap, which is the same thing as the
-// service being resolvable by name: a client of anything else holds the channel it was handed
-// at bring-up, and a replacement would leave that channel dead.
-//
-// READ FROM THE DECLARATION, NOT WRITTEN OUT AGAIN. This was a hand-written list of three names
-// beside a manifest column that already named the same three - two editable sources for one fact,
-// which is what the migration exists to remove, sitting inside the work that removes it. The
-// mechanism is still `relaunch_service` below, which knows how to re-run one bootstrap per name;
-// `check-bootstrap-plan` compares the two so the policy cannot come to claim a service the
-// mechanism cannot bring back.
-fn restartable(idx: usize) -> bool {
-	MANIFEST[idx].restart == Restart::Transparent
-}
-
-// Launch a fresh instance from the volume and re-run the bootstrap that brought the first one
-// up, then adopt it. Shared by the crash restart and the deliberate start above; it assumes
-// the previous instance's endpoints are already released.
-fn relaunch_service(broker: &mut Broker, idx: usize, state: &mut [State; N], channels: &mut [u64; N], procs: &mut [u64; N], stats_server: &mut u64, buf: &mut [u8]) -> bool {
-	if plan_relaunchable(MANIFEST[idx].name) {
-		return relaunch_planned(broker, idx, state, channels, procs, buf);
-	}
-	unsafe {
-		let (process, storage_admin, device): (u64, u64, u64) = (broker.process, broker.storage_admin, broker.device);
-		let root: &mut u64 = match MANIFEST[idx].name {
-			b"config_service" => &mut broker.config,
-			b"device_service" => &mut broker.device,
-			b"system_graph_service" => &mut broker.graph,
-			// A service whose bootstrap this ladder cannot re-run.
-			_ => return false,
-		};
-		if *root != 0 {
-			close(*root);
-			*root = 0;
-		}
-		let (manager_side, service_side): (u64, u64) = match channel() {
-			Some(pair) => pair,
-			None => return false,
-		};
-		let proc: i64 = launch_from_volume(process, MANIFEST[idx].program, service_side);
-		if proc < 0 {
-			return false;
-		}
-		// A restarted ConfigService gets a fresh client confined to its persistence
-		// directory, so the replacement reloads the persisted tree without receiving
-		// authority over the rest of the system volume.
-		if MANIFEST[idx].name == b"config_service" && storage_admin != 0 {
-			let storage: u64 = open_storage_directory(storage_admin, "vol://system/libexec/config_service");
-			if storage == 0 || !send_blocking(manager_side, b"STORAGE", storage) {
-				close(proc as u64);
-				return false;
-			}
-		}
-		// SystemGraphService is handed the supervisor's live view again, which is the whole of
-		// its bootstrap: one node per running component with a read-only handle to it, a
-		// DeviceService connection, and a fresh supervisor channel. The stats channel replaces
-		// the one the dead instance held, and the supervise loop rebuilds its wait set from it.
-		let rebuilt: bool = if MANIFEST[idx].name == b"system_graph_service" {
-			if *stats_server != 0 {
-				close(*stats_server);
-				*stats_server = 0;
-			}
-			// A RESTARTED GRAPH GETS THE SAME CONNECTIONS - AudioService's observation root read from what this
-			// supervisor keeps, so a graph restarted after AudioService was gets the live one. `broker.device_manager` is the
-			// supervisor's own catalogue client; without it a graph that came back after a restart
-			// would report every device `running` again, which is the defect this milestone is
-			// about arriving through the back door.
-			bootstrap_system_graph_service(manager_side, procs, state, device, broker.device_manager, broker.display_stats, broker.kept.end_of(b"audio_service", b"STATS"), root, stats_server)
-		} else {
-			bootstrap_serve(manager_side, root)
-		};
-		if !rebuilt {
-			close(proc as u64);
-			return false;
-		}
-		match recv_blocking(manager_side, buf) {
-			Received::Message { .. } => {}
-			Received::Closed => {
-				close(proc as u64);
-				return false;
-			}
-		}
-		channels[idx] = manager_side;
-		procs[idx] = proc as u64;
-		// The replacement is a NEW instance: a new process, and therefore a new koid, which is the
-		// epoch. Anything holding an endpoint from before is holding one to an instance that has
-		// ended, and the epoch is how that is told apart from the one now serving.
-		broker.lifecycle.record(idx, State::Starting, State::Ready, epoch_of(procs[idx]), Reason::ReportedReady);
-		state[idx] = State::Ready;
-		true
-	}
-}
-
-// A CONNECTION OF THE ACPI SERVICE'S ADMIN ROOT, sent on DeviceManager's control channel as `ACPI`: through it
-// DeviceManager asks for node channels and hands over the connections the service holds. After every start of the
-// service, the first and each relaunch, since each instance serves a root of its own.
-fn hand_acpi_admin(kept: &Kept, channels: &[u64; N]) {
-	let (Some(dm), root) = (index_of(b"device_manager"), kept.end_of(b"acpi_service", b"ADMIN")) else { return };
-	if root == 0 || channels[dm] == 0 {
-		return;
-	}
-	match service_connect(root) {
-		Some(client) if client != 0 => {
-			if !send_blocking(channels[dm], b"ACPI", client) {
-				print(b"ServiceManager: the ACPI service's admin connection could not reach DeviceManager\n");
-			}
-		}
-		_ => print(b"ServiceManager: the ACPI service's admin root minted no connection\n"),
-	}
-}
-
-// The services whose bootstrap is the plan and nothing else, so a restart can re-run it as it stands.
-//
-// A SHORT LIST ON PURPOSE. The three older restartable services each have a hand-written bootstrap
-// the ladder re-runs by name; a service whose roles the plan resolves entirely needs no branch, and
-// naming it here is the whole of what makes it restartable. BluetoothService is the first;
-// PowerService, whose state is rebuilt from the catalogue, the second; SmartcardService, whose grants are
-// ephemeral and minted again after a restart, the third. AdminService's authority dies with the instance that
-// held it by design, and its journal is read back by the replacement - which is what makes it restartable.
-// TpmService's grants are minted per launch too, and the TPM's state is in the chip. The watchdog service's two roles
-// the plan cannot carry - its liveness channel and the boot mode - are `supervisor_role`'s, and its timers are in the
-// hardware. The ACPI service's privilege is `supervisor_role`'s too, and what it published is the kernel's to keep.
-// ProcessorPowerService's privilege and its three clients of this supervisor are `supervisor_role`'s, and what it
-// installed is the kernel's to keep. The brightness policy holds no exclusive role: its settings and levels are
-// ConfigService's, and everything else it reads again.
-fn plan_relaunchable(name: &[u8]) -> bool {
-	name == b"bluetooth_service" || name == b"power_service" || name == b"smartcard_service" || name == b"modem_service" || name == b"camera_service" || name == b"midi_service" || name == b"admin_service" || name == b"tpm_service" || name == b"watchdog_service" || name == b"acpi_service" || name == b"bmc_service" || name == b"typec_service" || name == b"hibernation_service" || name == b"processor_power_service" || name == b"brightness_policy"
-}
-
-// Relaunch a plan-driven service: its Domain limits, its roles as the plan declares them, and its
-// online report - the same three things its first start was.
-//
-// THE DEAD INSTANCE'S ROOTS ARE CLOSED FIRST. They died with it, and the executor writes the
-// replacement's new client ends into the same slots - so a slot not emptied first would be a live
-// handle overwritten, and the broker would go on minting from a root nobody serves.
-fn relaunch_planned(broker: &mut Broker, idx: usize, state: &mut [State; N], channels: &mut [u64; N], procs: &mut [u64; N], buf: &mut [u8]) -> bool {
-	broker.kept.release_serve_roots(idx);
-	let Some((manager_side, service_side)) = channel() else { return false };
-	let proc: i64 = bootstrap::launch_service_from_volume(broker.process, MANIFEST[idx].name, MANIFEST[idx].program, service_side);
-	let tpm_admin: u64 = broker.kept.end_of(b"tpm_service", b"ADMIN");
-	if proc < 0 {
-		close(manager_side);
-		return false;
-	}
-	// ONE ROLE A PLAN CANNOT CARRY: AdminService's journal is its directory, scoped again for the replacement
-	// exactly as it was for the first start - never the admin root the factory arm would otherwise mint from.
-	let storage_admin: u64 = broker.storage_admin;
-	let mut external = |role: &Role| -> Option<(Vec<u8>, u64)> {
-		// THE ROLES ONLY THIS SUPERVISOR CAN FILL, answered as the first start answered them.
-		if let Some(filled) = supervisor_role(MANIFEST[idx].name, role, proc as u64, tpm_admin) {
-			return Some(filled);
-		}
-		if MANIFEST[idx].name == b"admin_service" && role.tag == b"JOURNAL" {
-			let scoped: u64 = bootstrap::open_storage_directory(storage_admin, bootstrap::ADMIN_JOURNAL_DIRECTORY);
-			let narrowed: i64 = if scoped != 0 { duplicate(scoped, RIGHT_SEND | RIGHT_RECEIVE | RIGHT_WAIT | RIGHT_TRANSFER) } else { 0 };
-			if scoped != 0 {
-				close(scoped);
-			}
-			return Some((role.tag.to_vec(), if narrowed > 0 { narrowed as u64 } else { 0 }));
-		}
-		None
-	};
-	let mut follow = |_role: &Role| -> Vec<u64> { Vec::new() };
-	if !bootstrap::deliver_roles(manager_side, idx, &mut broker.kept, &mut external, &mut follow) {
-		close(proc as u64);
-		close(manager_side);
-		return false;
-	}
-	match recv_blocking(manager_side, buf) {
-		Received::Message { .. } => {}
-		Received::Closed => {
-			close(proc as u64);
-			close(manager_side);
-			return false;
-		}
-	}
-	channels[idx] = manager_side;
-	procs[idx] = proc as u64;
-	// SAFETY: `procs[idx]` is the Process handle this function just stored.
-	let epoch: u64 = unsafe { epoch_of(procs[idx]) };
-	broker.lifecycle.record(idx, State::Starting, State::Ready, epoch, Reason::ReportedReady);
-	state[idx] = State::Ready;
-	if MANIFEST[idx].name == b"acpi_service" {
-		hand_acpi_admin(&broker.kept, channels);
-	}
-	true
-}
-
-// Drive one canary CHECK to its verdict: send the command, then serve the RESOLVE
-// requests the canary's client machinery sends back on the same channel until its
-// non-resolve reply (the verdict) arrives. Both sides are single-threaded, so the
-// interleaving is deterministic. Returns the verdict length in `buf` (0 = the canary
-// died mid-check).
-fn drive_check(canary_ctrl: u64, broker: &Broker, state: &[State; N], buf: &mut [u8]) -> usize {
-	if !send_blocking(canary_ctrl, b"CHECK", 0) {
-		return 0;
+#[unsafe(no_mangle)]
+pub extern "C" fn __user_main(bootstrap: u64) -> ! {
+	let mut supervisor = Supervisor::new(receive_boot(bootstrap));
+	#[cfg(feature = "development")]
+	supervisor.read_boot_drill();
+	if supervisor.boot.selftest {
+		supervisor.drills();
 	}
 	loop {
-		match recv_blocking(canary_ctrl, buf) {
-			Received::Message { len, .. } if is_resolve(&buf[..len]) => {
-				// Copy the request out of `buf`: serve_resolve round-trips reuse it.
-				let mut req: [u8; 64] = [0u8; 64];
-				let rlen: usize = len.min(req.len());
-				req[..rlen].copy_from_slice(&buf[..rlen]);
-				serve_resolve(canary_ctrl, b"watchdog_probe", &req[..rlen], broker, state);
-			}
-			Received::Message { len, .. } => return len,
-			Received::Closed => return 0,
-		}
-	}
-}
-
-// A proto Transport for the drill's PermissionManager round-trip. The supervisor is
-// both the CALLER of the `run` op and the BROKER PermissionManager re-resolves its
-// dead config grant through mid-request - a plain blocking call would deadlock the
-// two single-threaded processes - so this transport serves the RESOLVE requests
-// arriving on PermissionManager's control channel while it waits for the typed
-// reply. (Only the drill wires this cycle; live callers - the shell, the console -
-// are not the broker, so their calls stay plain ChannelTransport.)
-struct DrillTransport<'a> {
-	perm: u64,
-	pm_ctrl: u64,
-	broker: &'a Broker,
-	state: &'a [State; N],
-}
-
-impl proto::codec::Transport for DrillTransport<'_> {
-	fn call(&mut self, request: &[u8], request_handles: &[u64], reply_handles: &mut proto::codec::Handles, _deadline: u64) -> Result<Vec<u8>, proto::codec::TransportError> {
-		if !send_caps_blocking(self.perm, request, request_handles) {
-			return Err(proto::codec::TransportError::SendRefused);
-		}
-		let mut buf: [u8; 64] = [0u8; 64];
-		loop {
-			let pair: [u64; 2] = [self.perm, self.pm_ctrl];
-			match wait_any(&pair, 0) {
-				1 => {
-					if let Polled::Message { len, .. } = try_recv(self.pm_ctrl, &mut buf) {
-						if is_resolve(&buf[..len]) {
-							serve_resolve(self.pm_ctrl, b"permission_manager", &buf[..len], self.broker, self.state);
-						}
-					}
-				}
-				0 => match recv_vec_caps_blocking(self.perm, reply_handles) {
-					ReceivedVecCaps::Message { bytes } => return Ok(bytes),
-					ReceivedVecCaps::Closed => return Err(proto::codec::TransportError::PeerClosed),
-					ReceivedVecCaps::Failed | ReceivedVecCaps::TimedOut => return Err(proto::codec::TransportError::ReceiveFailed),
-				},
-				_ => return Err(proto::codec::TransportError::ReceiveFailed),
-			}
-		}
-	}
-
-	// Same reason as `DeadlineTransport`: these came from the kernel, so nothing else closes them.
-	fn discard_handles(&mut self, handles: &[u64]) {
-		for &handle in handles {
-			close(handle);
-		}
-	}
-}
-
-// Sleep for `ticks` by waiting on the never-written `park` channel until the deadline
-// passes. A bounded one-shot wait that sleeps the thread at ~0% CPU; the test scheduler
-// advances the finite deadline, so the sleep is deterministic under test.
-fn sleep_ticks(park: u64, ticks: u64) {
-	if park == 0 {
-		return;
-	}
-	wait(park, clock() + ticks);
-}
-
-// Stand as the supervisor after bring-up. Each iteration builds a wait set from every
-// live control channel - the Running services' (kind 0), the canary's (kind 1), the
-// shell's admin channel (kind 2), and SystemGraphService's stats channel (kind 3) - and
-// blocks on all of them at once with no deadline, so the supervisor sleeps at ~0% CPU
-// until one needs attention. A control channel MESSAGE is a broker RESOLVE (a component
-// re-resolving a granted service name - answered with a fresh connection to the live
-// instance); a service or the canary peer-closing means it crashed. A crashed service
-// under the transparent restart policy (ConfigService) is restarted per the ladder and
-// its clients reconnect through the broker; any other service is recorded Failed and
-// dropped from the wait set. The canary is restarted per policy; an admin message
-// drives a reverse-dependency stop; a stats request is answered over the `supervisor`
-// interface. Returns when nothing is left to watch.
-fn supervise(power: u64, system: u64, state: &mut [State; N], desired: &mut [Desired; N], channels: &mut [u64; N], sup: &mut [Supervised; N], reason: &[String; N], procs: &mut [u64; N], package: &Package, broker: &mut Broker, canary_proc: &mut u64, canary_ctrl: &mut u64, canary_sup: &mut Supervised, policy: &Policy, admin_server: u64, admin_server2: u64, admin_server3: u64, stats_server: u64, stats_server2: u64, drivers: &[(&'static [u8], bool)], log_client: u64, park: u64, device_manager_domain: &mut u64, buf: &mut [u8]) {
-	unsafe {
-		// THE SLEEP: served here, its transaction driven from this loop's one wait - see `sleep`. Its connection to
-		// ProcessService's supervisor root is minted once, now that ProcessService is up; SystemManager is the channel
-		// this process was started with.
-		let freeze_client: u64 = if broker.process != 0 { service_connect(broker.process).unwrap_or(0) } else { 0 };
-		let mut sleeper = sleep::Sleeper::new(freeze_client, system);
-		// AN ANSWER THE SLEEP AWAITS CAN OUTGROW `buf`: the entry's report lists every core, DeviceManager's lists name
-		// bindings. Received whole here.
-		let mut answer_buf: Vec<u8> = alloc::vec![0u8; 16 * 1024];
-		let mut admin: u64 = admin_server;
-		let mut admin2: u64 = admin_server2;
-		// The console's, which every shell it spawns holds a duplicate of. One request at a time
-		// like the other two, and answered by the same handler: a shell asking to stop the machine
-		// is the same request whichever channel it arrives on.
-		let mut admin3: u64 = admin_server3;
-		let mut stats: u64 = stats_server;
-		let mut stats2: u64 = stats_server2;
-		loop {
-			// N services, the canary, the four supervisor channels plus the console's, and the watchdog service's
-			// liveness channel.
-			const SLOTS: usize = N + 10 + sleep::MAX_SLEEP_CLIENTS + shutdown::MAX_SHUTDOWN_CLIENTS + restore::MAX_RESTORE_CLIENTS;
-			let mut handles: [u64; SLOTS] = [0u64; SLOTS];
-			let mut kinds: [u8; SLOTS] = [0u8; SLOTS];
-			let mut idxs: [usize; SLOTS] = [0usize; SLOTS];
-			let mut targets: [sleep::Target; 2] = [sleep::Target::Process; 2];
-			let mut count: usize = 0;
-			let mut i: usize = 0;
-			while i < N {
-				if state[i] == State::Ready && channels[i] != 0 {
-					handles[count] = channels[i];
-					kinds[count] = 0;
-					idxs[count] = i;
-					count += 1;
-				}
-				i += 1;
-			}
-			if *canary_ctrl != 0 {
-				handles[count] = *canary_ctrl;
-				kinds[count] = 1;
-				count += 1;
-			}
-			if admin != 0 {
-				handles[count] = admin;
-				kinds[count] = 2;
-				count += 1;
-			}
-			if stats != 0 {
-				handles[count] = stats;
-				kinds[count] = 3;
-				count += 1;
-			}
-			if admin2 != 0 {
-				handles[count] = admin2;
-				kinds[count] = 4;
-				count += 1;
-			}
-			if stats2 != 0 {
-				handles[count] = stats2;
-				kinds[count] = 5;
-				count += 1;
-			}
-			if admin3 != 0 {
-				handles[count] = admin3;
-				kinds[count] = 6;
-				count += 1;
-			}
-			// THE LIVENESS CHANNEL, loaded afresh each round: a relaunch of the watchdog service replaces it. NO `alive` IS
-			// ANSWERED WHILE A SLEEP'S TRANSACTION RUNS - the watchdog service set its longest timeouts at the announcement.
-			let liveness: u64 = LIVENESS.load(core::sync::atomic::Ordering::Relaxed);
-			if liveness != 0 && !sleeper.running() {
-				handles[count] = liveness;
-				kinds[count] = 7;
-				count += 1;
-			}
-			// AND THE BMC SERVICE'S STATUS CHANNEL, loaded afresh each round for the same reason.
-			let status: u64 = STATUS.load(core::sync::atomic::Ordering::Relaxed);
-			if status != 0 {
-				handles[count] = status;
-				kinds[count] = 8;
-				count += 1;
-			}
-			// THE SLEEP'S CLIENTS, and the channels its transaction awaits an answer on that are not control channels.
-			for (slot, client) in sleep::SLEEP_CLIENTS.iter().enumerate() {
-				let near: u64 = client.load(core::sync::atomic::Ordering::Relaxed);
-				if near != 0 {
-					handles[count] = near;
-					kinds[count] = 9;
-					idxs[count] = slot;
-					count += 1;
-				}
-			}
-			// THE ORDERLY POWER-OFF'S CLIENTS.
-			for client in shutdown::SHUTDOWN_CLIENTS.iter() {
-				let near: u64 = client.load(core::sync::atomic::Ordering::Relaxed);
-				if near != 0 {
-					handles[count] = near;
-					kinds[count] = 11;
-					count += 1;
-				}
-			}
-			// A RESTORE'S DOOR.
-			for client in restore::RESTORE_CLIENTS.iter() {
-				let near: u64 = client.load(core::sync::atomic::Ordering::Relaxed);
-				if near != 0 {
-					handles[count] = near;
-					kinds[count] = 12;
-					count += 1;
-				}
-			}
-			for (at, (channel, target)) in sleeper.wait_handles().into_iter().take(2).enumerate() {
-				handles[count] = channel;
-				kinds[count] = 10;
-				idxs[count] = at;
-				targets[at] = target;
-				count += 1;
-			}
-			if count == 0 {
-				return;
-			}
-			let ready: i64 = wait_any(&handles[..count], sleeper.deadline());
-			if ready == ERR_TIMED_OUT {
-				sleeper.expire();
-				settle_sleep(&mut sleeper, power, policy, broker, state, channels, sup, procs, &mut stats, log_client, park, device_manager_domain, buf);
-				continue;
-			}
-			if ready < 0 {
-				return;
-			}
-			let r: usize = ready as usize;
-			match kinds[r] {
-				0 => {
-					// A real service's control channel fired: a message is a broker RESOLVE
-					// (answered with a fresh connection); a peer-close means it crashed - a
-					// service under the transparent restart policy is restarted per the
-					// ladder (its clients reconnect through the broker), any other is
-					// recorded Failed and dropped from the wait set.
-					let idx: usize = idxs[r];
-					// A CHANNEL THE SLEEP AWAITS AN ANSWER ON is read into the larger buffer, and only its answer is taken
-					// here - a RESOLVE or a goodbye arriving meanwhile goes the ordinary way on the next pass.
-					if sleeper.awaits(sleep::Target::Service(idx)) {
-						match try_recv(channels[idx], &mut answer_buf) {
-							Polled::Message { len, handle } if !is_resolve(&answer_buf[..len]) && !is_goodbye(&answer_buf[..len]) => {
-								if handle != 0 {
-									close(handle);
-								}
-								let answer: Vec<u8> = answer_buf[..len].to_vec();
-								sleeper.answer(sleep::Target::Service(idx), &answer);
-								settle_sleep(&mut sleeper, power, policy, broker, state, channels, sup, procs, &mut stats, log_client, park, device_manager_domain, buf);
-								continue;
-							}
-							Polled::Message { len, handle } => {
-								// Not the answer: served as the ordinary loop serves it.
-								let n = len.min(buf.len());
-								buf[..n].copy_from_slice(&answer_buf[..n]);
-								if is_resolve(&buf[..n]) {
-									let mut req: [u8; 64] = [0u8; 64];
-									let rlen: usize = n.min(req.len());
-									req[..rlen].copy_from_slice(&buf[..rlen]);
-									serve_resolve(channels[idx], MANIFEST[idx].name, &req[..rlen], broker, state);
-								} else if handle != 0 {
-									close(handle);
-								}
-								continue;
-							}
-							Polled::Empty => continue,
-							// A close is the crash the arms below handle, read again there.
-							Polled::Closed => {}
-						}
-					}
-					match try_recv(channels[idx], buf) {
-						Polled::Message { len, .. } if is_resolve(&buf[..len]) => {
-							// Copy the request out of `buf`: serve_resolve reuses it.
-							let mut req: [u8; 64] = [0u8; 64];
-							let rlen: usize = len.min(req.len());
-							req[..rlen].copy_from_slice(&buf[..rlen]);
-							serve_resolve(channels[idx], MANIFEST[idx].name, &req[..rlen], broker, state);
-						}
-						Polled::Message { len, .. } if is_goodbye(&buf[..len]) => {
-							// A deliberate exit (the shell on logout), not a crash: record a
-							// clean stop and drop it from the wait set. ConsoleService reloads a
-							// fresh shell on the VT, so nothing here restarts it.
-							emit_event(log_client, MANIFEST[idx].name, b"exited");
-							broker.lifecycle.record(idx, state[idx], State::Stopped, epoch_of(procs[idx]), Reason::StopRequested);
-							desired[idx] = Desired::Stopped;
-							state[idx] = State::Stopped;
-							channels[idx] = 0;
-						}
-						// A SERVICE THAT DIES WHILE A SLEEP'S TRANSACTION RUNS is not restarted until the transaction has ended:
-						// every launch reads the volume, and the volume's driver may be suspended. An answer it owed fails
-						// its step.
-						Polled::Closed if sleeper.running() => {
-							emit_event(log_client, MANIFEST[idx].name, b"crashed");
-							console_report(MANIFEST[idx].name, b"crashed during a sleep's transaction - restarted once it has ended");
-							sleeper.lost(sleep::Target::Service(idx));
-							broker.lifecycle.record(idx, state[idx], State::Failed, epoch_of(procs[idx]), Reason::Faulted);
-							state[idx] = State::Failed;
-							sup[idx].failure = Failure::Crashed;
-							channels[idx] = 0;
-							if MANIFEST[idx].restart == Restart::Transparent {
-								sleeper.deferred.push(idx);
-							}
-						}
-						Polled::Closed => {
-							emit_event(log_client, MANIFEST[idx].name, b"crashed");
-							console_report(MANIFEST[idx].name, b"crashed");
-							if MANIFEST[idx].restart == Restart::Transparent {
-								if restart_service(broker, idx, state, channels, procs, sup, &mut stats, policy.restart_budget, park, device_manager_domain, buf) {
-									emit_event(log_client, MANIFEST[idx].name, b"restarted");
-									console_report(MANIFEST[idx].name, b"restarted");
-								} else {
-									emit_event(log_client, MANIFEST[idx].name, b"escalated");
-									console_report(MANIFEST[idx].name, b"escalated");
-								}
-							} else {
-								// A CRASHED MANAGER'S SUBTREE GOES WITH IT, whatever the restart
-								// policy says about the manager itself.
-								//
-								// The only `domain_kill` for DeviceManager's child Domain lived
-								// inside `restart_service`, which the supervisor calls only for
-								// `Restart::Transparent` - and DeviceManager is declared
-								// `escalate`. So its REAL crash took this branch, recorded `Failed`,
-								// dropped the channel, and left every driver process it had spawned
-								// alive, each still holding a device claim, with nothing left that
-								// could tear them down. That state has to be gone before either
-								// reconstruction or escalation, and killing the Domain is what
-								// removes it: the claims are released as the handle tables close.
-								if MANIFEST[idx].name == b"device_manager" && *device_manager_domain != 0 {
-									domain_kill(*device_manager_domain);
-									close(*device_manager_domain);
-									*device_manager_domain = 0;
-									console_report(MANIFEST[idx].name, b"its driver subtree was killed with it");
-								}
-								broker.lifecycle.record(idx, state[idx], State::Failed, epoch_of(procs[idx]), Reason::Faulted);
-								state[idx] = State::Failed;
-								sup[idx].failure = Failure::Crashed;
-								channels[idx] = 0;
-							}
-						}
-						_ => {}
-					}
-				}
-				1 => {
-					// The canary's control channel fired: a message is a broker RESOLVE (the
-					// canary is a standing client too); a peer-close means it crashed, so
-					// restart it per policy (escalating once the budget is spent).
-					match try_recv(*canary_ctrl, buf) {
-						Polled::Message { len, .. } if is_resolve(&buf[..len]) => {
-							let mut req: [u8; 64] = [0u8; 64];
-							let rlen: usize = len.min(req.len());
-							req[..rlen].copy_from_slice(&buf[..rlen]);
-							serve_resolve(*canary_ctrl, b"watchdog_probe", &req[..rlen], broker, state);
-						}
-						Polled::Closed => {
-							if restart_canary(package, canary_proc, canary_ctrl, canary_sup, Failure::Crashed, policy.restart_budget, park, buf) {
-								emit_event(log_client, b"watchdog_probe", b"restarted");
-								console_report(b"watchdog_probe", b"restarted");
-							} else {
-								emit_event(log_client, b"watchdog_probe", b"escalated");
-								console_report(b"watchdog_probe", b"escalated");
-							}
-						}
-						_ => {}
-					}
-				}
-				2 => {
-					// The shell asked to stop a service; tear down its dependents first.
-					if !handle_admin(admin, power, policy.shutdown_notice_ticks, &mut sleeper, broker, state, desired, channels, sup, procs, &mut stats, log_client, buf) {
-						admin = 0;
-					}
-				}
-				3 => {
-					// SystemGraphService queried the supervisor state; answer one request.
-					if !serve_stats_once(stats, state, desired, procs, &broker.lifecycle, sup, reason, canary_sup, drivers, sleeper.failure(), buf) {
-						stats = 0;
-					}
-				}
-				4 => {
-					// The sandboxed `stop` tool (granted the supervisor capability) asked to
-					// stop a service over its own admin channel; tear down its dependents first.
-					if !handle_admin(admin2, power, policy.shutdown_notice_ticks, &mut sleeper, broker, state, desired, channels, sup, procs, &mut stats, log_client, buf) {
-						admin2 = 0;
-					}
-				}
-				5 => {
-					// The sandboxed `lssvc` tool (granted the services capability) queried the
-					// supervisor state over its own status channel; answer one request.
-					if !serve_stats_once(stats2, state, desired, procs, &broker.lifecycle, sup, reason, canary_sup, drivers, sleeper.failure(), buf) {
-						stats2 = 0;
-					}
-				}
-				6 => {
-					// A shell ConsoleService spawned - the replacement a logout puts on the primary
-					// VT - asking to stop a service or to stop the machine.
-					if !handle_admin(admin3, power, policy.shutdown_notice_ticks, &mut sleeper, broker, state, desired, channels, sup, procs, &mut stats, log_client, buf) {
-						admin3 = 0;
-					}
-				}
-				7 => {
-					// The watchdog service asked whether this loop runs: answered at once. Its channel closing is the
-					// service ending - the end is dropped unless a relaunch already replaced it.
-					if !serve_liveness(liveness, buf) && LIVENESS.compare_exchange(liveness, 0, core::sync::atomic::Ordering::Relaxed, core::sync::atomic::Ordering::Relaxed).is_ok() {
-						close(liveness);
-					}
-				}
-				9 => {
-					// A `system-sleep` request - or a client that closed.
-					let near: u64 = handles[r];
-					let image: u64 = index_of(b"hibernation_service").filter(|&index| state[index] == State::Ready).map_or(0, |index| channels[index]);
-					sleep::serve(near, &mut sleeper, buf, image);
-				}
-				12 => restore::serve(handles[r], channels, state, buf),
-				11 => {
-					// THE ORDERLY POWER-OFF, ASKED THROUGH `system-shutdown`: answered, then taken as the admin door's is -
-					// ending a sleep's transaction at its next step, or run now.
-					if shutdown::serve(handles[r], buf) {
-						console_report(b"system-shutdown", b"asked for the orderly power-off");
-						if sleeper.running() {
-							sleeper.end_by(sleep::Door { name: alloc::string::String::from("system-shutdown's power-off"), action: POWER_OFF });
-						} else {
-							run_power_verb(POWER_OFF, false, power, policy.shutdown_notice_ticks, state, channels, sup, procs, log_client, buf);
-						}
-					}
-				}
-				10 => {
-					// AN ANSWER THE SLEEP'S TRANSACTION AWAITS from ProcessService's supervisor root or SystemManager.
-					let target = targets[idxs[r]];
-					match try_recv(handles[r], &mut answer_buf) {
-						Polled::Message { len, handle } => {
-							if handle != 0 {
-								close(handle);
-							}
-							let answer: Vec<u8> = answer_buf[..len].to_vec();
-							sleeper.answer(target, &answer);
-						}
-						Polled::Closed => sleeper.lost(target),
-						Polled::Empty => {}
-					}
-				}
-				_ => {
-					// The BMC service asked for the status - whether the boot has settled. Its channel closing is that
-					// service ending, and the end is dropped unless a relaunch already replaced it.
-					if !serve_stats_once(status, state, desired, procs, &broker.lifecycle, sup, reason, canary_sup, drivers, sleeper.failure(), buf) && STATUS.compare_exchange(status, 0, core::sync::atomic::Ordering::Relaxed, core::sync::atomic::Ordering::Relaxed).is_ok() {
-						close(status);
-					}
-				}
-			}
-			// THE SLEEP'S TRANSACTION, as far as the answers in allow - and what its end owes.
-			settle_sleep(&mut sleeper, power, policy, broker, state, channels, sup, procs, &mut stats, log_client, park, device_manager_domain, buf);
-		}
-	}
-}
-
-// ADVANCE THE SLEEP'S TRANSACTION, and when it has ended: the services it kept from restarting are restarted, and an
-// orderly sequence it was ended by runs now.
-#[allow(clippy::too_many_arguments)]
-fn settle_sleep(sleeper: &mut sleep::Sleeper, power: u64, policy: &Policy, broker: &mut Broker, state: &mut [State; N], channels: &mut [u64; N], sup: &mut [Supervised; N], procs: &mut [u64; N], stats: &mut u64, log_client: u64, park: u64, device_manager_domain: &mut u64, buf: &mut [u8]) {
-	let Some(ended) = sleeper.drive(state, channels) else { return };
-	for idx in core::mem::take(&mut sleeper.deferred) {
-		if restart_service(broker, idx, state, channels, procs, sup, stats, policy.restart_budget, park, device_manager_domain, buf) {
-			emit_event(log_client, MANIFEST[idx].name, b"restarted");
-			console_report(MANIFEST[idx].name, b"restarted");
-		} else {
-			emit_event(log_client, MANIFEST[idx].name, b"escalated");
-			console_report(MANIFEST[idx].name, b"escalated");
-		}
-	}
-	if let Some(door) = ended.door {
-		run_power_verb(door.action, false, power, policy.shutdown_notice_ticks, state, channels, sup, procs, log_client, buf);
-	}
-}
-
-// Handle one admin request from the shell: the bare name of a service to stop. An
-// unknown name (or one already down) gets a NOTFOUND reply; otherwise the service and
-// its dependents are torn down and the newline-joined list of what stopped is replied
-// for the shell to print. Returns false once the admin channel's peer (the shell) is
-// gone, so the supervisor drops it from its wait set.
-fn handle_admin(admin: u64, power: u64, notice_ticks: u64, sleeper: &mut sleep::Sleeper, broker: &mut Broker, state: &mut [State; N], desired: &mut [Desired; N], channels: &mut [u64; N], sup: &mut [Supervised; N], procs: &mut [u64; N], stats_server: &mut u64, log_client: u64, buf: &mut [u8]) -> bool {
-	let len: usize = match recv_blocking(admin, buf) {
-		Received::Message { len, .. } => len,
-		Received::Closed => return false,
-	};
-	// Copy the name out of `buf`, since the teardown reuses it to drain control channels.
-	let mut namebuf: [u8; 64] = [0u8; 64];
-	let nlen: usize = len.min(namebuf.len()).min(buf.len());
-	namebuf[..nlen].copy_from_slice(&buf[..nlen]);
-	let name: &[u8] = &namebuf[..nlen];
-	// A SLEEP'S TRANSACTION IS RUNNING: the orderly sequence is taken at once and ends it at its next step - it runs
-	// once the transaction has ended - and any other request that would start, stop or restart a service is refused as
-	// a transaction already running.
-	if sleeper.running() {
-		if name == b"!poweroff" || name == b"!reboot" {
-			let action: u64 = if name == b"!poweroff" { POWER_OFF } else { POWER_REBOOT };
-			sleeper.end_by(sleep::Door { name: alloc::format!("the admin channel's {}", core::str::from_utf8(name).unwrap_or("power verb")), action });
-		} else {
-			send_blocking(admin, b"SLEEPING", 0);
-		}
-		return true;
-	}
-	// A power verb (the shell's graceful `poweroff` / `reboot`): the reserved names
-	// `!poweroff` / `!reboot` (a real service name can never start with `!`) mean tear
-	// the whole service tree down in reverse-dependency order - flushing LogService's
-	// last journal batch first - then power the machine off (or reboot) from here, so no
-	// service is killed while a dependent still needs it. system_power does not return;
-	// if it somehow does (an unsupported machine), the loop stays alive.
-	// THE WATCHDOG GATE'S HOOK, in a development build alone: `alive` goes unanswered from here on and nothing else
-	// changes, so the timer's expiry is the hardware's doing. A shipping build does not have the verb, and the name
-	// falls through to the not-found answer below.
-	#[cfg(feature = "development")]
-	if name == b"!liveness-silence" {
-		LIVENESS_SILENT.store(true, core::sync::atomic::Ordering::Relaxed);
-		debug_write(b"service_manager: supervisor-liveness answers stopped (development hook)\n");
-		send_blocking(admin, b"LIVENESS SILENT", 0);
-		return true;
-	}
-	#[cfg(feature = "development")]
-	if name == b"!sleep-hang" {
-		SLEEP_HANG.store(true, core::sync::atomic::Ordering::Relaxed);
-		debug_write(b"service_manager: the next sleep's resume will hang after the drivers (development hook)\n");
-		send_blocking(admin, b"SLEEP HANG ARMED", 0);
-		return true;
-	}
-	// AND ITS CRASH: `!crash <service>` SIG_KILLs a running service's process, so the standing loop sees its
-	// control channel close and restarts it as it restarts any crash - the watchdog gate's service death.
-	#[cfg(feature = "development")]
-	if let Some(wanted) = name.strip_prefix(b"!crash ") {
-		match index_of(wanted) {
-			Some(target) if state[target] == State::Ready && procs[target] != 0 => {
-				signal(procs[target], SIG_KILL);
-				send_blocking(admin, b"CRASHED", 0);
-			}
-			_ => {
-				send_blocking(admin, b"NOTFOUND", 0);
-			}
-		}
-		return true;
-	}
-	// AND THE REBOOT WITHOUT ITS NOTICE: `!reboot-without-notice` is the orderly reboot with the shutdown notice left
-	// out, so a timer that survives the reset keeps what it was armed with - the BMC watchdog gate's case that can fail.
-	#[cfg(feature = "development")]
-	let without_notice = name == b"!reboot-without-notice";
-	#[cfg(not(feature = "development"))]
-	let without_notice = false;
-	if name == b"!poweroff" || name == b"!reboot" || without_notice {
-		let action: u64 = if name == b"!poweroff" { POWER_OFF } else { POWER_REBOOT };
-		run_power_verb(action, without_notice, power, notice_ticks, state, channels, sup, procs, log_client, buf);
-		return true;
-	}
-	// `+name` starts a service that was stopped, the inverse of the bare name below. The
-	// reserved prefix follows the power verbs' `!`: a real service name can never begin
-	// with one, so the verb needs no separate field and an old client cannot stumble into
-	// it. Refused unless the service is stopped AND this supervisor can bring it back -
-	// which is the same question as whether its clients resolve it by name, since a
-	// replacement nobody can re-resolve is a service its clients cannot reach.
-	if let Some(wanted) = name.strip_prefix(b"+") {
-		match index_of(wanted) {
-			Some(target) if start_stopped_service(broker, target, state, channels, procs, sup, stats_server, buf) => {
-				// WHAT WAS ASKED FOR, recorded beside what was observed. The operator asking for
-				// a service back is the only thing that can undo the `stopped` the stop below
-				// set; without this the two fields disagree for the rest of the boot, and the
-				// disagreement is what a drift check would report as a fault.
-				desired[target] = Desired::Running;
-				emit_event(log_client, MANIFEST[target].name, b"started");
-				console_report(MANIFEST[target].name, b"started");
-				let mut reply: Vec<u8> = Vec::new();
-				reply.extend_from_slice(b"STARTED\n");
-				reply.extend_from_slice(MANIFEST[target].name);
-				send_blocking(admin, &reply, 0);
-			}
-			_ => {
-				send_blocking(admin, b"NOTSTARTED", 0);
-			}
-		}
-		return true;
-	}
-	match index_of(name) {
-		Some(target) if state[target] == State::Ready => {
-			let stopped: Vec<u8> = stop_subtree(target, state, desired, &mut broker.lifecycle, channels, sup, procs, log_client, buf);
-			let mut reply: Vec<u8> = Vec::new();
-			reply.extend_from_slice(b"STOPPED\n");
-			reply.extend_from_slice(&stopped);
-			send_blocking(admin, &reply, 0);
-		}
-		_ => {
-			send_blocking(admin, b"NOTFOUND", 0);
-		}
-	}
-	true
-}
-
-// THE ORDERLY SEQUENCE: the service tree torn down in reverse-dependency order - the shutdown notice first, unless the
-// development hook leaves it out - and the machine powered off or rebooted through SystemManager's service. Whichever
-// door it came in by: an admin channel's verb at once, or one a sleep's transaction took, once that has ended.
-#[allow(clippy::too_many_arguments)]
-fn run_power_verb(action: u64, without_notice: bool, power: u64, notice_ticks: u64, state: &mut [State; N], channels: &mut [u64; N], sup: &mut [Supervised; N], procs: &mut [u64; N], log_client: u64, buf: &mut [u8]) {
-	let notice: proto::system::ShutdownAction = if action == POWER_REBOOT { proto::system::ShutdownAction::Reboot } else { proto::system::ShutdownAction::PowerOff };
-	// SAID AS IT BEGINS, whichever door it came in by: what happens to the machine from here on is this sequence's.
-	print(if action == POWER_REBOOT { b"supervisor: the orderly reboot begins\n" } else { b"supervisor: the orderly power-off begins\n" });
-	if without_notice {
-		debug_write(b"service_manager: the shutdown notice is skipped (development hook)\n");
-	}
-	shutdown_all(state, channels, sup, procs, log_client, notice, if without_notice { None } else { Some(notice_ticks) }, buf);
-	// Say so before doing it. Powering off destroys the evidence of why: the machine
-	// stops, QEMU exits 0 with no reset and no fault, and from outside that is
-	// indistinguishable from a clean shutdown - which is how a suite came to end
-	// mid-run with nothing naming who ended it. The comment on the self-test path
-	// above already knew this ("system_power would stop QEMU mid-suite"); the knowledge
-	// just never reached the log.
-	debug_write(b"service_manager: power verb - shutting down\n");
-	// THROUGH THE SERVICE THAT HOLDS THE AUTHORITY, not through the syscall.
-	//
-	// `power` is a CLIENT CHANNEL of the `system_power` service SystemManager serves - it
-	// stopped being a root-Domain handle when that authority became a service. The syscall
-	// this used to call looks its argument up as a Domain carrying MANAGE, so it answered
-	// with an error every time: every `shutdown` tore the whole service tree down and then
-	// LEFT THE MACHINE RUNNING, with the kernel printing `halting` and QEMU still alive.
-	// The keyboard driver's Power key has always gone through the client and has always
-	// worked, which is how one of the two holders of this authority stayed correct.
-	//
-	// The call RETURNS ONLY WHEN IT FAILED - a machine that stops does not come back - so
-	// what follows is the refusal path, and this process is the last thing running: if it
-	// does not say so, nothing will.
-	let stopped = if action == POWER_REBOOT { system_power::Client::new(ChannelTransport { chan: power }).reboot() } else { system_power::Client::new(ChannelTransport { chan: power }).power_off() };
-	match stopped {
-		Some(Ok(())) => debug_write(b"service_manager: the machine did not stop, and the power service reported no error\n"),
-		Some(Err(_)) => debug_write(b"service_manager: the power service refused to stop the machine\n"),
-		None => debug_write(b"service_manager: the power service did not answer; the machine is still running\n"),
-	};
-}
-
-// Tear down a service and every component that transitively depends on it, dependents
-// first. The scope is the target plus its reverse-dependency closure, minus the shell
-// (the controlling terminal is exempt: force-killing the issuing client is hostile, and
-// its Process handle is not held here anyway). Components are stopped in reverse-
-// topological order - repeatedly a current leaf of the scoped subgraph, one nothing in
-// scope still depends on - so a dependent always stops before its dependency. A service
-// is stopped by killing its process (services serve on their SERVE channels and ignore
-// their bootstrap, so the cooperative STOP protocol does not reach them) and draining
-// its control channel to the peer-close. Returns the newline-joined names of everything
-// stopped, in teardown order.
-fn stop_subtree(target: usize, state: &mut [State; N], desired: &mut [Desired; N], lifecycle: &mut LifecycleLog, channels: &mut [u64; N], sup: &mut [Supervised; N], procs: &[u64; N], log_client: u64, buf: &mut [u8]) -> Vec<u8> {
-	unsafe {
-		let mut scope: [bool; N] = [false; N];
-		scope[target] = true;
-		// Fixpoint: add any Running component that depends on something already in scope,
-		// until nothing new is added - the full reverse-dependency closure of the target.
-		loop {
-			let mut grew: bool = false;
-			let mut i: usize = 0;
-			while i < N {
-				if !scope[i] && state[i] == State::Ready && depends_on_scoped(i, &scope) {
-					scope[i] = true;
-					grew = true;
-				}
-				i += 1;
-			}
-			if !grew {
-				break;
-			}
-		}
-		// Exempt the shell: it transitively depends on everything, so it would always be in
-		// scope, but the issuing terminal must survive (and procs[shell] == 0 regardless).
-		if let Some(sh) = index_of(b"shell") {
-			scope[sh] = false;
-		}
-		let mut stopped: Vec<u8> = Vec::new();
-		loop {
-			let mut progress: bool = false;
-			let mut i: usize = 0;
-			while i < N {
-				if scope[i] && state[i] == State::Ready && !has_running_dependent(i, &scope, state) {
-					if procs[i] != 0 {
-						signal(procs[i], SIG_KILL);
-					}
-					if !drain_closed_within(channels[i], KILL_DRAIN_TICKS, buf) {
-						console_report(MANIFEST[i].name, b"did not end within its bound after SIG_KILL - it is left behind");
-					}
-					if channels[i] != 0 {
-						close(channels[i]);
-						channels[i] = 0;
-					}
-					// ASKED FOR, AND SO RECORDED. A service the operator deliberately stopped is not
-					// a service that went missing, and the two are indistinguishable unless the
-					// desired state says which - which is the whole reason M8 keeps it apart from
-					// the observed one. Only the shell's own logout path was setting it, so every
-					// `stop <service>` left a service reading `desired: running, state: stopped`.
-					lifecycle.record(i, state[i], State::Stopped, epoch_of(procs[i]), Reason::StopRequested);
-					desired[i] = Desired::Stopped;
-					state[i] = State::Stopped;
-					sup[i].failure = Failure::Stopped;
-					emit_event(log_client, MANIFEST[i].name, b"stopped");
-					console_report(MANIFEST[i].name, b"stopped");
-					if !stopped.is_empty() {
-						stopped.push(b'\n');
-					}
-					stopped.extend_from_slice(MANIFEST[i].name);
-					progress = true;
-				}
-				i += 1;
-			}
-			if !progress {
-				break;
-			}
-		}
-		stopped
+		supervisor.turn(0);
 	}
 }

@@ -472,7 +472,7 @@ pub extern "C" fn __user_main(bootstrap: u64) -> ! {
 	// root the tool's connections are minted on.
 	let mut roles: [u64; BOOTSTRAP_ROLES.len()] = [0; BOOTSTRAP_ROLES.len()];
 	if let Err(error) = receive_roles(bootstrap, &BOOTSTRAP_ROLES, &mut roles) {
-		fail_bootstrap(bootstrap, error.tag(), error.reason());
+		refuse_role(bootstrap, error);
 	}
 	let (catalogue, status, root) = (roles[0], roles[1], roles[2]);
 	let subscription: u64 = if catalogue != 0 { provider_catalogue::Client::new(ChannelTransport { chan: catalogue }).subscribe(&ProviderKind::Ipmi).unwrap_or(0) } else { 0 };

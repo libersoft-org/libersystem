@@ -3268,9 +3268,9 @@ if [[ -n "$image_graph" ]]; then
 				exit 1
 			fi
 			;;
-		lssvc)
+		lssvc | restartctl)
 			if ! grep -q '^liber_channel_liber_observability_' <<<"$consumer_imports" || grep -Eq 'ChannelClient|ChannelTransport|VecWriter|^liber_channel_impl_liber_observability_' <<<"$consumer_imports"; then
-				echo "build-shared: lssvc bypasses the concrete observability client provider" >&2
+				echo "build-shared: $consumer bypasses the concrete observability client provider" >&2
 				exit 1
 			fi
 			;;

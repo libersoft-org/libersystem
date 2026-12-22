@@ -1743,19 +1743,10 @@ impl AdminService for AdminCall<'_> {
 pub extern "C" fn __user_main(bootstrap: u64) -> ! {
 	let mut buf: [u8; 128] = [0; 128];
 	unsafe {
-		let focus_control: u64 = match recv_blocking(bootstrap, &mut buf) {
-			Received::Message { len, handle } if len >= 5 && &buf[..5] == b"FOCUS" => handle,
-			_ => fail_bootstrap(bootstrap, b"focus", b"input focus channel not delivered"),
-		};
-		let kill_control: u64 = match recv_blocking(bootstrap, &mut buf) {
-			Received::Message { len, handle } if len >= 4 && &buf[..4] == b"KILL" => handle,
-			_ => fail_bootstrap(bootstrap, b"kill", b"emergency input channel not delivered"),
-		};
-		let admin: u64 = match recv_blocking(bootstrap, &mut buf) {
-			Received::Message { len, handle } if len >= 5 && &buf[..5] == b"ADMIN" => handle,
-			_ => fail_bootstrap(bootstrap, b"admin", b"display admin channel not delivered"),
-		};
-		let service: u64 = recv_tagged(bootstrap, &mut buf, b"SERVE").unwrap_or_else(|| fail_bootstrap(bootstrap, b"serve", b"missing serve channel"));
+		let focus_control: u64 = expect_tagged(bootstrap, &mut buf, b"FOCUS");
+		let kill_control: u64 = expect_tagged(bootstrap, &mut buf, b"KILL");
+		let admin: u64 = expect_tagged(bootstrap, &mut buf, b"ADMIN");
+		let service: u64 = require_tagged(bootstrap, &mut buf, b"SERVE");
 		// The DisplayController capability, last in the sequence. `SYS_FRAMEBUFFER_MAP` requires
 		// it; without one this service falls back to whatever the GPU driver offers and takes no
 		// boot framebuffer, which is the same degradation as a machine with no framebuffer at
@@ -1802,7 +1793,7 @@ pub extern "C" fn __user_main(bootstrap: u64) -> ! {
 		let (gpu, display_function): (u64, Option<service_logic::brightness::Function>) = take_published_display(catalogue, providers, &mut buf);
 		let scanout: Scanout = init_scanout(gpu, display_ctl, &mut buf);
 		if !scanout.available() {
-			fail_bootstrap(bootstrap, b"display", b"no framebuffer available");
+			fail_bootstrap(bootstrap, FailureClass::Permanent, b"display", b"no framebuffer available");
 		}
 		send_blocking(bootstrap, b"DisplayService: online", 0);
 		let brightness = brightness::Brightness::new(brightness_catalogue, brightness_root, brightness_control, system_keys);

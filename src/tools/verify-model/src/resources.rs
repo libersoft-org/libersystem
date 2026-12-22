@@ -182,7 +182,7 @@ pub fn parse(text: &str) -> Result<Declaration, String> {
 	Ok(declaration)
 }
 
-pub const GATE_RESOURCES: [(&str, &str); 199] = [
+pub const GATE_RESOURCES: [(&str, &str); 205] = [
 	("acpi", "guest stage:x86_64:r profile:development media volume:x86_64:harness:r"),
 	("aml-emitter", "host"),
 	("arch-profile-aarch64-gicv2-1", "guest stage:aarch64:r profile:shipping media"),
@@ -325,6 +325,7 @@ pub const GATE_RESOURCES: [(&str, &str); 199] = [
 	("perf-anchor", "guest stage:x86_64:r profile:shipping media volume:x86_64:enforcing-required:r"),
 	("power-service", "guest stage:x86_64:r profile:development media volume:x86_64:harness:r"),
 	("power-ups", "guest stage:x86_64:r profile:development media volume:x86_64:harness:r gadget"),
+	("process-launches", "host"),
 	("processor-power", "guest stage:x86_64:r profile:development media volume:x86_64:harness:r"),
 	("profile-sysroot", "host stage:x86_64:r profile:shipping"),
 	("provider-media-order", "guest stage:x86_64:r profile:shipping media"),
@@ -347,10 +348,15 @@ pub const GATE_RESOURCES: [(&str, &str); 199] = [
 	("qemu-tpm-tool", "guest stage:x86_64:r profile:development media volume:x86_64:enforcing-required:r"),
 	("qemu-virtio-iommu-x86_64", "guest stage:x86_64:w profile:shipping media volume:x86_64:enforcing-required:w"),
 	("reproducible-build", "host"),
+	("restartctl", "host"),
 	("rollback-floor-x86_64", "guest stage:x86_64:w profile:shipping media volume:x86_64:enforcing-required:w"),
 	("run-verdict", "host stage:x86_64:w profile:shipping marks:r"),
 	("secure-boot", "guest stage:x86_64:r profile:shipping media volume:x86_64:enforcing-required:r"),
 	("serial-handoff", "guest stage:x86_64:r profile:development media volume:x86_64:enforcing-required:r"),
+	("service-restarts", "guest stage:x86_64:r profile:development media volume:x86_64:enforcing-required:r"),
+	("service-restarts-aarch64", "guest stage:aarch64:r profile:development media volume:aarch64:harness:r"),
+	("service-restarts-riscv64", "guest stage:riscv64:r profile:development media volume:riscv64:harness:r"),
+	("service-supervision", "host"),
 	("shell-large-output", "guest stage:x86_64:r profile:development media volume:x86_64:enforcing-required:r"),
 	("signed-boot", "guest stage:x86_64:r stage:aarch64:r stage:riscv64:r profile:shipping media volume:x86_64:enforcing-required:r"),
 	("single-cap-receive", "host"),

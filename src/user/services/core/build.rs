@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use std::env;
 use std::fs;
 use std::path::PathBuf;
-use system_manifest::{DriverLifecycle, Manifest, MatchPriority, Presence, RoleKind, Stage};
+use system_manifest::{Manifest, MatchPriority, Presence, RoleKind, Stage};
 
 fn main() {
 	common::main();
@@ -23,7 +23,7 @@ fn main() {
 //
 // It replaces `driver_for(&DeviceInfo)` - seven arms of virtio type numbers and one hardcoded PCI
 // address - which is the milestone's third item and the completion gate's first clause. The table
-// carries what a name could not: the lifecycle class, how specific the match is, and the rules
+// carries what a name could not: whether it binds before the volume, how specific the match is, and the rules
 // themselves, which is what everything attached to a binding downstream needs.
 //
 // Generated rather than written because the manifest already knows every driver, and a second
@@ -43,11 +43,9 @@ fn generate_driver_registry(manifest: &Manifest) {
 		if program.development && !development {
 			continue;
 		}
-		// THE ANSWER, NOT THE VOCABULARY. Selection asks whether a driver is needed to mount the
-		// volume and how specific its match is; it never names a lifecycle or a priority. Emitting
-		// the enums instead put four lifecycle names and three priority names in every image, of
-		// which a shipping manifest constructs two and one.
-		let boot_critical = matches!(driver.lifecycle, DriverLifecycle::BootCritical);
+		// THE ANSWER, NOT THE VOCABULARY. Selection asks whether a driver is in `init.pkg`, and so binds
+		// before there is a volume, and how specific its match is; it never names a stage or a priority.
+		let bootstrap = program.stage == Stage::Pinned;
 		let priority = match driver.priority {
 			MatchPriority::Generic => "0 /* generic */",
 			MatchPriority::Exact => "1 /* exact */",
@@ -74,7 +72,7 @@ fn generate_driver_registry(manifest: &Manifest) {
 		let heartbeat = option32(driver.heartbeat_deadline);
 		let suspend = option32(driver.suspend_deadline);
 		entries.push_str(&format!(
-			"\tEntry {{ name: b\"{}\", artifact: b\"{}\", boot_critical: {boot_critical}, priority: {priority}, requires: &[{requires}], provides: &[{provides}], heartbeat_deadline: {heartbeat}, suspend_deadline: {suspend}, rules: &[{rules}] }},\n",
+			"\tEntry {{ name: b\"{}\", artifact: b\"{}\", bootstrap: {bootstrap}, priority: {priority}, requires: &[{requires}], provides: &[{provides}], heartbeat_deadline: {heartbeat}, suspend_deadline: {suspend}, rules: &[{rules}] }},\n",
 			program.name,
 			// The staged file name. A pinned driver is looked up in `init.pkg` by this rather than
 			// by its program name, and deriving one from the other is how the two come to disagree.

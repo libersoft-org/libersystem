@@ -32,7 +32,7 @@ intrinsics may change in the next image without compatibility shims.
 - Every manifest-declared dynamic executable under `vol://system/bin/` or
   `vol://system/libexec/` is a PIE `ET_DYN` consumer of system libraries. A static
   command or internal helper is an image-construction error. Static device drivers are
-  confined to `vol://system/drivers/`; pinned boot-critical programs in `init.pkg` may
+  confined to `vol://system/drivers/`; pinned bootstrap programs in `init.pkg` may
   remain self-contained until their providers are available before StorageService, but
   this exception never creates a duplicate on the mounted system volume.
 

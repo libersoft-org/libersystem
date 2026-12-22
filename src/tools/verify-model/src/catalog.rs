@@ -257,7 +257,7 @@ pub const GATES_AFTER_A_GUEST: [&str; 1] = ["capability-trace"];
 // of its plan (`commands.rs`).
 pub const CHECKS_THAT_READ_THE_TEST_KERNELS: [&str; 3] = ["host.verify-model", "gate.verify-model-tests", "gate.host-tests"];
 
-const GATES: [(&str, &str); 198] = [
+const GATES: [(&str, &str); 204] = [
 	("development-gate", "harness.tools"),
 	// No unreachable body in the compiled architecture surface. Its subject is the
 	// kernel, so a kernel change selects it - which is what makes it a rule rather than a list.
@@ -731,10 +731,21 @@ const GATES: [(&str, &str); 198] = [
 	// does: it reads source, costs milliseconds, and a pair that drifts apart is not something to
 	// find only when the change that broke it is far behind.
 	("forwarded-abi", "harness.tools"),
-	// The migration gate: while the bootstrap ladder and the generated role plan both
-	// describe the wiring, they must agree. Its subject is the manifest and the supervisor, and it
-	// reads source rather than building anything.
+	// What the supervisor fills roles with is written by the roles' names, and the manifest must have
+	// them. Its subject is the manifest and the supervisor, and it reads source rather than building
+	// anything.
 	("bootstrap-plan", "harness.tools"),
+	// The supervisor whole, on the host, against a kernel and services that fail on command. Its
+	// subject is the crate that holds it.
+	("service-supervision", "services"),
+	// The same promises on a booted machine, by its own clock.
+	("service-restarts", "services"),
+	("service-restarts-aarch64", "services"),
+	("service-restarts-riscv64", "services"),
+	// ProcessService as the supervisor asks it, and `restartctl` as PermissionManager launches it, on
+	// the same kernel. Both are held by the same crate.
+	("process-launches", "services"),
+	("restartctl", "services"),
 	// The dynamic-report checker's own exit contract, mode dispatch and refusal
 	// behaviour, against a disposable fixture. The subject is that checker, which is harness tooling.
 	("dynamic-report-regressions", "harness.tools"),
@@ -1002,7 +1013,7 @@ pub const PROFILE_ROW_GATES: [&str; 32] = [
 // which is why it has a rule of its own in `GATES_AFTER_A_GUEST`. `concurrent-selection` is not
 // here either - it starts TWO and says so through `gate_concurrent_guests`, which already gives it
 // its own step. The profile rows are covered by `PROFILE_ROW_GATES`.
-pub const GATES_THAT_BOOT_A_GUEST: [&str; 101] = [
+pub const GATES_THAT_BOOT_A_GUEST: [&str; 104] = [
 	"dma-mode-x86_64",
 	// FIVE THAT BOOTED A GUEST AS HOST GATES: the selection slot, the static lifecycle, the ported loader and the
 	// foreign facilities each type a probe at a development image through `guest_gate_run`, and `ipv6-peer` boots
@@ -1076,6 +1087,10 @@ pub const GATES_THAT_BOOT_A_GUEST: [&str; 101] = [
 	"virtio-gpu-edid-riscv64",
 	// And the hardware watchdog's, which boots four in turn.
 	"watchdog",
+	// And the restart policies', which boots one for each way of failing.
+	"service-restarts",
+	"service-restarts-aarch64",
+	"service-restarts-riscv64",
 	// And the firmware namespace's, which boots two.
 	"acpi",
 	"firmware-tree-aarch64",

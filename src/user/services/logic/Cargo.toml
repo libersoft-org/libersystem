@@ -40,6 +40,13 @@ smartcard-model = { path = "../../libs/smartcard/model" }
 # reaches only `wire`, which keeps this crate's contract.
 event-proto = { path = "../../libs/protocol/event-proto" }
 
+# THE CONFIGURATION INTERFACE'S OWN DISPATCHER, which the owner's connection is tested against: what it writes and
+# reads is held to the generated half rather than to a second copy of the wire written for the test.
+config-proto = { path = "../../libs/protocol/config-proto" }
+# THE BINDING SNAPSHOT'S OWN ENCODER, which the bound on its length is held to: a field added to a row without a place in
+# the bound would be a reply that answers nothing on the machine with the most devices.
+device-proto = { path = "../../libs/protocol/device-proto" }
+
 # A WARNING IS AN ERROR HERE. A sweep took ninety-one `allow` attributes out of this tree and found
 # a hundred and twenty warnings underneath them - a duplicate register read a driver was told to
 # call, a field whose comment said it kept a DMA buffer alive and which nothing read, a HAL entry

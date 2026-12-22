@@ -3699,7 +3699,8 @@ impl HibernationAreaInfo {
 ///
 /// NOTHING ON THE SYSTEM VOLUME IS WRITTEN UNTIL AN IMAGE FOUND AT MOUNT HAS ITS VERDICT: every write is held, as the
 /// sleep holds them, and `verdict(false)` - no image, or one refused - lets them go; a restore replaces memory before they
-/// ever could.
+/// ever could. An image header still there at that verdict is struck out first, and where it cannot be the verdict fails and
+/// the writes stay held.
 // interface `hibernation-area` over a channel: opcodes, a Service trait + dispatch, and a Client.
 pub mod hibernation_area {
 	use super::*;

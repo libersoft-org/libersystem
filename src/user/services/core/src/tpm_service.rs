@@ -444,7 +444,7 @@ pub extern "C" fn __user_main(bootstrap: u64) -> ! {
 	// through the broker. Nothing else.
 	let mut roles: [u64; BOOTSTRAP_ROLES.len()] = [0; BOOTSTRAP_ROLES.len()];
 	if let Err(error) = receive_roles(bootstrap, &BOOTSTRAP_ROLES, &mut roles) {
-		fail_bootstrap(bootstrap, error.tag(), error.reason());
+		refuse_role(bootstrap, error);
 	}
 	let (catalogue, mut admin_root) = (roles[0], roles[1]);
 	let subscription: u64 = if catalogue != 0 { provider_catalogue::Client::new(ChannelTransport { chan: catalogue }).subscribe(&ProviderKind::Tpm).unwrap_or(0) } else { 0 };

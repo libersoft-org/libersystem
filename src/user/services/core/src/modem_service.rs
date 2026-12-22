@@ -1505,7 +1505,7 @@ pub extern "C" fn __user_main(bootstrap: u64) -> ! {
 	// PermissionManager reaches through the broker, and this service's link-admin connection.
 	let mut roles: [u64; BOOTSTRAP_ROLES.len()] = [0; BOOTSTRAP_ROLES.len()];
 	if let Err(error) = receive_roles(bootstrap, &BOOTSTRAP_ROLES, &mut roles) {
-		fail_bootstrap(bootstrap, error.tag(), error.reason());
+		refuse_role(bootstrap, error);
 	}
 	let (catalogue, mut serve_root, mut admin_root, link) = (roles[0], roles[1], roles[2], roles[3]);
 	let subscription: u64 = if catalogue != 0 { provider_catalogue::Client::new(ChannelTransport { chan: catalogue }).subscribe(&ProviderKind::Modem).unwrap_or(0) } else { 0 };

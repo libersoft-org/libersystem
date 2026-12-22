@@ -181,11 +181,8 @@ pub extern "C" fn __user_main(bootstrap: u64) -> ! {
 	//    tree serves this boot - a test scenario), the client channel the shell reaches us on (the
 	//    `ip` / `ping` / `nslookup` control protocol), the provider catalogue and the private link
 	//    administration.
-	let config: u64 = match recv_blocking(bootstrap, &mut buf) {
-		Received::Message { len, handle } if len >= 6 && &buf[..6] == b"CONFIG" => handle,
-		_ => fail_bootstrap(bootstrap, b"config", b"config client not delivered"),
-	};
-	let client: u64 = recv_tagged(bootstrap, &mut buf, b"SERVE").unwrap_or_else(|| fail_bootstrap(bootstrap, b"serve", b"missing serve channel"));
+	let config: u64 = expect_tagged(bootstrap, &mut buf, b"CONFIG");
+	let client: u64 = require_tagged(bootstrap, &mut buf, b"SERVE");
 	// THE NIC IS DISCOVERED, NOT HANDED OVER.
 	//
 	// This service used to be given the network driver's frame channel under `FRAMES`, taken by

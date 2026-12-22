@@ -65,3 +65,6 @@ pub const CAP_PROCESSOR_POWER: &[u8] = b"PROCESSORPOWER";
 // THE BRIGHTNESS: read from DisplayService's `BRIGHTNESS` root, set through the brightness policy's `CONTROL` root.
 pub const CAP_BRIGHTNESS: &[u8] = b"BRIGHTNESS";
 pub const CAP_BRIGHTNESS_CONTROL: &[u8] = b"BRIGHTNESSCONTROL";
+// AND THE RESTART SETTINGS: ServiceManager's `restart-policy`, which changes what is stored for the services and the
+// drivers. Resolved by PermissionManager for each launch of `restartctl`, and served by the supervisor itself.
+pub const CAP_RESTART_POLICY: &[u8] = b"RESTARTPOLICY";

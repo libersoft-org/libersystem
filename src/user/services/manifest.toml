@@ -835,18 +835,17 @@ name = "ahci"
 owner = "drivers"
 role = "driver"
 linkage = "static"
-# PINNED AND BOOT-CRITICAL, BECAUSE THIS CONTROLLER CAN HOLD THE SYSTEM VOLUME. A driver loaded from the volume
-# cannot be the one that makes the volume reachable, so it is in the bootstrap set and binds in phase one beside
-# `virtio_blk`, and its provider is among the probes the system volume is chosen from - by the medium's pairing
-# uuid, never by bus order. What it costs is paid by every controller of this kind, the ones holding no system
-# volume included: the bootstrap set carries it on every architecture, and a boot-critical binding takes no stored
-# operator policy and no operator retry, since that policy would live on the volume it mounts.
+# PINNED, BECAUSE THIS CONTROLLER CAN HOLD THE SYSTEM VOLUME. A driver loaded from the volume cannot be the one that
+# makes the volume reachable, so it is in the bootstrap set and binds in phase one beside `virtio_blk`, and its
+# provider is among the probes the system volume is chosen from - by the medium's pairing uuid, never by bus order.
+# The bootstrap set carries it on every architecture. What an operator may do is a fact about one device and not
+# about this driver: the one that holds the system volume refuses every policy verb, and every other takes them.
 stage = "pinned"
 destination = "ahci.lsexe"
 providers = []
 
 [programs.driver]
-lifecycle = "boot-critical"
+lifecycle = "function"
 # The same declaration every other DMA-mastering storage driver here carries, and the same cost,
 # which the threat model records: with no translating controller in the path this driver is a TCB
 # member for memory safety.
@@ -984,7 +983,15 @@ role = "service"
 linkage = "dynamic"
 stage = "volume"
 destination = "libexec/config_service/config_service.lsexe"
-providers = ["config-proto", "base-proto", "storage-proto", "ipc-client", "wire", "lsrt"]
+providers = [
+	"service-util",
+	"config-proto",
+	"base-proto",
+	"storage-proto",
+	"ipc-client",
+	"wire",
+	"lsrt",
+]
 
 [[programs]]
 name = "console_service"
@@ -2061,6 +2068,27 @@ stage = "volume"
 destination = "bin/lssvc.lsexe"
 providers = ["base-proto", "observability-client", "observability-proto", "wire", "lsrt"]
 
+# THE RESTART SETTINGS' OPERATOR TOOL: what is stored, what runs, and the change of either. The one shipping holder of
+# `restart-policy`.
+[[programs]]
+name = "restartctl"
+owner = "tools"
+role = "tool"
+linkage = "dynamic"
+stage = "volume"
+destination = "bin/restartctl.lsexe"
+providers = [
+	"base-proto",
+	"config-client",
+	"device-client",
+	"device-proto",
+	"observability-client",
+	"observability-proto",
+	"service-util",
+	"wire",
+	"lsrt",
+]
+
 [[programs]]
 name = "lsusb"
 owner = "tools"
@@ -2162,18 +2190,17 @@ name = "nvme"
 owner = "drivers"
 role = "driver"
 linkage = "static"
-# PINNED AND BOOT-CRITICAL, BECAUSE THIS CONTROLLER CAN HOLD THE SYSTEM VOLUME. A driver loaded from the volume
-# cannot be the one that makes the volume reachable, so it is in the bootstrap set and binds in phase one beside
-# `virtio_blk`, and its provider is among the probes the system volume is chosen from - by the medium's pairing
-# uuid, never by bus order. What it costs is paid by every controller of this kind, the ones holding no system
-# volume included: the bootstrap set carries it on every architecture, and a boot-critical binding takes no stored
-# operator policy and no operator retry, since that policy would live on the volume it mounts.
+# PINNED, BECAUSE THIS CONTROLLER CAN HOLD THE SYSTEM VOLUME. A driver loaded from the volume cannot be the one that
+# makes the volume reachable, so it is in the bootstrap set and binds in phase one beside `virtio_blk`, and its
+# provider is among the probes the system volume is chosen from - by the medium's pairing uuid, never by bus order.
+# The bootstrap set carries it on every architecture. What an operator may do is a fact about one device and not
+# about this driver: the one that holds the system volume refuses every policy verb, and every other takes them.
 stage = "pinned"
 destination = "nvme.lsexe"
 providers = []
 
 [programs.driver]
-lifecycle = "boot-critical"
+lifecycle = "function"
 # TRUSTED-UNTRANSLATED, THE SAME AS EVERY OTHER DMA-MASTERING STORAGE DRIVER HERE, and the reason is
 # worth stating rather than inheriting. `iommu-required` binds only where an enforcing controller
 # translates the device's addresses and REFUSES on a `no-iommu` machine, which is most profiles - so
@@ -3150,12 +3177,13 @@ name = "virtio_blk"
 owner = "drivers"
 role = "driver"
 linkage = "static"
+# Pinned for the reason `ahci` and `nvme` give: this device can hold the system volume.
 stage = "pinned"
 destination = "virtio_blk.lsexe"
 providers = []
 
 [programs.driver]
-lifecycle = "boot-critical"
+lifecycle = "function"
 dma = "trusted-untranslated"
 match = [{ transport = "virtio-pci", virtio-type = 2 }]
 provides = [{ kind = "block", most = 1, consumers = 4 }]
@@ -4603,6 +4631,15 @@ kind = "serve-root"
 provider = "self"
 interface = "liber:config@1/config"
 
+# AND THE SAME FOR `service.restart.`, whose owner is ServiceManager itself: how failed services and drivers are started
+# again, which it alone writes and any client reads. It keeps the client end, and takes a fresh one at every start of
+# ConfigService.
+[[services.roles]]
+tag = "RESTARTOWNER"
+kind = "serve-root"
+provider = "self"
+interface = "liber:config@1/config"
+
 [[services.roles]]
 tag = "SERVE"
 kind = "serve-root"
@@ -5302,7 +5339,10 @@ dependencies = ["log_service", "device_manager", "process_service", "config_serv
 
 [[services.roles]]
 tag = "CONFIG"
-kind = "client"
+# ITS OWN CONNECTION, minted at each start, and never the supervisor's end of the root: connections are asked for there, and
+# an answer that is one says nothing else. A start given up with its question out would leave an answer behind to be taken
+# for the next connection, and every connection after it would be the one before.
+kind = "factory"
 provider = "config_service"
 interface = "liber:config@1/config"
 
@@ -5644,7 +5684,8 @@ interface = "liber:resources@1/resources"
 
 [[services.roles]]
 tag = "PROCESS"
-kind = "client"
+# Its own connection, as `network_service` has.
+kind = "factory"
 provider = "process_service"
 interface = "liber:process@1/process"
 
@@ -5700,7 +5741,8 @@ dependencies = [
 
 [[services.roles]]
 tag = "STORAGE"
-kind = "client"
+# Its own connection, as `network_service` has: directories are made on the root when a service is started again.
+kind = "factory"
 provider = "storage_service"
 interface = "liber:storage@1/volume"
 
@@ -6256,7 +6298,8 @@ presence = "optional"
 # `power.critical`. Without the tree the defaults stand.
 [[services.roles]]
 tag = "CONFIG"
-kind = "client"
+# Its own connection, as `network_service` has: it asks under a deadline, and an answer that comes later is on it alone.
+kind = "factory"
 provider = "config_service"
 interface = "liber:config@1/config"
 presence = "optional"
@@ -7868,10 +7911,11 @@ name = "service-util"
 # Built from `service-logic`, not from `services`. This .lslib IS those four pure modules - it
 # exports `executable::*` and `shell_language::*` to the shell, ConsoleService and ProcessService -
 # and they moved to a crate that links no runtime so their suites could run on the host at all.
+# `base-proto` and `wire` are what the configuration owner's requests and answers are encoded with.
 owner = "service-logic"
 destination = "lib/service/service-util.lslib"
 features = []
-providers = ["lsrt"]
+providers = ["base-proto", "wire", "lsrt"]
 
 [[libraries]]
 name = "session-proto"

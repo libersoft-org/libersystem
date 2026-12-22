@@ -1330,7 +1330,7 @@ impl Service {
 pub extern "C" fn __user_main(bootstrap: u64) -> ! {
 	let mut roles: [u64; BOOTSTRAP_ROLES.len()] = [0; BOOTSTRAP_ROLES.len()];
 	if let Err(error) = receive_roles(bootstrap, &BOOTSTRAP_ROLES, &mut roles) {
-		fail_bootstrap(bootstrap, error.tag(), error.reason());
+		refuse_role(bootstrap, error);
 	}
 	let (mut serve_root, catalogue) = (roles[0], roles[1]);
 	// NO DEVICE IS NOT AN ERROR: with no catalogue, or nothing published, the service lists nothing.

@@ -1,5 +1,10 @@
 #!/usr/bin/env python3
-"""Exercise the production root matcher and role selector without starting a guest."""
+"""What ServiceManager, StorageService and DeviceManager must agree on about the machine's disks, taken from the
+three programs' own source and run against each other without a guest: the message that hands the disks over, the table
+that classifies them, and the message that says which one the system volume is served from.
+
+What ServiceManager then does with the table - which disk fills which media volume, what an excluded controller changes
+and what becomes of a connection nobody took - is `check-service-supervision.py`'s, which runs the whole program."""
 from pathlib import Path
 import os
 import re
@@ -20,37 +25,16 @@ def item(source: str, start: str) -> str:
     return source[begin:end]
 
 
-def main() -> None:
-    storage = (ROOT / "src/user/services/storage/src/service.rs").read_text()
-    bootstrap = (ROOT / "src/user/services/core/src/service_manager/bootstrap.rs").read_text()
-    # THE NAME AND NOT THE MODIFIER. This located the matcher by "unsafe fn", and the function stopped
-    # being `unsafe` - which made the gate fail with a Python traceback about a missing substring
-    # rather than with anything a reader could act on. A signature this transcribes twice is a gate
-    # that breaks on a change that is not about routing at all.
-    matcher = item(storage, "fn mount_by_uuid(")
-    selector = item(bootstrap, "let mut take_format =") + ";"
-    capture_begin = bootstrap.index("let expected_probes =")
-    capture_end = bootstrap.index("// The pinned bootstrap set", capture_begin)
-    capture = bootstrap[capture_begin:capture_end]
-    receive_begin = bootstrap.index("let report_buf: &mut [u8]")
-    receive_end = bootstrap.index("match recv_blocking", receive_begin)
-    receive = bootstrap[receive_begin:receive_end]
-    validate_begin = bootstrap.index("let text = if name == b\"storage_service\"")
-    validate_end = bootstrap.index("// Relay the service", validate_begin)
-    validation = bootstrap[validate_begin:validate_end]
-    declaration = item(bootstrap, 'if name == b"storage_service" && role.tag == b"BLOCK"')
-    block_count_begin = storage.index("let expected = if len >= 33")
-    block_count_end = storage.index("let probes =", block_count_begin)
-    block_count = storage[block_count_begin:block_count_end]
-    live_count_begin = storage.index("let expected = if len == 11")
-    live_count_end = storage.index("let probes =", live_count_begin)
-    live_count = storage[live_count_begin:live_count_end]
-    failure_cleanup = item(bootstrap, 'if name == b"storage_service" && started.0 == State::Failed')
-    forwarding = item(bootstrap, 'if let Some((bytes, handle)) = external(role)')
-    report_helpers = "\n".join([item(storage, "fn storage_bootstrap_report("), item(bootstrap, "fn classification_report_buffer("), item(bootstrap, "fn parse_classification_report("), item(bootstrap, "fn serve_root(")])
-    fixture = r'''
+def between(source: str, start: str, end: str) -> str:
+    begin = source.index(start)
+    return source[begin : source.index(end, begin)]
+
+
+FIXTURE = r'''
 extern crate alloc;
-use std::{marker::PhantomData, sync::atomic::{AtomicBool, AtomicU64, Ordering}, cell::RefCell};
+#[allow(dead_code)] #[path = "BOOT_REPORT"] mod boot_report;
+use boot_report::{FailureClass as Class, read_failure};
+use std::{marker::PhantomData, sync::atomic::{AtomicBool, Ordering}};
 static FAIL_ALLOCATION: AtomicBool = AtomicBool::new(false);
 struct Allocator;
 unsafe impl std::alloc::GlobalAlloc for Allocator {
@@ -65,89 +49,47 @@ unsafe impl std::alloc::GlobalAlloc for Allocator {
     unsafe fn dealloc(&self, ptr: *mut u8, layout: std::alloc::Layout) { unsafe { std::alloc::System.dealloc(ptr, layout) } }
 }
 #[global_allocator] static ALLOCATOR: Allocator = Allocator;
-mod abi { pub const MAX_MESSAGE_BYTES: usize = 1024 * 1024; }
-mod rt { pub use crate::abi::MAX_MESSAGE_BYTES; }
-const RIGHT_SEND: u32 = 1; const RIGHT_RECEIVE: u32 = 2; const RIGHT_WAIT: u32 = 4;
-const RIGHT_TRANSFER: u32 = 8; const RIGHT_DUPLICATE: u32 = 16;
-fn channel() -> Option<(u64, u64)> { Some((501, 502)) }
-fn duplicate(handle: u64, _: u32) -> i64 { assert_eq!(handle, 501); 503 }
-const SIG_KILL: u64 = 9;
-fn signal(handle: u64, value: u64) { assert_eq!(value, SIG_KILL); assert_eq!(handle, 99); }
-fn object_info(handle: u64) -> Option<()> { (handle == 91).then_some(()) }
-struct Kept { ends: [[u64; 2]; 1] }
-struct Entry { name: &'static [u8] }
-static MANIFEST: [Entry; 1] = [Entry { name: b"storage_service" }];
-fn index_of(name: &[u8]) -> Option<usize> { (name == b"storage_service").then_some(0) }
-thread_local! { static SENT: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) }; }
-static REFUSE_TRANSFER: AtomicU64 = AtomicU64::new(0);
-fn send_blocking(_: u64, _: &[u8], handle: u64) -> bool {
-    if handle == REFUSE_TRANSFER.load(Ordering::Relaxed) { false }
-    else { if handle != 0 { SENT.with_borrow_mut(|sent| sent.push(handle)); } true }
+mod rt { pub const MAX_MESSAGE_BYTES: usize = 1024 * 1024; pub use crate::boot_report::FailureClass; }
+
+// ---- ServiceManager's side ----
+#[derive(Clone, PartialEq, Eq, Debug)]
+STARTFAILURE
+#[derive(Clone, PartialEq, Eq, Debug)]
+REPORT
+READREPORT
+NAMES
+struct Message { bytes: Vec<u8>, handle: u64 }
+impl Message { fn new(bytes: &[u8], handle: u64) -> Message { Message { bytes: bytes.to_vec(), handle } } }
+enum Fill { Send(Vec<Message>) }
+#[derive(Default)] struct Boot { in_memory: bool, live_volume: u64, root: [u64; 3] }
+#[derive(Default)] struct Out { posted: Vec<Vec<u8>> }
+impl Out { fn post(&mut self, _: u64, bytes: &[u8], _: u64, _: u64) { self.posted.push(bytes.to_vec()); } }
+#[derive(Default)] struct Set;
+impl Set { fn at(&self, _: &[u8]) -> Option<(u32, u64)> { Some((0, 77)) } }
+#[derive(Default)] struct Supervisor { probes: Vec<u64>, boot: Boot, formats: Vec<u8>, out: Out, set: Set }
+impl Supervisor {
+SYSTEM_DISK
+ANNOUNCE
 }
-fn forward(role: &Role, handle: u64, probes: Vec<u64>) -> bool {
-    let manager_side = 90; let index = 0;
-    let mut external = |_: &Role| Some((role.tag.to_vec(), handle));
-    let mut pending = Some(probes);
-    let mut follow = |_: &Role| pending.take().unwrap();
-    for role in [role] { FORWARDING }
-    true
-}
-fn cleanup_failure(spawned: bool) {
-    let name = b"storage_service"; let started = (State::Failed, Reason::BootstrapRefused);
-    let proc_out = &mut if spawned { 99 } else { 0 }; let service_side = 91; let manager_side = 90;
-    let control = &mut 90; let block_formats = &mut vec![4]; let probe_blocks = &mut vec![21, 0, 22];
-    let role_blocks = &mut vec![31, 32, 0]; let block_client = &mut 0;
-    let kept = &mut Kept { ends: [[41, 42]] }; let storage_client = &mut 41; let storage_admin = &mut 42;
-    FAILURE_CLEANUP
-    assert_eq!((*proc_out, *control, *storage_client, *storage_admin), (0, 0, 0, 0));
-    assert!(block_formats.is_empty());
-    assert_eq!(kept.ends, [[0, 0]]);
-    CLOSED.with_borrow(|closed| {
-        let mut got = closed.clone(); got.sort();
-        let mut expected = vec![21, 22, 31, 32, 41, 42, 90, if spawned { 99 } else { 91 }]; expected.sort();
-        assert_eq!(got, expected);
-    });
-}
-static ROOT_HEAD: AtomicU64 = AtomicU64::new(1);
-static ROOT_UUID_LOW: AtomicU64 = AtomicU64::new(0);
-static ROOT_UUID_HIGH: AtomicU64 = AtomicU64::new(0);
-struct Role { tag: &'static [u8] }
-mod wire_bootstrap {
-    use super::*;
-    pub fn declaration(probe_count: u32, live_volume: u64) -> Option<(Vec<u8>, u64)> {
-        let name = b"storage_service"; let role = Role { tag: b"BLOCK" }; let block = 0;
-        DECLARATION
-        None
-    }
-}
-fn announced(buf: &[u8], embedded: bool) -> usize {
+SERVED_PROBE
+FORMAT_TABLE
+
+// ---- StorageService's side ----
+FORMATS
+REPORTS
+MATCHER
+// How many probes it reads after a hand-off, and which volume it was told to serve.
+fn announced(buf: &[u8]) -> usize {
     let len = buf.len();
-    if embedded { LIVE_COUNT expected } else { BLOCK_COUNT expected }
+    if buf.starts_with(b"LIVEVOL") { LIVE_COUNT expected } else { BLOCK_COUNT expected }
 }
-#[derive(Debug, PartialEq)] enum State { Ready, Failed }
-#[derive(Debug, PartialEq)] enum Reason { ReportedReady, BootstrapRefused }
-thread_local! { static CLOSED: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) }; }
-fn close(handle: u64) { CLOSED.with_borrow_mut(|closed| {
-    assert!(!closed.contains(&handle), "candidate closed twice: {handle}"); closed.push(handle);
-}); }
-fn consume_report(report: &[u8], name: &[u8], probe_blocks: &mut Vec<u64>, role_blocks: &mut Vec<u64>, block_formats: &mut Vec<u8>, failure_out: &mut String) -> (State, Reason) {
-    let mut scratch = [0u8; 256]; let buf = &mut scratch[..];
-    CAPTURE
-    let mut probe_handles = if name == b"storage_service" { core::mem::take(probe_blocks) } else { Vec::new() };
-    let probe_count = expected_probes as u32;
-    // Real count declaration and decoding on both backing paths, after the vector moves.
-    for embedded in [false, true] {
-        let (message, _) = wire_bootstrap::declaration(probe_count, u64::from(embedded)).unwrap();
-        assert_eq!(announced(&message, embedded), probe_handles.len());
-    }
-    probe_handles.clear();
-    RECEIVE
-    // SYS_CHANNEL_RECEIVE copies min(message length, receive capacity).
-    let len = report.len().min(report_buf.len()); report_buf[..len].copy_from_slice(&report[..len]);
-    let handle = 0;
-    VALIDATION
-    assert_eq!(&report_buf[..text], b"StorageService: online (vol://system)");
-    (State::Ready, Reason::ReportedReady)
+// The stand-in media: 11 and 13 are LiberFS volumes with one identity, 12 and 22 with another, 40 is a FAT medium, and
+// nothing else is recognised.
+fn classify_block(chan: u64) -> u8 { match chan { 11 | 12 | 13 => FORMAT_LIBERFS, 40 => FORMAT_FAT, _ => FORMAT_UNKNOWN } }
+fn produced(probes: &[u64], serving: u64) -> Vec<u8> {
+    let probe_count = probes.len(); let mut block_formats = Vec::new();
+    PRODUCED
+    block_formats
 }
 struct ChannelBlockDevice;
 struct LiberFs<T> { uuid: [u8; 16], device: PhantomData<T> }
@@ -158,120 +100,171 @@ fn mount_system_volume(channel: u64, _say: bool) -> Option<LiberFs<ChannelBlockD
     let id = match channel { 11 | 13 => 1, 12 | 22 => 2, _ => return None };
     Some(LiberFs { uuid: [id; 16], device: PhantomData })
 }
-'''.replace("DECLARATION", declaration).replace("LIVE_COUNT", live_count).replace("BLOCK_COUNT", block_count).replace("CAPTURE", capture).replace("    RECEIVE\n", receive + "\n").replace("VALIDATION", validation).replace("FAILURE_CLEANUP", failure_cleanup).replace("FORWARDING", forwarding)
-    checks = r'''
-fn roles(mut role_blocks: Vec<u64>, block_formats: Vec<u8>) -> [u64; 3] {
-    SELECTOR
-    [take_format(4), take_format(2), take_format(3)]
-}
-fn check_reports() {
-    for failure in [true, false] {
-        CLOSED.with_borrow_mut(Vec::clear); SENT.with_borrow_mut(Vec::clear);
-        REFUSE_TRANSFER.store(if failure { 503 } else { 0 }, Ordering::Relaxed);
-        let mut client = 0;
-        assert_eq!(serve_root(90, b"SERVE", false, &mut client), !failure);
-        if failure { assert_eq!(client, 0); CLOSED.with_borrow(|closed| assert_eq!(closed, &[501, 503, 502])); }
-        else { assert_eq!(client, 502); CLOSED.with_borrow(|closed| assert_eq!(closed, &[501])); }
-    }
-    for spawned in [false, true] { CLOSED.with_borrow_mut(Vec::clear); cleanup_failure(spawned); }
-    for failed in [100, 201, 202, 203] {
-        CLOSED.with_borrow_mut(Vec::clear); SENT.with_borrow_mut(Vec::clear);
-        REFUSE_TRANSFER.store(failed, Ordering::Relaxed);
-        assert!(!forward(&Role { tag: b"BLOCK" }, 100, vec![201, 202, 203]));
-        CLOSED.with_borrow(|closed| SENT.with_borrow(|sent| {
-            assert!(closed.iter().all(|handle| !sent.contains(handle)), "transferred handles cannot be closed by sender");
-            if failed == 100 { assert_eq!(closed, &[100]); assert!(sent.is_empty()); }
-            else { assert_eq!(closed, &(failed..=203).collect::<Vec<_>>()); assert_eq!(sent[0], 100); }
-        }));
-    }
-    REFUSE_TRANSFER.store(0, Ordering::Relaxed);
-    for embedded in [false, true] {
-        for count in [0, 1, 218, 219, 220, 256] {
-            CLOSED.with_borrow_mut(Vec::clear);
-            let mut formats = vec![0; count];
-            if count > 0 { formats[count - 1] = 4; }
-            if count > 1 { formats[count - 2] = 2; formats[count - 3] = 3; }
-            let (declaration, _) = wire_bootstrap::declaration(count as u32, u64::from(embedded)).unwrap();
-            assert_eq!(announced(&declaration, embedded), count);
-            let report = storage_bootstrap_report(b"system", false, &formats).unwrap();
-            let mut probes = (1..=count as u64).collect::<Vec<_>>();
-            let mut candidates = probes.clone(); let mut table = vec![255]; let mut reason = String::new();
-            assert_eq!(consume_report(&report, b"storage_service", &mut probes, &mut candidates, &mut table, &mut reason).0, State::Ready, "{reason}");
-            assert_eq!(table, formats); assert!(probes.is_empty());
-            if count > 1 {
-                let picked = roles(candidates, table);
-                assert_eq!(picked, [count as u64, count as u64 - 1, count as u64 - 2]);
-                CLOSED.with_borrow(|closed| assert!(picked.iter().all(|h| !closed.contains(h))));
-            } else if count == 1 { assert_eq!(roles(candidates, table), [1, 0, 0]); }
+
+// ---- DeviceManager's side ----
+IDENTITY
+use driver_binding::{BindingId, SystemRoot};
+
+// The disks as they are handed over, from one program's words to the other's count.
+fn check_hand_off() {
+    for live_volume in [0, 9] {
+        for count in [0u64, 1, 218, 219, 220, 256] {
+            let probes: Vec<u64> = (1..=count).collect();
+            let boot = Boot { in_memory: live_volume != 0, live_volume, root: [1, u64::from_le_bytes([2; 8]), u64::from_le_bytes([3; 8])] };
+            let mut supervisor = Supervisor { probes: probes.clone(), boot, ..Default::default() };
+            let Fill::Send(messages) = supervisor.system_disk(b"BLOCK");
+            assert_eq!(announced(&messages[0].bytes), count as usize, "the count one program writes is the count the other reads");
+            assert_eq!(messages[0].handle, live_volume);
+            assert!(messages[1..].iter().all(|message| message.bytes == b"PROBE"));
+            assert_eq!(messages[1..].iter().map(|message| message.handle).collect::<Vec<_>>(), probes);
+            if live_volume == 0 {
+                let sent = &messages[0].bytes;
+                assert_eq!((&sent[..5], &sent[13..21], &sent[21..29]), (&b"BLOCK"[..], &[2u8; 8][..], &[3u8; 8][..]), "the chosen volume's identity");
+            }
         }
     }
-    let good = storage_bootstrap_report(b"system", false, &[4, 0, 3]).unwrap();
-    let text = good.iter().position(|b| *b == 0).unwrap();
-    let mut surplus = good.clone(); surplus.push(2);
-    let mut invalid = good.clone(); *invalid.last_mut().unwrap() = 5;
-    for report in [&good[..text], &good[..text + 1], &good[..good.len() - 1], &surplus[..], &invalid[..]] {
-        CLOSED.with_borrow_mut(Vec::clear);
-        let mut probes = vec![11, 12, 13]; let mut roles = vec![11, 12, 13]; let mut table = vec![4, 2, 3]; let mut reason = String::new();
-        assert_eq!(consume_report(report, b"storage_service", &mut probes, &mut roles, &mut table, &mut reason).0, State::Failed);
-        assert!(table.is_empty(), "previous attempt cannot survive malformed data");
-        assert_eq!(roles, [11, 12, 13], "invalid tables cannot select/close candidates");
-        CLOSED.with_borrow(|closed| assert!(closed.is_empty()));
-        assert!(reason.contains("classification report"));
+}
+
+// One report of the storage instance's, as the supervisor reads it.
+fn read(report: &[u8], probed: usize, in_memory: bool) -> Result<Vec<u8>, &'static str> {
+    match read_report(report, b"storage_service") {
+        Report::Online { text, rest } => {
+            assert_eq!(text, b"StorageService: online (vol://system)");
+            format_table(rest, probed, in_memory)
+        }
+        other => panic!("the report is not one: {other:?}"),
     }
-    assert!(classification_report_buffer(usize::MAX).is_err());
-    assert!(classification_report_buffer(abi::MAX_MESSAGE_BYTES).is_err());
-    assert!(parse_classification_report(b"StorageService: online (vol://system)", 0).is_ok());
-    assert!(parse_classification_report(b"StorageService: online (vol://system)\0", 0).is_ok());
-    assert!(parse_classification_report(&good, 0).is_err());
-    FAIL_ALLOCATION.store(true, Ordering::Relaxed);
-    assert!(classification_report_buffer(219).is_err());
-    FAIL_ALLOCATION.store(true, Ordering::Relaxed);
-    assert!(parse_classification_report(&good, 3).is_err());
+}
+fn told(formats: &[u8], in_memory: bool, devices: &[BindingId]) -> SystemRoot {
+    let mut supervisor = Supervisor { formats: formats.to_vec(), boot: Boot { in_memory, ..Default::default() }, ..Default::default() };
+    supervisor.announce_system_root();
+    assert!(supervisor.out.posted.len() <= 1, "the root is said once");
+    let mut root = SystemRoot::Unknown;
+    for message in &supervisor.out.posted { root.resolve(message.strip_prefix(SystemRoot::TAG).unwrap(), devices); }
+    root
+}
+
+fn check_table() {
+    for count in [0usize, 1, 218, 219, 220, 256] {
+        let formats: Vec<u8> = (0..count).map(|at| (at % 5) as u8).collect();
+        let report = storage_bootstrap_report(b"system", false, &formats).unwrap();
+        assert_eq!(read(&report, count, false), Ok(formats), "a table of {count} arrives whole");
+        assert!(read(&report, count + 1, false).is_err(), "an incomplete table must be refused");
+        assert!(count == 0 || read(&report, count - 1, false).is_err(), "a surplus must be refused");
+    }
+    assert!(read(&storage_bootstrap_report(b"system", false, &[4, 0, 6]).unwrap(), 3, false).is_err(), "an unknown format code must be refused");
+    // Two disks cannot both serve one volume, and none serves one built in memory.
+    for (formats, in_memory) in [(&[5, 0, 5][..], false), (&[5][..], true), (&[4, 5][..], true)] {
+        assert!(read(&storage_bootstrap_report(b"system", false, formats).unwrap(), formats.len(), in_memory).is_err(), "a served marker that cannot be true must be refused");
+    }
     FAIL_ALLOCATION.store(true, Ordering::Relaxed);
     assert!(storage_bootstrap_report(b"system", false, &[4]).is_err());
 }
-fn main() {
-    check_reports();
-    // Provider zero can be FAT while the loader-selected root is a later provider.
-    assert_eq!(roles(vec![100, 200, 300, 400], vec![4, 1, 2, 3]), [100, 300, 400]);
-    // Unknown media must not hide a fifth provider or be assigned by position.
-    assert_eq!(roles(vec![100, 200, 300, 400, 500], vec![1, 0, 4, 2, 3]), [300, 400, 500]);
-    // Embedded and block roots use the same table: the adverse media order still resolves.
-    assert_eq!(roles(vec![100, 200, 300, 400], vec![1, 3, 2, 4]), [400, 300, 200]);
-    assert_eq!(roles(vec![100, 200], vec![1, 0]), [0, 0, 0]);
-    unsafe {
-        assert_eq!(mount_by_uuid(11, &[11, 12], Some([2; 16])).ok().unwrap().1, 12);
-        assert_eq!(mount_by_uuid(11, &[0, 0, 0, 0, 12], Some([2; 16])).ok().unwrap().1, 12);
-        // The primary is already represented in probes; it must not count twice.
-        assert_eq!(mount_by_uuid(11, &[11, 12], Some([1; 16])).ok().unwrap().1, 11);
-        assert!(matches!(mount_by_uuid(11, &[11, 13], Some([1; 16])), Err(RootMountError::Ambiguous)));
-        assert!(matches!(mount_by_uuid(11, &[11, 12], Some([3; 16])), Err(RootMountError::Missing)));
-        assert_eq!(mount_by_uuid(11, &[], Some([1; 16])).ok().unwrap().1, 11);
+
+// THE DISK `vol://system` IS SERVED FROM, from the storage instance's table to the device that refuses policy.
+fn check_served() {
+    // The served disk is marked and every other LiberFS disk is not; a position without a connection is neither.
+    assert_eq!(produced(&[40, 0, 12, 11], 12), [FORMAT_FAT, FORMAT_UNKNOWN, FORMAT_SERVED, FORMAT_LIBERFS]);
+    assert_eq!(produced(&[0, 11], 0), [FORMAT_UNKNOWN, FORMAT_LIBERFS], "no probe is served where nothing was mounted through one");
+    let devices = [BindingId::new(0, 4, 0, 1), BindingId::new(0, 5, 0, 2), BindingId::new(0, 6, 0, 3)];
+    let whole = |probes: &[u64], serving: u64| {
+        let report = storage_bootstrap_report(b"system", false, &produced(probes, serving)).unwrap();
+        told(&read(&report, probes.len(), false).unwrap(), false, &devices)
+    };
+    assert_eq!(whole(&[40, 0, 12], 12), SystemRoot::Disk(devices[2]), "the disk the volume is served from is the one that refuses policy");
+    assert_eq!(whole(&[12, 11, 40], 12), SystemRoot::Disk(devices[0]));
+    // A disk boot whose table names no served disk says nothing, and that is not read as a volume in memory.
+    for formats in [&[][..], &[1][..], &[4, 1, 0][..]] {
+        assert_eq!(told(formats, false, &devices), SystemRoot::Unknown, "a missing marker cannot clear protection");
     }
+    // A LIVE BOOT WITH DISKS ATTACHED says the root is memory, whatever their formats are.
+    assert_eq!(told(&[1, 4], true, &devices), SystemRoot::Memory);
+    // A position DeviceManager never handed over names nothing.
+    assert_eq!(told(&[0, 0, 0, 5], false, &devices), SystemRoot::Unknown);
 }
-'''.replace("SELECTOR", selector)
-    source = fixture + matcher + report_helpers + checks
+
+fn check_identity() {
+    assert_eq!(mount_by_uuid(11, &[11, 12], Some([2; 16])).ok().unwrap().1, 12);
+    assert_eq!(mount_by_uuid(11, &[0, 0, 0, 0, 12], Some([2; 16])).ok().unwrap().1, 12);
+    // The primary is already represented in probes; it must not count twice.
+    assert_eq!(mount_by_uuid(11, &[11, 12], Some([1; 16])).ok().unwrap().1, 11);
+    assert!(matches!(mount_by_uuid(11, &[11, 13], Some([1; 16])), Err(RootMountError::Ambiguous)), "two volumes with one identity are ambiguous");
+    assert!(matches!(mount_by_uuid(11, &[11, 12], Some([3; 16])), Err(RootMountError::Missing)));
+    assert_eq!(mount_by_uuid(11, &[], Some([1; 16])).ok().unwrap().1, 11);
+}
+
+fn main() {
+    check_hand_off();
+    check_table();
+    check_served();
+    check_identity();
+}
+'''
+
+
+def main() -> None:
+    storage = (ROOT / "src/user/services/storage/src/service.rs").read_text()
+    manager = ROOT / "src/user/services/core/src/service_manager"
+    phase = (manager / "phase.rs").read_text()
+    roles = (manager / "roles.rs").read_text()
+    reports = (ROOT / "src/user/services/logic/src/start_failure.rs").read_text()
+    binding = (ROOT / "src/user/libs/driver/binding/src/lib.rs").read_text()
+    # ONE TABLE, TWO PROGRAMS: the codes the supervisor reads are the ones the storage instance writes.
+    codes = [dict(re.findall(r"^const (FORMAT_\w+): u8 = (\d+);$", text, re.M)) for text in (storage, phase)]
+    if not codes[1] or any(codes[0].get(name) != value for name, value in codes[1].items()):
+        raise SystemExit(f"provider-routing: the two format tables disagree: {codes}")
+    # What names a disk to DeviceManager, and what DeviceManager makes of it.
+    derived = "#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]\n"
+    constants = "\n".join(re.findall(r"^const SYSTEM_ROOT_\w+: u8 = \d+;$", binding, re.M))
+    identity = "\n".join(["mod driver_binding {", derived + item(binding, "pub struct BindingId {"), item(binding, "impl BindingId {"), derived + item(binding, "pub enum SystemRoot {"), constants, item(binding, "impl SystemRoot {"), "}"])
+    source = FIXTURE
+    for name, text in [
+        ("BOOT_REPORT", str(ROOT / "src/abi/src/boot_report.rs")),
+        ("STARTFAILURE", item(reports, "pub struct StartFailure {")),
+        ("READREPORT", item(reports, "pub fn read_report")),
+        ("REPORTS", item(storage, "fn storage_bootstrap_report(")),
+        ("REPORT", item(reports, "pub enum Report<")),
+        ("NAMES", item(reports, "fn names(")),
+        ("SYSTEM_DISK", item(roles, "fn system_disk(")),
+        ("ANNOUNCE", item(phase, "fn announce_system_root(")),
+        ("SERVED_PROBE", item(phase, "fn served_probe(")),
+        ("FORMAT_TABLE", item(phase, "fn format_table(")),
+        ("FORMATS", "\n".join(f"const {name}: u8 = {value};" for name, value in codes[0].items())),
+        ("MATCHER", item(storage, "fn mount_by_uuid(")),
+        ("LIVE_COUNT", between(storage, "let expected = if len == 11", "let probes =")),
+        ("BLOCK_COUNT", between(storage, "let expected = if len >= 33", "let probes =")),
+        ("PRODUCED", item(storage, "for probe in probes[..probe_count].iter()")),
+        ("IDENTITY", identity),
+    ]:
+        # A WHOLE WORD, ONCE: what is put in has words of its own.
+        source, count = re.subn(rf"\b{name}\b", lambda _: text, source, count=1)
+        if count != 1:
+            raise SystemExit(f"provider-routing: the fixture has no place for {name}")
     rustc = os.environ.get("RUSTC", "rustc")
+    refused = [
+        # (what is wrong, what is replaced, with what, what the check says)
+        ("the hand-off's count is one byte", "message.extend_from_slice(&(probes.len() as u32).to_le_bytes());", "message.push(probes.len() as u8);", "the count one program writes is the count the other reads"),
+        ("an incomplete table is taken", "if table.len() != probed", "if false", "an incomplete table must be refused"),
+        ("an unknown format is taken", "if table.iter().any(|format| *format > FORMAT_SERVED)", "if false", "an unknown format code must be refused"),
+        ("a served marker that cannot be true is taken", "if served > usize::from(!in_memory)", "if false", "a served marker that cannot be true must be refused"),
+        ("the served disk is reported as any other", "serving != 0 { FORMAT_SERVED }", "serving != 0 { FORMAT_LIBERFS }", "panicked at"),
+        ("the root is announced one position off", "disk_message(probe as u32)", "disk_message(probe as u32 + 1)", "the disk the volume is served from is the one that refuses policy"),
+        ("the first volume of two with one identity is taken", "if selected.is_some()", "if false", "two volumes with one identity are ambiguous"),
+    ]
     with tempfile.TemporaryDirectory(prefix="provider-routing-") as folder:
         rust = Path(folder) / "main.rs"
         binary = Path(folder) / "routing"
-        for label, body, should_pass in [
-            ("production", source, True),
-            ("duplicate-identity mutation", source.replace("if selected.is_some()", "if false"), False),
-            ("provider-zero mutation", source.replace("role_blocks.get_mut(at)", "role_blocks.get_mut(at.max(1))"), False),
-            ("fixed-report-buffer mutation", source.replace('if name == b"storage_service" { &mut system_report } else { buf }', 'buf'), False),
-            ("lost-serve-root mutation", source.replace("close(narrowed as u64);", ""), False),
-            ("lost-probe-tail mutation", re.sub(r"if unsent != 0 \{\s*close\(unsent\);\s*\}", "", source), False),
-            ("incomplete-format-validation mutation", source.replace('if formats.len() != expected || formats.iter().any(|format| *format > 4)', 'if false'), False),
-        ]:
-            rust.write_text(body)
+        for label, old, new, said in [("production", "", "", None)] + refused:
+            if old and source.count(old) != 1:
+                raise SystemExit(f"provider-routing: `{old}` is not in the source once")
+            rust.write_text(source.replace(old, new) if old else source)
             built = subprocess.run([rustc, "--edition=2024", str(rust), "-o", str(binary)], capture_output=True, text=True)
             if built.returncode:
                 raise SystemExit(f"provider-routing: {label} did not compile:\n{built.stderr}")
             ran = subprocess.run([str(binary)], capture_output=True, text=True)
-            if (ran.returncode == 0) != should_pass:
+            if (ran.returncode == 0) != (said is None) or (said is not None and said not in ran.stderr):
                 raise SystemExit(f"provider-routing: {label} gave the wrong verdict:\n{ran.stderr}")
-    print("provider-routing: non-first and fifth roots, all media roles, missing/ambiguous identities passed; complete BLOCK/LIVEVOL reports at 0/1/218/219/220/256 probes, malformed tables and allocation failures passed; six regression mutations failed")
+    print(f"provider-routing: the disks are handed over, classified and named alike by the three programs, at 0/1/218/219/220/256 probes and on both kinds of boot; {len(refused)} faults refused")
 
 
 if __name__ == "__main__":

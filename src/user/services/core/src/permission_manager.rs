@@ -52,6 +52,8 @@ extern crate alloc;
 pub mod provider_subscription;
 use proto::system::ProviderKind;
 use provider_subscription::{ProviderWatch, open_provider};
+#[path = "permission_manager/restart_grants.rs"]
+mod restart_grants;
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -139,7 +141,7 @@ const DENY_REPLY: &[u8] = b"DENY";
 // There is no second classification: every capability the schema declares is walked, because the
 // manager is the one owner of every grant, and a capability it has no client for is a typed failed
 // grant at launch rather than a quiet omission from this list.
-const VOCABULARY: [Capability; 62] = [
+const VOCABULARY: [Capability; 63] = [
 	Capability::Storage,
 	Capability::Log,
 	Capability::Network,
@@ -260,6 +262,9 @@ const VOCABULARY: [Capability; 62] = [
 	Capability::BluetoothSerial,
 	// THE HOST SHARE, a fresh client of `vol://host` per launch - never in the `volumes` bundle. Read by tag.
 	Capability::HostShare,
+	// THE RESTART SETTINGS, CHANGED: `restart-policy`, which ServiceManager serves, asked for per launch. Position is not
+	// free: `restartctl` reads its grants in this order, and this one is the last of them.
+	Capability::RestartPolicy,
 ];
 
 // THE ASSERTION THE COMMENT ABOVE PROMISES, evaluated by the compiler. Two halves: the array is as
@@ -583,6 +588,9 @@ fn manifest_for(component: &[u8]) -> Option<Manifest> {
 		b"start" => Some(granted("start", alloc::vec![Capability::Supervisor])),
 		b"lsvol" => Some(granted("lsvol", alloc::vec![Capability::Volumes])),
 		b"lssvc" => Some(granted("lssvc", alloc::vec![Capability::Services])),
+		// THE RESTART SETTINGS' TOOL: the services' status and the devices' bindings, the stored settings to READ, and the
+		// one authority that changes them - which goes through ServiceManager and never through that configuration client.
+		b"restartctl" => Some(granted("restartctl", alloc::vec![Capability::Device, Capability::Config, Capability::Services, Capability::RestartPolicy])),
 		b"lsblk" => Some(granted("lsblk", alloc::vec![Capability::Volumes])),
 		b"lsusb" => Some(granted("lsusb", alloc::vec![Capability::Usb])),
 		// WHICH GAMEPAD PRESSED WHAT, from the console: the gamepad scope and nothing else.
@@ -712,6 +720,7 @@ fn tag_for(cap: Capability) -> &'static [u8] {
 		Capability::AudioVoice => b"AUDIO_VOICE",
 		Capability::BluetoothSerial => b"BTSERIAL",
 		Capability::HostShare => CAP_HOST_SHARE,
+		Capability::RestartPolicy => CAP_RESTART_POLICY,
 	}
 }
 
@@ -897,6 +906,8 @@ impl Clients {
 			Capability::BluetoothGatt | Capability::BluetoothSerial => 0,
 			// Minted per launch from the host share's instance: see `grant_handle`.
 			Capability::HostShare => 0,
+			// Asked of the supervisor per launch, for one tool: see `restart_grants`.
+			Capability::RestartPolicy => 0,
 			Capability::AudioControl => self.audio_control,
 		}
 	}
@@ -1380,7 +1391,7 @@ fn smartcard_policy(component: &str) -> Option<(&'static str, Operations)> {
 // should have is answerable from the program's identity. A status tool reads; it does not configure
 // the system.
 fn config_is_read_only(component: &str) -> bool {
-	matches!(component, "lsdev")
+	matches!(component, "lsdev" | "restartctl")
 }
 
 fn asset_bundle(component: &str) -> &str {
@@ -2060,6 +2071,36 @@ fn grant_dynamic(component: &[u8], cap: Capability, clients: &mut Clients, manag
 	false
 }
 
+// DELIVER ONE CAPABILITY a tool's manifest grants it, under the tag it reads it by. None where the launch has to be
+// refused; otherwise whether the program was given what the grant names - `restartctl` starts without the devices or the
+// stored settings while the service behind them is down, and the audit then says it was not granted them, and why.
+fn deliver(manager_side: u64, clients: &mut Clients, cap: Capability, task: u64, component: &str) -> Option<bool> {
+	if restart_grants::applies_to(component) {
+		return match restart_grants::hand(manager_side, clients.broker, cap) {
+			restart_grants::Handed::Over => Some(true),
+			restart_grants::Handed::Empty(reason) => {
+				clients.grant_detail = String::from(reason);
+				Some(false)
+			}
+			restart_grants::Handed::Refused(reason) => {
+				print(alloc::format!("PermissionManager: {component}: the {cap:?} grant: {reason}\n").as_bytes());
+				None
+			}
+		};
+	}
+	// Most capabilities are a single channel: duplicate the held client (narrowed)
+	// and transfer it under its tag. The `volumes` capability instead bundles the
+	// four volume StorageService clients, handed over under their own per-volume
+	// tags by `grant_volumes`.
+	let delivered: bool = if cap == Capability::Volumes {
+		grant_volumes(manager_side, clients)
+	} else {
+		let handle: u64 = grant_for_task(clients, cap, task, component);
+		handle != 0 && hand_over(manager_side, tag_for(cap), handle)
+	};
+	delivered.then_some(true)
+}
+
 // Run a named system tool on demand under its permission manifest - the launcher / granter
 // primitive behind the `run` op. Unlike a governed component (which reports back over its
 // bootstrap), a tool prints to the caller's terminal and exits: ask ProcessService to start
@@ -2168,25 +2209,16 @@ fn run_tool_under_manifest(procsvc: u64, name: &[u8], args: &[u8], cwd: &[u8], e
 		return Err(Error::NotFound);
 	}
 	for &cap in VOCABULARY.iter() {
-		let granted: bool = manifest.grants.contains(&cap);
+		let mut granted: bool = manifest.grants.contains(&cap);
 		if granted {
-			// Most capabilities are a single channel: duplicate the held client (narrowed)
-			// and transfer it under its tag. The `volumes` capability instead bundles the
-			// four volume StorageService clients, handed over under their own per-volume
-			// tags by `grant_volumes`.
-			let ok: bool = if cap == Capability::Volumes {
-				grant_volumes(manager_side, clients)
-			} else {
-				let handle: u64 = grant_for_task(clients, cap, task, &policy_name);
-				handle != 0 && hand_over(manager_side, tag_for(cap), handle)
-			};
-			if !ok {
+			let Some(delivered) = deliver(manager_side, clients, cap, task, &policy_name) else {
 				// SAID, because a launch refused for a grant that could not be minted was otherwise silence: the
 				// caller saw no program and no reason.
 				print(alloc::format!("PermissionManager: {policy_name}: the {cap:?} grant could not be minted - the launch is refused\n").as_bytes());
 				transaction.abandon(Fault::Refused);
 				return Err(Error::NotFound);
-			}
+			};
+			granted = delivered;
 		}
 		audit.push(AuditEntry { component: policy_name.clone(), capability: cap, granted, dynamic: false, detail: core::mem::take(&mut clients.grant_detail) });
 	}
@@ -2322,19 +2354,14 @@ fn run_pipeline_under_manifest(procsvc: u64, stages: &[StageRequest], cwd: &[u8]
 			return Err(Error::NotFound);
 		}
 		for &cap in VOCABULARY.iter() {
-			let granted: bool = manifest.grants.contains(&cap);
+			let mut granted: bool = manifest.grants.contains(&cap);
 			if granted {
-				let ok: bool = if cap == Capability::Volumes {
-					grant_volumes(manager_side, clients)
-				} else {
-					let handle: u64 = grant_for_task(clients, cap, task, &policy_name);
-					handle != 0 && hand_over(manager_side, tag_for(cap), handle)
-				};
-				if !ok {
+				let Some(delivered) = deliver(manager_side, clients, cap, task, &policy_name) else {
 					close_from(index + 1);
 					transaction.abandon(Fault::Refused);
 					return Err(Error::NotFound);
-				}
+				};
+				granted = delivered;
 			}
 			audit.push(AuditEntry { component: policy_name.clone(), capability: cap, granted, dynamic: false, detail: core::mem::take(&mut clients.grant_detail) });
 		}
@@ -2811,18 +2838,12 @@ pub extern "C" fn __user_main(bootstrap: u64) -> ! {
 	// `perm` command thus reaches the very audit trail this manager serves over a connection of
 	// its own - a capability the manager grants to a copy of itself, on a dedicated channel so a
 	// granted tool's queries never race the supervisor's own connection.
-	let (perm_self_server, perm_self_client): (u64, u64) = channel().unwrap_or_else(|| fail_bootstrap(bootstrap, b"channel", b"could not mint self-connection"));
+	let (perm_self_server, perm_self_client): (u64, u64) = channel().unwrap_or_else(|| fail_bootstrap(bootstrap, FailureClass::Transient, b"channel", b"could not mint self-connection"));
 	let mut clients: Clients = Clients { log, storage, network, time, config, device, device_policy, audio, input: 0, graph: 0, resource, process, permission: perm_self_client, supervisor, services, usb_catalogue, usb_providers, storage_media, storage_iso, storage_udf, storage_usb, storage_ram, storage_tmp, storage_host, display_admin, input_admin, audio_admin, session, font, font_admin, storage_admin, broker: bootstrap, bluetooth: 0, bluetooth_operator: 0, power_state: 0, power_control: 0, fixture_providers: ProviderWatch { channel: 0, entries: Vec::new() }, smartcard_admin: 0, tpm_admin: 0, modem_state: 0, modem_admin: 0, camera: 0, camera_admin: 0, bt_admin: 0, midi: 0, midi_admin: 0, spool: 0, media_import: 0, admin_factory: 0, admin_audit: 0, admin_test: 0, bmc: 0, typec: 0, typec_control: 0, sleep: 0, sleep_wake: 0, processor_power: 0, brightness: 0, brightness_control: 0, audio_control: 0, grant_detail: String::new() };
-	let procsvc: u64 = match caps.take(CAP_PROCESS) {
-		0 => fail_bootstrap(bootstrap, b"process", b"process client not delivered"),
-		handle => handle,
-	};
+	let procsvc: u64 = caps.require(bootstrap, CAP_PROCESS);
 
 	// 2. wait for the serve channel clients reach us on.
-	let service: u64 = match caps.take(CAP_SERVE) {
-		0 => fail_bootstrap(bootstrap, b"serve", b"missing serve channel"),
-		handle => handle,
-	};
+	let service: u64 = caps.require(bootstrap, CAP_SERVE);
 
 	// 3. launch each governed component under its manifest, accumulating one shared audit
 	//    trail: sandbox_probe (granted storage + log, denied the rest) reads its one file and
@@ -2843,7 +2864,7 @@ pub extern "C" fn __user_main(bootstrap: u64) -> ! {
 	// ordinary redirected commands before dispatch and ended the root serve loop.
 	let mut request: Vec<u8> = Vec::new();
 	if request.try_reserve_exact(rt::MAX_MESSAGE_BYTES).is_err() {
-		fail_bootstrap(bootstrap, b"request buffer", b"could not allocate the IPC receive buffer");
+		fail_bootstrap(bootstrap, FailureClass::Transient, b"request buffer", b"could not allocate the IPC receive buffer");
 	}
 	request.resize(rt::MAX_MESSAGE_BYTES, 0);
 

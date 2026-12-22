@@ -66,33 +66,36 @@ fn launch_volume_program(storage: &mut StorageHarness, process_client: &alloc::s
 }
 
 fn start_config_service(storage: &mut StorageHarness, process_client: &alloc::sync::Arc<object::channel::Channel>, correlation: u32) -> (alloc::sync::Arc<object::channel::Channel>, alloc::sync::Arc<object::process::Process>) {
-	let (client, _owner, process) = start_config_service_with_owner(storage, process_client, correlation);
+	let (client, _owners, process) = start_config_service_with_owners(storage, process_client, correlation);
 	(client, process)
 }
 
-// THE SAME, AND THE OWNER'S CONNECTION WITH IT.
+// THE SAME, AND THE OWNERS' CONNECTIONS WITH IT: the device policies' and then the restart policies'.
 //
-// Authority over the reserved `device.policy.` namespace comes from WHICH CONNECTION a request
-// arrives on: the supervisor mints one serve root of its own and hands the client end to
-// DeviceManager, and `POLICYOWNER` is how the server learns which channel that is. A harness that
-// only ever holds an ordinary connection cannot ask the question the namespace exists to answer -
-// whether an ordinary `CAP_CONFIG` holder can write a device's stored policy - so this one holds
-// both ends of the distinction.
-fn start_config_service_with_owner(storage: &mut StorageHarness, process_client: &alloc::sync::Arc<object::channel::Channel>, correlation: u32) -> (alloc::sync::Arc<object::channel::Channel>, alloc::sync::Arc<object::channel::Channel>, alloc::sync::Arc<object::process::Process>) {
+// Authority over a reserved namespace - `device.policy.` and `service.restart.` - comes from WHICH
+// CONNECTION a request arrives on: the supervisor mints a serve root for each, hands the client end
+// of the first to DeviceManager and keeps the second's for itself, and `POLICYOWNER` and
+// `RESTARTOWNER` are how the server learns which channels those are. A harness that only ever holds
+// an ordinary connection cannot ask the question a namespace exists to answer - whether an ordinary
+// `CAP_CONFIG` holder can write a device's stored policy - so this one holds every end of the
+// distinction.
+fn start_config_service_with_owners(storage: &mut StorageHarness, process_client: &alloc::sync::Arc<object::channel::Channel>, correlation: u32) -> (alloc::sync::Arc<object::channel::Channel>, [alloc::sync::Arc<object::channel::Channel>; 2], alloc::sync::Arc<object::process::Process>) {
 	use object::channel::Channel;
 	use object::rights::Rights;
 
 	let (boot, process) = launch_volume_program(storage, process_client, "config_service", correlation);
 	let (server, client) = Channel::create();
-	let (owner_server, owner_client) = Channel::create();
+	let (policy_server, policy_client) = Channel::create();
+	let (restart_server, restart_client) = Channel::create();
 	let scope = storage.open_directory(b"vol://system/libexec/config_service");
 	send_cap(&boot, b"STORAGE", scope, Rights::ALL).expect("ConfigService directory scope bootstrap");
 	// BEFORE `SERVE`, because the service's bootstrap loop ends on `SERVE`.
-	send_cap(&boot, b"POLICYOWNER", owner_server, Rights::ALL).expect("ConfigService policy-owner bootstrap");
+	send_cap(&boot, b"POLICYOWNER", policy_server, Rights::ALL).expect("ConfigService policy-owner bootstrap");
+	send_cap(&boot, b"RESTARTOWNER", restart_server, Rights::ALL).expect("ConfigService restart-owner bootstrap");
 	send_cap(&boot, b"SERVE", server, Rights::ALL).expect("ConfigService serve bootstrap");
 	let online = wait_message(storage, &boot, "ConfigService did not report online");
 	assert_eq!(&online.bytes[..], b"ConfigService: online", "ConfigService starts from libexec on the fresh volume");
-	(client, owner_client, process)
+	(client, [policy_client, restart_client], process)
 }
 
 // A `config` request on the wire, built the way the service's generated dispatch reads it: opcode,
@@ -315,12 +318,13 @@ fn existing_system_volume_preserves_owned_state_across_a_restart() {
 }
 
 tagged_test!(the_reserved_device_policy_namespace_answers_only_its_owner, [Config, Process, ProcessService, Service, Storage, VolumeLayout], id = "kernel.volume_layout.the_reserved_device_policy_namespace_answers_only_its_owner", covers = ["services", "storage", "bin.config_service"]);
-// AN ORDINARY `CAP_CONFIG` HOLDER CANNOT WRITE A DEVICE'S STORED POLICY, ASKED OF THE LIVE SERVICE.
+// AN ORDINARY `CAP_CONFIG` HOLDER CANNOT WRITE A DEVICE'S STORED POLICY OR A RESTART POLICY, ASKED OF THE LIVE SERVICE.
 //
 // The operator's `disable`, `enable` and `select` are stored in `device.policy.<bdf>`, and the
 // supervisor grants `CAP_CONFIG` to several components - so the whole of that policy's integrity is
 // one check inside ConfigService: authority over the reserved prefix comes from WHICH CONNECTION the
-// request arrived on, and only the seeded `POLICYOWNER` pair carries it. Nothing exercised it. The
+// request arrived on, and only the seeded `POLICYOWNER` pair carries it. `service.restart.` is a second
+// such prefix with a pair of its own, `RESTARTOWNER`. Nothing exercised the first. The
 // prefix rule was written twice in this file's history and was WRONG both times - `set` checked
 // nothing at all while `remove` checked only the prefix and not the caller - and each was found by
 // reading rather than by a failing test.
@@ -335,60 +339,67 @@ fn the_reserved_device_policy_namespace_answers_only_its_owner() {
 	let storage_elf = package.lookup(b"storage_service.lsexe").expect("storage service");
 	let mut storage = StorageHarness::start_system(storage_elf, b"BLOCK", volume, SYSTEM_CAPACITY);
 	let process_client = start_process_service(&mut storage, &package);
-	let (ordinary, owner, config_process) = start_config_service_with_owner(&mut storage, &process_client, 0xd350);
+	let (ordinary, owners, config_process) = start_config_service_with_owners(&mut storage, &process_client, 0xd350);
 
-	// A WELL-FORMED POLICY RECORD, in the shape DeviceManager actually stores: `disabled` under the
-	// device's bus address. Nothing about it is malformed - the refusal has to come from the
-	// connection it arrives on, not from the request.
-	let key = b"device.policy.0000:00:04.0";
-	ordinary.send(Message::new(config_set(1, key, b"disabled"), alloc::vec::Vec::new())).expect("ordinary set request");
-	let denied = wait_message(&mut storage, &ordinary, "ConfigService did not answer the ordinary set");
-	assert_eq!(le_u32(&denied.bytes, 0), 1);
-	assert_eq!(denied.bytes.get(4), Some(&0), "an ordinary CAP_CONFIG connection may not write the reserved device-policy namespace");
-	assert_eq!(denied.bytes.get(5), Some(&0), "and the refusal is Denied - a caller that cannot tell it from NotFound cannot report it");
+	// TWO WELL-FORMED RECORDS, in the shapes their owners actually store: `disabled` under a device's
+	// bus address, and one parameter of the services' restart policy. Nothing about either is
+	// malformed - the refusal has to come from the connection it arrives on, not from the request.
+	for (at, key, value) in [(0, &b"device.policy.0000:00:04.0"[..], &b"disabled"[..]), (1, &b"service.restart.services"[..], &b"attempts=3"[..])] {
+		let (owner, other) = (&owners[at], &owners[1 - at]);
+		ordinary.send(Message::new(config_set(1, key, value), alloc::vec::Vec::new())).expect("ordinary set request");
+		let denied = wait_message(&mut storage, &ordinary, "ConfigService did not answer the ordinary set");
+		assert_eq!(le_u32(&denied.bytes, 0), 1);
+		assert_eq!(denied.bytes.get(4), Some(&0), "an ordinary CAP_CONFIG connection may not write the reserved device-policy namespace");
+		assert_eq!(denied.bytes.get(5), Some(&0), "and the refusal is Denied - a caller that cannot tell it from NotFound cannot report it");
 
-	// AND NOTHING WAS WRITTEN. A refusal that reported `Denied` and stored the record anyway would
-	// pass every assertion above.
-	ordinary.send(Message::new(config_get(2, key), alloc::vec::Vec::new())).expect("read-back request");
-	let absent = wait_message(&mut storage, &ordinary, "ConfigService did not answer the read-back");
-	assert_eq!(le_u32(&absent.bytes, 0), 2);
-	assert_eq!(absent.bytes.get(4), Some(&0), "the refused write left no record behind");
+		// AND NOTHING WAS WRITTEN. A refusal that reported `Denied` and stored the record anyway would
+		// pass every assertion above.
+		ordinary.send(Message::new(config_get(2, key), alloc::vec::Vec::new())).expect("read-back request");
+		let absent = wait_message(&mut storage, &ordinary, "ConfigService did not answer the read-back");
+		assert_eq!(le_u32(&absent.bytes, 0), 2);
+		assert_eq!(absent.bytes.get(4), Some(&0), "the refused write left no record behind");
 
-	// THE OWNER'S CONNECTION WRITES THE SAME KEY. Same bytes, different channel, opposite answer -
-	// which is what makes the refusal above a statement about authority rather than about the key.
-	owner.send(Message::new(config_set(3, key, b"disabled"), alloc::vec::Vec::new())).expect("owner set request");
-	let stored = wait_message(&mut storage, &owner, "ConfigService did not answer the owner set");
-	assert_eq!(le_u32(&stored.bytes, 0), 3);
-	assert_eq!(stored.bytes.get(4), Some(&1), "the policy owner's connection writes the reserved namespace");
+		// NOR DOES THE OTHER NAMESPACE'S OWNER write it: each is authority over its own prefix.
+		other.send(Message::new(config_set(9, key, value), alloc::vec::Vec::new())).expect("other owner's set request");
+		let foreign = wait_message(&mut storage, other, "ConfigService did not answer the other owner's set");
+		assert_eq!((le_u32(&foreign.bytes, 0), foreign.bytes.get(4), foreign.bytes.get(5)), (9, Some(&0), Some(&0)), "one namespace's owner has no authority over the other");
 
-	// AND AN ORDINARY READER MAY STILL READ IT. The namespace is reserved for WRITING: a component
-	// that can see a device is disabled is not a component that can disable one.
-	ordinary.send(Message::new(config_get(4, key), alloc::vec::Vec::new())).expect("ordinary read of a stored policy");
-	let readable = wait_message(&mut storage, &ordinary, "ConfigService did not answer the ordinary read");
-	assert_eq!(le_u32(&readable.bytes, 0), 4);
-	assert_eq!(readable.bytes.get(4), Some(&1), "the reserved namespace is readable by an ordinary connection");
-	let value_len = le_u16(&readable.bytes, 5) as usize;
-	assert_eq!(&readable.bytes[7..7 + value_len], b"disabled", "and it holds exactly what the owner stored");
+		// THE OWNER'S CONNECTION WRITES THE SAME KEY. Same bytes, different channel, opposite answer -
+		// which is what makes the refusal above a statement about authority rather than about the key.
+		owner.send(Message::new(config_set(3, key, value), alloc::vec::Vec::new())).expect("owner set request");
+		let stored = wait_message(&mut storage, owner, "ConfigService did not answer the owner set");
+		assert_eq!(le_u32(&stored.bytes, 0), 3);
+		assert_eq!(stored.bytes.get(4), Some(&1), "the policy owner's connection writes the reserved namespace");
 
-	// AN ORDINARY `enable` - which is a REMOVAL - IS REFUSED TOO, and the record survives it. This is
-	// the half that was written first and checked only the prefix: any `CAP_CONFIG` holder could
-	// erase a disable DeviceManager had stored, which is the same authority as setting one.
-	ordinary.send(Message::new(config_remove(5, key), alloc::vec::Vec::new())).expect("ordinary remove request");
-	let refused = wait_message(&mut storage, &ordinary, "ConfigService did not answer the ordinary remove");
-	assert_eq!(le_u32(&refused.bytes, 0), 5);
-	assert_eq!(refused.bytes.get(4), Some(&0), "an ordinary connection may not erase a stored device policy");
-	ordinary.send(Message::new(config_get(6, key), alloc::vec::Vec::new())).expect("post-remove read-back");
-	let survived = wait_message(&mut storage, &ordinary, "ConfigService did not answer the post-remove read");
-	assert_eq!(survived.bytes.get(4), Some(&1), "the refused removal left the stored policy in place");
+		// AND AN ORDINARY READER MAY STILL READ IT. The namespace is reserved for WRITING: a component
+		// that can see a device is disabled is not a component that can disable one.
+		ordinary.send(Message::new(config_get(4, key), alloc::vec::Vec::new())).expect("ordinary read of a stored policy");
+		let readable = wait_message(&mut storage, &ordinary, "ConfigService did not answer the ordinary read");
+		assert_eq!(le_u32(&readable.bytes, 0), 4);
+		assert_eq!(readable.bytes.get(4), Some(&1), "the reserved namespace is readable by an ordinary connection");
+		let value_len = le_u16(&readable.bytes, 5) as usize;
+		assert_eq!(&readable.bytes[7..7 + value_len], value, "and it holds exactly what the owner stored");
 
-	// AND THE OWNER'S REMOVAL IS WHAT AN `enable` ACTUALLY IS: the record goes, so a device that was
-	// never disabled and one that was enabled again are the same device.
-	owner.send(Message::new(config_remove(7, key), alloc::vec::Vec::new())).expect("owner remove request");
-	let removed = wait_message(&mut storage, &owner, "ConfigService did not answer the owner remove");
-	assert_eq!(removed.bytes.get(4), Some(&1), "the policy owner's connection removes the record");
-	ordinary.send(Message::new(config_get(8, key), alloc::vec::Vec::new())).expect("final read-back");
-	let gone = wait_message(&mut storage, &ordinary, "ConfigService did not answer the final read");
-	assert_eq!(gone.bytes.get(4), Some(&0), "and the device is back to having no stored policy at all");
+		// AN ORDINARY `enable` - which is a REMOVAL - IS REFUSED TOO, and the record survives it. This is
+		// the half that was written first and checked only the prefix: any `CAP_CONFIG` holder could
+		// erase a disable DeviceManager had stored, which is the same authority as setting one.
+		ordinary.send(Message::new(config_remove(5, key), alloc::vec::Vec::new())).expect("ordinary remove request");
+		let refused = wait_message(&mut storage, &ordinary, "ConfigService did not answer the ordinary remove");
+		assert_eq!(le_u32(&refused.bytes, 0), 5);
+		assert_eq!(refused.bytes.get(4), Some(&0), "an ordinary connection may not erase a stored device policy");
+		ordinary.send(Message::new(config_get(6, key), alloc::vec::Vec::new())).expect("post-remove read-back");
+		let survived = wait_message(&mut storage, &ordinary, "ConfigService did not answer the post-remove read");
+		assert_eq!(survived.bytes.get(4), Some(&1), "the refused removal left the stored policy in place");
+
+		// AND THE OWNER'S REMOVAL IS WHAT AN `enable` ACTUALLY IS: the record goes, so a device that was
+		// never disabled and one that was enabled again are the same device.
+		owner.send(Message::new(config_remove(7, key), alloc::vec::Vec::new())).expect("owner remove request");
+		let removed = wait_message(&mut storage, owner, "ConfigService did not answer the owner remove");
+		assert_eq!(removed.bytes.get(4), Some(&1), "the policy owner's connection removes the record");
+		ordinary.send(Message::new(config_get(8, key), alloc::vec::Vec::new())).expect("final read-back");
+		let gone = wait_message(&mut storage, &ordinary, "ConfigService did not answer the final read");
+		assert_eq!(gone.bytes.get(4), Some(&0), "and the device is back to having no stored policy at all");
+	}
 
 	ordinary.send(Message::new(alloc::vec::Vec::new(), alloc::vec::Vec::new())).expect("ConfigService quit sentinel");
 	wait_terminated(&mut storage, &config_process, "ConfigService did not exit");

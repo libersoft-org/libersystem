@@ -201,6 +201,9 @@ enum capability {
 	/// `volumes` bundle every tool is handed - granted to `share` alone, which exists only in a development image.
 	/// Appended last.
 	host-share,
+	/// THE RESTART SETTINGS, CHANGED: a fresh `restart-policy` connection, asked of the supervisor for one launch. Granted
+	/// to `restartctl` alone. Appended last.
+	restart-policy,
 }
 
 /// A component's permission manifest: its name, the capabilities it requests (the

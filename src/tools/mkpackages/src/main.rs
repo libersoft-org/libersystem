@@ -1221,7 +1221,7 @@ fn volume_files(conf: &[(String, String)]) -> Vec<(String, Vec<u8>)> {
 			// the development agent is spawned by DeviceManager from the volume the way a
 			// driver is, so it must not be linked dynamically (that path needs ProcessService)
 			// and must not be pinned (it is development-only and has no business in the
-			// boot-critical bundle).
+			// bootstrap bundle).
 			// AND A STATIC PROBE, for the same reason: a gate's scenario driver that must link what no staged
 			// library publishes, started from the volume in a development image and absent from every other.
 			"driver" | "service" | "probe" if row.stage == "volume" => row.destination.clone().expect("program destination"),

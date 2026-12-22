@@ -518,7 +518,7 @@ pub extern "C" fn __user_main(bootstrap: u64) -> ! {
 	//    so a wrong bootstrap is refused by the name of the role rather than by a later symptom.
 	let mut roles: [u64; BOOTSTRAP_ROLES.len()] = [0; BOOTSTRAP_ROLES.len()];
 	if let Err(error) = receive_roles(bootstrap, &BOOTSTRAP_ROLES, &mut roles) {
-		fail_bootstrap(bootstrap, error.tag(), error.reason());
+		refuse_role(bootstrap, error);
 	}
 	let (fontdir, admin, service): (u64, u64, u64) = (roles[0], roles[1], roles[2]);
 
@@ -526,7 +526,7 @@ pub extern "C" fn __user_main(bootstrap: u64) -> ! {
 	//    read a face is not a degraded mode to run in: every answer it could give would be a
 	//    truthful "nothing installed" that is actually "I was never given the directory".
 	if fontdir == 0 {
-		fail_bootstrap(bootstrap, b"FONTDIR", b"no read-only client on the font directory");
+		fail_bootstrap(bootstrap, FailureClass::Permanent, b"FONTDIR", b"no read-only client on the font directory");
 	}
 
 	let mut catalogue = Catalogue { volume: fontdir, published: Publication::default(), endpoints: Endpoints::new(), slots: Vec::new(), streams: Vec::new(), allowance: Allowance::new(RESCAN_DELAY_TICKS), admin, current: 0, watch: 0, next_look: clock().saturating_add(WATCH_TICKS), owed: false, unwatched_said: false };

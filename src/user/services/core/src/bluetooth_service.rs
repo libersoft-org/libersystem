@@ -2497,7 +2497,7 @@ pub extern "C" fn __user_main(bootstrap: u64) -> ! {
 	//    kind, the private bond-store endpoint, and the three roots its clients reach it on.
 	let mut roles: [u64; BOOTSTRAP_ROLES.len()] = [0; BOOTSTRAP_ROLES.len()];
 	if let Err(error) = receive_roles(bootstrap, &BOOTSTRAP_ROLES, &mut roles) {
-		fail_bootstrap(bootstrap, error.tag(), error.reason());
+		refuse_role(bootstrap, error);
 	}
 	let (catalogue, bonds, read_root, operator_root, profile_root, admin_root, audio_root, network_root) = (roles[0], roles[1], roles[2], roles[3], roles[4], roles[5], roles[6], roles[7]);
 

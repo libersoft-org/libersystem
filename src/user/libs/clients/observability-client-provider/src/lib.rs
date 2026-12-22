@@ -25,3 +25,5 @@ macro_rules! forward {
 
 forward!("liber_channel_liber_observability_system_graph_snapshot", "liber_channel_impl_liber_observability_system_graph_snapshot");
 forward!("liber_channel_liber_observability_supervisor_status", "liber_channel_impl_liber_observability_supervisor_status");
+forward!("liber_channel_liber_observability_restart_policy_set", "liber_channel_impl_liber_observability_restart_policy_set");
+forward!("liber_channel_liber_observability_restart_policy_reset", "liber_channel_impl_liber_observability_restart_policy_reset");

@@ -48,6 +48,7 @@
 
 import itertools
 import json
+import math
 import os
 import re
 import select
@@ -321,27 +322,39 @@ def clock_levels(offsets):
 	# A LEVEL, NOT A STEP BETWEEN TWO SAMPLES. Compared count to count, one sample read across a preemption is a step
 	# up and a step back down; under a sealed release's load on riscv64 that was 113 ms, and it failed the check
 	# beside a sleep measured to the millisecond (2026-11-07). A preempted read only ever shows boot-time late, so a
-	# level is the lowest offset over its counts: the sleep is the split where the level after it stands highest
-	# above the level before it, the first such split, and its size is the difference of the two levels. Exactly
-	# one: no stretch of LEVEL_COUNTS or more counts on either side holds a level of its own. A count frozen between
-	# its two reads is the same late read, by the whole transaction: its monotonic clock from before the freeze and
-	# its boot-time clock from after the thaw (the hibernation gate's counter, riscv64, 2026-11-12).
+	# level is the lowest offset over its counts, and a sleep's size is the difference of the levels either side of
+	# it. A count frozen between its two reads is the same late read, by the whole transaction: its monotonic clock
+	# from before the freeze and its boot-time clock from after the thaw (the hibernation gate's counter, riscv64,
+	# 2026-11-12).
 	#
-	# THE FIRST SPLIT WITHIN THE NOISE OF THE BEST, not the best: the two clocks are printed to the millisecond, so a
-	# split later in the run can stand a millisecond higher than the true one only because its suffix missed a
-	# rounding - and taking it put the sleep inside the level after it.
+	# EXACTLY ONE LEVEL A SIDE. LEVEL_COUNTS counts in a row that all stand above their side's level are a second one,
+	# wherever on the side they are: a rise that comes back down is as much a second change of the clocks as one that
+	# lasts to the end. A side shorter than that has no such window.
+	#
+	# THE BEST RISE IS TAKEN OVER THE SPLITS THAT PASS, because the last count or two read late stand above everything
+	# before them: over every split, the best rise is then the one that takes the sleep and the late reads together,
+	# and no split near it can pass. THE FIRST SPLIT WITHIN THE NOISE OF IT, not the best itself: the two clocks are
+	# printed to the millisecond, so a split later in the run can stand a millisecond higher than the true one only
+	# because its suffix missed a rounding. That first split is looked for over ALL of them and has to pass itself -
+	# moving on to the next one that does would hide a level held immediately after the sleep.
 	if len(offsets) < 2:
 		raise GateError('the counter has no two counts to put a sleep between')
 	lowest_before = list(itertools.accumulate(offsets, min))
 	lowest_after = list(itertools.accumulate(reversed(offsets), min))[::-1]
-	rises = [lowest_after[split + 1] - lowest_before[split] for split in range(len(offsets) - 1)]
-	at = next(split for split, rise in enumerate(rises) if rise >= max(rises) - CLOCK_READ_JITTER_MS)
-	before, after = lowest_before[at], lowest_after[at + 1]
-	held_before = [min(offsets[start:at + 1]) - before for start in range(1, at + 2 - LEVEL_COUNTS)]
-	held_after = [min(offsets[start:]) - after for start in range(at + 2, len(offsets) + 1 - LEVEL_COUNTS)]
-	if any(abs(level) > CLOCK_READ_JITTER_MS for level in held_before + held_after):
+	# The highest level a window of LEVEL_COUNTS counts holds, over the windows ending at each count and over those
+	# starting at it, so neither side's figure takes in a window across the split.
+	windows = [min(offsets[start:start + LEVEL_COUNTS]) for start in range(len(offsets) + 1 - LEVEL_COUNTS)]
+	short = [-math.inf] * min(LEVEL_COUNTS - 1, len(offsets))
+	held_before = short + list(itertools.accumulate(windows, max))
+	held_after = list(itertools.accumulate(reversed(windows), max))[::-1] + short
+	splits = range(len(offsets) - 1)
+	rises = [lowest_after[split + 1] - lowest_before[split] for split in splits]
+	one_level = [held_before[split] - lowest_before[split] <= CLOCK_READ_JITTER_MS and held_after[split + 1] - lowest_after[split + 1] <= CLOCK_READ_JITTER_MS for split in splits]
+	best = max((rises[split] for split in splits if one_level[split]), default=None)
+	at = None if best is None else next(split for split in splits if rises[split] >= best - CLOCK_READ_JITTER_MS)
+	if at is None or not one_level[at]:
 		raise GateError('the boot-time clock left the monotonic one at more than one point')
-	return at, before, after
+	return at, lowest_before[at], lowest_after[at + 1]
 
 
 def sleep_clock_gap(rows, entered, resumed, reported_ms, margin_ms=IDLE_MARGIN_MS, frozen=None):
@@ -399,6 +412,30 @@ def sleep_clock_gap(rows, entered, resumed, reported_ms, margin_ms=IDLE_MARGIN_M
 	return left, right, mono, boot
 
 
+# The level check's cases, shared with the hibernation gate, which judges the same levels against its own bounds:
+# (name, boot-time minus monotonic for each count, the count the sleep follows or None where it must be refused).
+LEVEL_SLEPT_MS = 5000
+LEVEL_CASES = [
+	('a clean trace', [0] * 6 + [5000] * 9, 6),
+	('one late read after the sleep', [0] * 6 + [5000] * 3 + [5200] + [5000] * 5, 6),
+	('two late reads after the sleep', [0] * 6 + [5000] * 3 + [5200] * 2 + [5000] * 4, 6),
+	('two late reads before the sleep', [0] * 2 + [200] * 2 + [0] * 2 + [5000] * 9, 6),
+	('two late reads straight after the sleep', [0] * 6 + [5200] * 2 + [5000] * 7, 6),
+	('one late read at the end', [0] * 6 + [5000] * 8 + [5200], 6),
+	('two late reads at the end', [0] * 6 + [5000] * 7 + [5200] * 2, 6),
+	('three reads exactly the tolerance late', [0] * 6 + [5000] * 3 + [5000 + CLOCK_READ_JITTER_MS] * 3 + [5000] * 3, 6),
+	('three reads exactly the tolerance late before the sleep', [0] * 2 + [CLOCK_READ_JITTER_MS] * 3 + [0] + [5000] * 9, 6),
+	('three late reads at the end', [0] * 6 + [5000] * 6 + [5200] * 3, None),
+	('a rise after the sleep that comes back', [0] * 6 + [5000] * 3 + [5200] * 3 + [5000] * 3, None),
+	('a rise after the sleep that comes back a millisecond over the tolerance', [0] * 6 + [5000] * 3 + [5001 + CLOCK_READ_JITTER_MS] * 3 + [5000] * 3, None),
+	('a rise straight after the sleep that comes back', [0] * 6 + [5200] * 3 + [5000] * 6, None),
+	('a rise before the sleep that comes back', [0] + [200] * 3 + [0] * 2 + [5000] * 9, None),
+	('a rise at the start that comes back', [200] * 3 + [0] * 3 + [5000] * 9, None),
+	('a rise straight before the sleep', [0] * 3 + [200] * 3 + [5000] * 9, None),
+	('a second level held to the end', [0] * 6 + [5000] * 3 + [5200] * 6, None),
+]
+
+
 def clock_self_test():
 	ordinary = [(0, 0.0, 1, 0, 0), (3, 5.2, 2, 200, 5200)]
 	long_preparation = [(0, 0.0, 1, 0, 0), (3, 10.0, 2, 5000, 10000)]
@@ -428,6 +465,22 @@ def clock_self_test():
 		left, right, _, boot = sleep_clock_gap(run(offsets, 6), (6, 0.6, 10), (7, 5.6, 10), 5000)
 		if (left[2], right[2]) != (6, 7) or abs(boot - (right[3] - left[3]) - 5000) > 1:
 			raise GateError(f'the clock oracle took a preempted read {name} for part of the sleep')
+	# THE LEVELS THEMSELVES, on samples 300 ms apart either side of the same sleep after count 6 - the offsets below are
+	# also what `check-hibernate-ports.py` runs through its own check.
+	for name, offsets, count in LEVEL_CASES:
+		rows = [(at if at < 6 else at + 2, at * 0.3 if at < 6 else 5.0 + at * 0.3, at + 1, at * 300, at * 300 + offset) for at, offset in enumerate(offsets)]
+		try:
+			left, right, mono, boot = sleep_clock_gap(rows, (6, 1.6, 10), (7, 6.6, 10), LEVEL_SLEPT_MS)
+		except GateError as error:
+			if count is not None:
+				raise GateError(f'the clock oracle refused {name}: {error}') from error
+			if 'at more than one point' not in str(error):
+				raise GateError(f'the clock oracle refused {name} for another reason: {error}') from error
+			continue
+		if count is None:
+			raise GateError(f'the clock oracle accepted {name}')
+		if (left[2], right[2]) != (count, count + 1) or abs(boot - mono - LEVEL_SLEPT_MS) > 1:
+			raise GateError(f'the clock oracle put {name} between counts {left[2]} and {right[2]}, {boot - mono} ms')
 	# A COUNT TORN ACROSS THE SLEEP (the system-suspend gate, riscv64, 2026-11-14): count 3 read its monotonic clock
 	# before the freeze and its boot-time clock after the thaw. The pair that spans the freeze is 3 and 4; a count read
 	# late only by a preemption after the sleep keeps the pair before it.
@@ -481,7 +534,7 @@ def clock_self_test():
 		except GateError:
 			continue
 		raise GateError(f'the freeze window accepted {name}')
-	note('clock oracle self-test PASS (twelve positive cases, thirteen rejected false outcomes, cut counter lines rejoined and two unrejoinable ones refused, the freeze window read and two malformed ones refused)')
+	note(f'clock oracle self-test PASS (twelve positive cases, thirteen rejected false outcomes, {len(LEVEL_CASES)} level cases, cut counter lines rejoined and two unrejoinable ones refused, the freeze window read and two malformed ones refused)')
 
 
 def suspend_to_idle(target, serial, scale):

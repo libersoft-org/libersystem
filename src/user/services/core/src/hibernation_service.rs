@@ -466,7 +466,7 @@ impl hibernation_image::Service for Control<'_> {
 pub extern "C" fn __user_main(bootstrap: u64) -> ! {
 	let mut roles: [u64; BOOTSTRAP_ROLES.len()] = [0; BOOTSTRAP_ROLES.len()];
 	if let Err(error) = receive_roles(bootstrap, &BOOTSTRAP_ROLES, &mut roles) {
-		fail_bootstrap(bootstrap, error.tag(), error.reason());
+		refuse_role(bootstrap, error);
 	}
 	let mut component = Component { privilege: roles[0], area: roles[1], tpm: roles[2], restore: roles[3], last_image: String::from("none"), stopped: false };
 	send_blocking(bootstrap, b"HibernationService: online", 0);

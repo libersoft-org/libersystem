@@ -369,6 +369,11 @@ name = "lssvc"
 path = "src/lssvc.rs"
 
 [[bin]]
+# THE RESTART SETTINGS' OPERATOR COMMAND: the one shipping holder of `restart-policy`.
+name = "restartctl"
+path = "src/restartctl.rs"
+
+[[bin]]
 name = "lsblk"
 path = "src/lsblk.rs"
 

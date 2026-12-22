@@ -123,8 +123,10 @@ impl Service {
 		}
 	}
 
-	fn drain_power(&mut self, buf: &mut [u8]) {
+	// EVERY FRAME THAT IS WAITING, and whether the end of a snapshot was among them.
+	fn drain_power(&mut self, buf: &mut [u8]) -> bool {
 		let was = self.on_battery;
+		let mut whole = false;
 		loop {
 			match try_recv_caps(self.power_stream, buf) {
 				PolledCaps::Message { len, handles } => {
@@ -145,7 +147,7 @@ impl Service {
 								self.sources.retain(|(id, _)| *id != gone);
 							}
 						}
-						ChangeKind::SnapshotEnd => {}
+						ChangeKind::SnapshotEnd => whole = true,
 					}
 				}
 				PolledCaps::Empty => break,
@@ -161,6 +163,7 @@ impl Service {
 		if self.on_battery != was && self.chosen.is_none() {
 			self.profile_changed();
 		}
+		whole
 	}
 
 	// ------------------------------------------------------------------ the critical trips
@@ -319,7 +322,7 @@ fn serve_control(service: &mut Service, handle: u64, buf: &mut [u8], reply: &mut
 pub extern "C" fn __user_main(bootstrap: u64) -> ! {
 	let mut roles: [u64; BOOTSTRAP_ROLES.len()] = [0; BOOTSTRAP_ROLES.len()];
 	if let Err(error) = receive_roles(bootstrap, &BOOTSTRAP_ROLES, &mut roles) {
-		fail_bootstrap(bootstrap, error.tag(), error.reason());
+		refuse_role(bootstrap, error);
 	}
 	let (privilege, firmware, catalogue, power_state, sleep, syspower, shutdown, control_root) = (roles[0], roles[1], roles[2], roles[3], roles[4], roles[5], roles[6], roles[7]);
 	let mut service = Service { privilege, firmware, firmware_stream: 0, catalogue, power_stream: 0, sleep, syspower, shutdown, control_root, operators: Vec::new(), cores: Vec::new(), thermal: thermal::Thermal::new(), chosen: None, on_battery: false, sources: Vec::new() };
@@ -343,7 +346,9 @@ pub extern "C" fn __user_main(bootstrap: u64) -> ! {
 }
 
 impl Service {
-	// THE SUBSCRIPTION'S SNAPSHOT, taken before the first window is set, so the first profile is the power source's.
+	// THE SUBSCRIPTION'S SNAPSHOT, taken before the first window is set, so the first profile is the power source's. ITS END
+	// IS WHAT ENDS THE WAIT: a machine with no power source sends nothing else, and waiting there for a source spent the
+	// whole deadline of this start on every one of them. A source that is adopted later comes as a change.
 	fn drain_power_now(&mut self, buf: &mut [u8]) {
 		if self.power_stream == 0 {
 			return;
@@ -353,8 +358,7 @@ impl Service {
 			if wait_any(&[self.power_stream], deadline) < 0 {
 				break;
 			}
-			self.drain_power(buf);
-			if self.power_stream == 0 || !self.sources.is_empty() {
+			if self.drain_power(buf) || self.power_stream == 0 {
 				break;
 			}
 		}

@@ -199,9 +199,9 @@ pub extern "C" fn __user_main(bootstrap: u64) -> ! {
 
 	// 1. receive the init package (to launch the governed component from), then the serve
 	//    channel clients reach us on.
-	let (_pkg_handle, archive): (u64, &[u8]) = unsafe { recv_package(bootstrap, &mut buf) }.unwrap_or_else(|| fail_bootstrap(bootstrap, b"package", b"init package not delivered"));
-	let package: Package = Package::parse(archive).unwrap_or_else(|| fail_bootstrap(bootstrap, b"package", b"init package malformed"));
-	let service: u64 = recv_tagged(bootstrap, &mut buf, b"SERVE").unwrap_or_else(|| fail_bootstrap(bootstrap, b"serve", b"missing serve channel"));
+	let (_pkg_handle, archive): (u64, &[u8]) = unsafe { recv_package(bootstrap, &mut buf) }.unwrap_or_else(|(class, why)| fail_bootstrap(bootstrap, class, b"package", why));
+	let package: Package = Package::parse(archive).unwrap_or_else(|| fail_bootstrap(bootstrap, FailureClass::Permanent, b"package", b"init package malformed"));
+	let service: u64 = require_tagged(bootstrap, &mut buf, b"SERVE");
 	// A ProcessService client, so `usage` can report the Domains this manager did not create.
 	// Every governed launch runs in a Domain of its own and this service is only ever handed
 	// the ones it made itself, so isolation was enforced and unobservable - a scenario asking
@@ -213,7 +213,7 @@ pub extern "C" fn __user_main(bootstrap: u64) -> ! {
 	// service - including the kernel harness, where the idiom is a client whose peer is
 	// dropped. A handoff the sender skips is not skipped: it swallows the next message and
 	// then blocks forever.
-	let process_client: u64 = recv_tagged(bootstrap, &mut buf, b"PROCESS").unwrap_or_else(|| fail_bootstrap(bootstrap, b"process", b"missing process client"));
+	let process_client: u64 = require_tagged(bootstrap, &mut buf, b"PROCESS");
 	// A CATALOGUE CONNECTION ADMITTING THE MEMORY BALLOON AND NOTHING ELSE, for the policy over what the host may have
 	// back. Always sent - a machine with no balloon has nothing published under the kind - and zero where the sender has
 	// no catalogue to mint from.
@@ -223,7 +223,7 @@ pub extern "C" fn __user_main(bootstrap: u64) -> ! {
 	//    uncapped; govern() sets and adjusts its memory budget around the probe.
 	let domain: i64 = domain_create(u64::MAX, u64::MAX, u64::MAX);
 	if domain < 0 {
-		fail_bootstrap(bootstrap, b"domain", b"could not create governed sub-domain")
+		fail_bootstrap(bootstrap, FailureClass::Transient, b"domain", b"could not create governed sub-domain")
 	}
 	let domain: u64 = domain as u64;
 

@@ -12,7 +12,9 @@
 #      hibernate`; the image is written and the machine enters S4. A new QEMU on the same disk and the same TPM restores
 #      it: the header is invalidated, the transaction ends "slept and woke" woken by the restore, and the counter goes on
 #      at its next value with its monotonic clock moved by less than the time off and its boot-time clock by at least it -
-#      the same program, the same counter.
+#      the same program, the same counter. An unrelated device - the sound card - is turned off before it: the boot that
+#      restores reads that preference and leaves the card unbound BEFORE the image's verdict, while every write to the
+#      system volume is held and ConfigService, the one that writes the preferences, has not been started.
 #   2. THE BOOT AFTER A RESUME sees no image: the machine rebooted boots fresh, and `sleepctl status` says so.
 #   3. WHERE S4 IS NOT OFFERED hibernation powers the machine off, which the kernel names; then that image, ONE BYTE OF A
 #      CHUNK FLIPPED on the host, is refused as modified and the machine boots fresh.
@@ -407,6 +409,12 @@ boot fresh "$S_OFFERED"
 status="$(status_line fresh)"
 grep -q "hibernation: set up" <<<"$status" || fail "hibernation is not set up on the disk set up for it: $status"
 grep -q "the image found at this boot: none" <<<"$status" || fail "a fresh disk's boot names an image: $status"
+# A DEVICE THE RESTORE HAS NOTHING TO DO WITH, turned off for good.
+sound="$(grep -a -m 1 'artifact=virtio_snd' <<<"$(launch lsdev)")" || fail "fresh: the sound card has no driver to turn off"
+sound_row="$(sed -n 's/^{index=\([0-9]*\),.*/\1/p' <<<"$sound")"
+sound_key="device.policy.$(sed -n 's/.*, bus=\([0-9]*\), dev=\([0-9]*\), func=\([0-9]*\),.*/\1.\2.\3/p' <<<"$sound")"
+grep -q accepted <<<"$(launch lsdev --disable "$sound_row")" || fail "fresh: the sound card did not take the disable"
+grep -q disabled <<<"$(launch config "$sound_key")" || fail "fresh: $sound_key does not hold the disable"
 start_counter counter-first.txt
 hibernate first
 grep -q '"SUSPEND_DISK"\|SUSPEND_DISK' "$state/qmp-first.log" || fail "first: QEMU reported no SUSPEND_DISK - the machine did not enter S4 (events: $(tr '\n' ' ' <"$state/qmp-first.log"))"
@@ -419,6 +427,17 @@ off_ms=$(($(date +%s%3N) - off_started))
 await_line "ServiceManager: sleep: the transaction ended - slept and woke" "restore: the restored machine's transaction did not end" 0 300
 grep -a -q -F "sleep: resumed (the restore of a hibernation image" "$serial" || fail "restore: the kernel did not resume as the image restored"
 [[ "$(header)" == empty ]] || fail "restore: the header was not invalidated before the jump ($(header))"
+# THE BOOT'S READ OF WHAT IS STORED PRECEDES THE VERDICT AND WRITES NOTHING, in the order this boot said it.
+awk '
+	/StorageService: a hibernation image is on the system disk - every write to vol:\/\/system is held until its verdict/ && !held { held = NR }
+	/stays unbound - an operator disabled it and that is stored/ && !decided { decided = NR }
+	/ConfigService: online/ && !owner { owner = NR }
+	/HibernationService: the image is authenticated and in the kernel/ && !verdict { verdict = NR }
+	END { exit held && decided && verdict && held < decided && decided < verdict && (!owner || owner > verdict) ? 0 : 1 }
+' "$serial" || fail "restore: the stored disable was not applied before the image's verdict with every write held (see $kept/dev-serial.log)"
+grep -q 'state=disabled' <<<"$(launch lsdev | grep -a 'artifact=virtio_snd')" || fail "restore: the sound card is not disabled in the restored machine"
+grep -q disabled <<<"$(launch config "$sound_key")" || fail "restore: $sound_key was lost over the restore"
+say "the stored disable was applied before the image's verdict, with every write held, and it outlived the restore"
 counter_goes_on restore counter-first.txt "$((off_ms / 2))"
 say "restored - the same program, the same counter, and the header invalidated"
 

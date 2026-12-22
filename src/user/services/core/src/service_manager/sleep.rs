@@ -26,21 +26,23 @@
 
 use super::*;
 use alloc::format;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::AtomicBool;
+use io::Exchange;
 use proto::system::{DriversSuspended, HibernationStatus, SleepInhibitor, SleepOutcome, SleepReason, SleepRecord, SleepState, SleepStatus, SleepStep, WakeReason, WakeSource, Woke, application_freeze, device_sleep, hibernation_image, platform_sleep, sleep_entry, sleep_notice, system_sleep};
+use start::machine_scale;
 use wire::{Reader, Sink, VecWriter};
 
 // The sleep notice's bit in a manifest row's `notices`.
-pub(super) const NOTICE_SLEEP: u8 = 2;
+const NOTICE_SLEEP: u8 = 2;
 
 // ------------------------------------------------------------------ the clients
 
 // THE NEAR ENDS OF EVERY `system-sleep` CONNECTION, filled where a connection is minted and read by the standing loop's
 // wait set each round - a role delivered at a start, or a grant resolved by name.
-pub(super) const MAX_SLEEP_CLIENTS: usize = 16;
+const MAX_SLEEP_CLIENTS: usize = 16;
 // HOW MANY ARE MINTED AHEAD FOR DEVICEMANAGER'S CONTROL-METHOD BUTTONS: a lid, a power and a sleep button, and one more.
 pub(super) const BUTTON_POOL: usize = 4;
-pub(super) static SLEEP_CLIENTS: [AtomicU64; MAX_SLEEP_CLIENTS] = [const { AtomicU64::new(0) }; MAX_SLEEP_CLIENTS];
+static SLEEP_CLIENTS: [AtomicU64; MAX_SLEEP_CLIENTS] = [const { AtomicU64::new(0) }; MAX_SLEEP_CLIENTS];
 // WHICH OF THEM MAY SCHEDULE A WAKE: minted for the `sleep-wake` grant, and every connection a `CONNECT` on one of them
 // mints - a holder narrows what it hands on, it never widens it.
 static SLEEP_WAKES: [AtomicBool; MAX_SLEEP_CLIENTS] = [const { AtomicBool::new(false) }; MAX_SLEEP_CLIENTS];
@@ -61,11 +63,16 @@ pub(super) fn mint_with(wake: bool) -> Option<u64> {
 	Some(far)
 }
 
+// The near ends of every connection.
+pub(super) fn clients() -> impl Iterator<Item = u64> {
+	SLEEP_CLIENTS.iter().map(|slot| slot.load(Ordering::Relaxed)).filter(|&near| near != 0)
+}
+
 fn may_wake(near: u64) -> bool {
 	SLEEP_CLIENTS.iter().zip(SLEEP_WAKES.iter()).any(|(slot, wake)| slot.load(Ordering::Relaxed) == near && wake.load(Ordering::Relaxed))
 }
 
-// A client that closed: its slot given back, and any inhibition it held with it.
+// A client that closed: its slot given back, and any inhibition it held with it - and a question it was waiting on.
 fn retire(near: u64, sleeper: &mut Sleeper) {
 	for (slot, wake) in SLEEP_CLIENTS.iter().zip(SLEEP_WAKES.iter()) {
 		if slot.load(Ordering::Relaxed) == near {
@@ -74,6 +81,7 @@ fn retire(near: u64, sleeper: &mut Sleeper) {
 		}
 	}
 	sleeper.inhibitors.retain(|inhibitor| inhibitor.client != near);
+	sleeper.query.take_if(|query| query.caller == near);
 	close(near);
 }
 
@@ -98,13 +106,6 @@ const STATUS_TICKS: u64 = 1_000;
 const MAX_INHIBIT_MS: u64 = 10 * 60 * 1_000;
 // How far below a watchdog's "awake by" the timed wake is set, so the resume runs before the timer ends.
 const RESUME_MARGIN_MS: u64 = 5_000;
-// The ticks the kernel's boot window is written against, as DeviceManager's `BASELINE_BOOT_WINDOW`.
-const BASELINE_BOOT_WINDOW: u64 = 3_000;
-
-fn scale() -> u64 {
-	let window: u64 = BOOT_WINDOW.load(Ordering::Relaxed);
-	if window == 0 { 1 } else { (window / BASELINE_BOOT_WINDOW).max(1) }
-}
 
 // ------------------------------------------------------------------ the transaction's parts
 
@@ -156,7 +157,7 @@ impl StepInfo for Action {
 			Action::ImageWrite => IMAGE_TICKS,
 			Action::Discard => FLUSH_TICKS,
 		};
-		ticks.saturating_mul(scale())
+		ticks.saturating_mul(machine_scale())
 	}
 
 	// The record's name for a forward step.
@@ -224,8 +225,29 @@ struct Transaction {
 	hybrid: bool,
 }
 
+// ONE QUESTION TO THE IMAGE COMPONENT, for a `status` or a hibernation's acceptance: the request it was asked for, answered
+// when the component has. A question starts no transaction, so services are started and stopped as ever while it is out.
+struct Query {
+	caller: u64,
+	request: Vec<u8>,
+	exchange: Exchange,
+}
+
+// THE ACPI SERVICE, on a machine that has ACPI: once one instance has said its platform is active - or the kernel offers
+// the suspend to RAM only its tables can have given it - a sleep needs one that runs, for as long as this boot lasts. A
+// sleep that went ahead without `\_PTS` because the service happened to be between two instances is one the firmware was
+// never told of.
+#[derive(Clone, Copy, Default)]
+struct Acpi {
+	required: bool,
+	ready: bool,
+}
+
+// What the ACPI service's report goes on with where it found the tables and serves them. Where it did not it says why.
+const ACPI_ACTIVE: &[u8] = b"AcpiService: online - instance ";
+
 // One inhibition: its client, until when, and why.
-pub(super) struct Inhibitor {
+struct Inhibitor {
 	client: u64,
 	until: u64,
 	reason: String,
@@ -239,9 +261,9 @@ pub(super) struct Sleeper {
 	process: u64,
 	system: u64,
 	next_correlation: u32,
-	pub(super) inhibitors: Vec<Inhibitor>,
-	// Services whose restart the transaction deferred: nothing is started while the drivers are suspended.
-	pub(super) deferred: Vec<usize>,
+	inhibitors: Vec<Inhibitor>,
+	acpi: Acpi,
+	query: Option<Query>,
 	// THE SCHEDULED WAKE, seconds since the Unix epoch - zero for none - and what the last sleep armed, for `status`.
 	scheduled: u64,
 	last_wake_nodes: Vec<String>,
@@ -271,22 +293,55 @@ fn say(text: &str) {
 }
 
 impl Sleeper {
-	pub(super) fn new(process: u64, system: u64) -> Sleeper {
-		Sleeper { record: empty_record(), txn: None, process, system, next_correlation: 0x5300_0001, inhibitors: Vec::new(), deferred: Vec::new(), scheduled: 0, last_wake_nodes: Vec::new(), last_awake_by_ms: 0 }
+	pub(super) fn new(system: u64) -> Sleeper {
+		Sleeper { record: empty_record(), txn: None, process: 0, system, next_correlation: 0x5300_0001, inhibitors: Vec::new(), acpi: Acpi::default(), query: None, scheduled: 0, last_wake_nodes: Vec::new(), last_awake_by_ms: 0 }
+	}
+
+	// PROCESSSERVICE'S CONNECTION, on which the applications are frozen: this instance's, until it goes.
+	pub(super) fn keep_process(&mut self, connection: u64) {
+		io::close_all(&[core::mem::replace(&mut self.process, connection)]);
+	}
+
+	// Given up for the caller to close.
+	pub(super) fn take_process(&mut self) -> u64 {
+		self.lost(Target::Process);
+		core::mem::take(&mut self.process)
+	}
+
+	// The ACPI service is up, and what it said of the platform.
+	pub(super) fn acpi_reported(&mut self, report: &[u8]) {
+		self.acpi.ready = report.starts_with(ACPI_ACTIVE);
+		self.acpi.required |= self.acpi.ready;
+	}
+
+	pub(super) fn acpi_lost(&mut self) {
+		self.acpi.ready = false;
+	}
+
+	// AN X86_64 MACHINE THAT OFFERS SUSPEND TO RAM HAD ITS `\_S3` REGISTERED BY THE ACPI SERVICE, so one that died between
+	// registering it and saying so is needed all the same.
+	fn needs_acpi(&self) -> bool {
+		self.acpi.required || (cfg!(target_arch = "x86_64") && sleep_states() & (1 << SLEEP_STATE_RAM) != 0)
 	}
 
 	pub(super) fn running(&self) -> bool {
 		self.txn.is_some()
 	}
 
-	// The tick the loop must come back at: a step's bound, or an inhibition's end.
-	pub(super) fn deadline(&self) -> u64 {
-		let Some(txn) = &self.txn else { return 0 };
-		match &txn.current {
+	// The step whose answer is awaited, or nothing.
+	#[cfg(feature = "development")]
+	pub(super) fn step_name(&self) -> &'static str {
+		self.txn.as_ref().and_then(|txn| txn.current.as_ref()).map_or("", |current| current.action.name())
+	}
+
+	// The tick the loop must come back at: a step's bound, an inhibition's end, or the image question's.
+	pub(super) fn wake_at(&self, now: u64) -> u64 {
+		let step = self.txn.as_ref().map_or(0, |txn| match &txn.current {
 			Some(current) => current.deadline,
 			None if txn.inhibited_until != 0 => txn.inhibited_until,
-			None => clock().max(1),
-		}
+			None => now.max(1),
+		});
+		sooner(step, self.query.as_ref().map_or(0, |query| query.exchange.wake_at(now)))
 	}
 
 	// The channels an answer is awaited on that are not a service's control channel.
@@ -309,7 +364,8 @@ impl Sleeper {
 		self.txn.as_ref().and_then(|txn| txn.current.as_ref()).is_some_and(|current| current.waiting.iter().any(|awaited| awaited.target == target))
 	}
 
-	fn correlation(&mut self) -> u32 {
+	// ONE NUMBERING FOR EVERYTHING THIS PROGRAM ASKS ON A CONTROL CHANNEL, so an answer is never taken for another's.
+	pub(super) fn correlation(&mut self) -> u32 {
 		let correlation = self.next_correlation;
 		self.next_correlation = self.next_correlation.wrapping_add(1);
 		correlation
@@ -317,20 +373,25 @@ impl Sleeper {
 
 	// ------------------------------------------------------------------ the requests
 
-	// `suspend` and `hibernate`: answered at acceptance, before any step runs. `image` is the image component's control
-	// channel, 0 where it does not run.
-	fn request(&mut self, state: SleepState, timed_wake_ms: u64, reason: SleepReason, hybrid: bool, image: u64) -> Result<(), Error> {
+	// `suspend` and `hibernate`: answered at acceptance, before any step runs. `image` is what the image component said of
+	// itself, or why it did not.
+	fn request(&mut self, state: SleepState, timed_wake_ms: u64, reason: SleepReason, hybrid: bool, image: &Result<HibernationStatus, String>) -> Result<(), Error> {
 		if self.txn.is_some() {
+			return Err(Error::Again);
+		}
+		// NOT WHILE THE PLATFORM'S SERVICE IS BEING STARTED AGAIN: whoever asked asks once more, and by then it can be told.
+		if self.needs_acpi() && !self.acpi.ready {
+			say("not accepted: this machine's ACPI service is not running, and the platform cannot be prepared without it");
 			return Err(Error::Again);
 		}
 		// HIBERNATION WHERE THE MACHINE IS SET UP FOR IT - a hibernation partition as large as memory, and a TPM that seals
 		// its key or none at all (with the component's warning) - which the image component says; asked here, so a refusal
 		// is the requester's answer.
 		if state == SleepState::Disk {
-			let why = match image_status(image) {
+			let why = match image {
 				Ok(status) if status.set_up => None,
 				Ok(status) => Some(format!("hibernation is not set up on this machine - {}", status.why)),
-				Err(why) => Some(why),
+				Err(why) => Some(why.clone()),
 			};
 			if let Some(why) = why {
 				say(&format!("hibernation refused: {why}"));
@@ -399,7 +460,7 @@ impl Sleeper {
 	// ------------------------------------------------------------------ the steps
 
 	// ADVANCE AS FAR AS THE ANSWERS IN ALLOW. Answers the transaction's end when it has ended.
-	pub(super) fn drive(&mut self, state: &[State; N], channels: &[u64; N]) -> Option<Ended> {
+	pub(super) fn drive(&mut self, set: &Set) -> Option<Ended> {
 		loop {
 			let txn = self.txn.as_mut()?;
 			if txn.current.is_some() {
@@ -418,29 +479,31 @@ impl Sleeper {
 			};
 			// THE SLEEP GATE'S HOOK: the resume stops here, the drivers back and nothing after them - no `alive` answered.
 			#[cfg(feature = "development")]
-			if action == Action::Release && super::SLEEP_HANG.swap(false, Ordering::Relaxed) {
+			if action == Action::Release && doors::SLEEP_HANG.swap(false, Ordering::Relaxed) {
 				say("the resume hangs after the drivers (development hook)");
 				txn.current = Some(Current { action, deadline: u64::MAX, waiting: Vec::new() });
 				return None;
 			}
-			self.start(action, state, channels);
+			self.start(action, set);
 		}
 	}
 
-	fn start(&mut self, action: Action, state: &[State; N], channels: &[u64; N]) {
+	fn start(&mut self, action: Action, set: &Set) {
 		let Some(txn) = self.txn.as_ref() else { return };
 		let (sleep_state, timed_wake_ms, awake_by_ms) = (txn.state, txn.timed_wake_ms, txn.awake_by_ms);
 		// THE DRIVERS AND THE PLATFORM PREPARE FOR WHAT THE MACHINE ENTERS: a hybrid sleep ends in S3 - a TPM saves its
 		// state for the S3 wake - and the snapshot needs no firmware.
 		let platform_state = if txn.hybrid { SleepState::Ram } else { sleep_state };
-		let image = index_of(b"hibernation_service").filter(|&index| state[index] == State::Ready && channels[index] != 0);
+		let image = set.at(b"hibernation_service").map(|(index, _)| index);
+		let manager = set.at(b"device_manager").map(|(index, _)| index);
+		let acpi = set.at(b"acpi_service").map(|(index, _)| index);
 		let (wake_nodes, holding, announced) = (txn.wake_nodes.clone(), txn.holding.clone(), txn.announced.clone());
 		say(&format!("step {} at tick {}", action.name(), clock()));
 		// The targets and each one's request.
 		let mut sends: Vec<(Target, Option<Vec<u8>>)> = Vec::new();
-		let ready = |index: usize| state[index] == State::Ready && channels[index] != 0;
+		let ready = |index: usize| set.ready(index);
 		match action {
-			Action::Check => match index_of(b"device_manager").filter(|&index| ready(index)) {
+			Action::Check => match manager {
 				Some(dm) => sends.push((Target::Service(dm), frame(device_sleep::OP_CHECK, |_| Some(())))),
 				None => {
 					self.fail_now(action, String::from("device_manager"), String::from("DeviceManager is not running, and no binding can be asked"));
@@ -466,7 +529,7 @@ impl Sleeper {
 					txn.holding = storage;
 				}
 			}
-			Action::Drivers => match index_of(b"device_manager").filter(|&index| ready(index)) {
+			Action::Drivers => match manager {
 				Some(dm) => {
 					sends.push((
 						Target::Service(dm),
@@ -483,8 +546,15 @@ impl Sleeper {
 				}
 			},
 			Action::Platform => {
-				// AN ACPI MACHINE'S STEP: where no ACPI service runs there is nothing to prepare.
-				let Some(acpi) = index_of(b"acpi_service").filter(|&index| ready(index)) else { return self.skip(action) };
+				// AN ACPI MACHINE'S STEP. Where the machine has no ACPI there is nothing to prepare; where it has, a sleep it was not
+				// prepared for is not entered, and nothing is waited for in here: a service that went is started again only once
+				// this transaction is over.
+				let Some(acpi) = acpi.filter(|_| self.acpi.ready || !self.needs_acpi()) else {
+					if self.needs_acpi() {
+						return self.fail_now(action, String::from("acpi_service"), String::from("it is not running, and this machine's platform cannot be prepared without it"));
+					}
+					return self.skip(action);
+				};
 				sends.push((
 					Target::Service(acpi),
 					frame(platform_sleep::OP_PREPARE, |w| {
@@ -511,11 +581,11 @@ impl Sleeper {
 				));
 			}
 			Action::Wake => {
-				let Some(acpi) = index_of(b"acpi_service").filter(|&index| ready(index)) else { return self.skip(action) };
+				let Some(acpi) = acpi else { return self.skip(action) };
 				sends.push((Target::Service(acpi), frame(platform_sleep::OP_WAKE, |w| platform_state.write(w))));
 			}
 			// ------------------------------------------------------------------ hibernation's, after the snapshot
-			Action::ImageDrivers | Action::ImageSuspend => match index_of(b"device_manager").filter(|&index| ready(index)) {
+			Action::ImageDrivers | Action::ImageSuspend => match manager {
 				Some(dm) => sends.push((Target::Service(dm), frame(if action == Action::ImageDrivers { device_sleep::OP_RESUME_FOR_IMAGE } else { device_sleep::OP_SUSPEND_IMAGE }, |_| Some(())))),
 				None => {
 					self.fail_now(action, String::from("device_manager"), String::from("DeviceManager is not running"));
@@ -551,7 +621,7 @@ impl Sleeper {
 				));
 			}
 			Action::DriversResume => {
-				let Some(dm) = index_of(b"device_manager").filter(|&index| ready(index)) else { return self.skip(action) };
+				let Some(dm) = manager else { return self.skip(action) };
 				sends.push((Target::Service(dm), frame(device_sleep::OP_RESUME, |w| platform_state.write(w))));
 			}
 			Action::Release => {
@@ -574,7 +644,7 @@ impl Sleeper {
 				bytes[2..6].copy_from_slice(&correlation.to_le_bytes());
 			}
 			let channel = match target {
-				Target::Service(index) => channels[index],
+				Target::Service(index) => set.channel(index),
 				Target::Process => self.process,
 				Target::System => self.system,
 			};
@@ -863,25 +933,13 @@ fn read_list(reader: &mut Reader) -> Option<Vec<String>> {
 	Some(out)
 }
 
-// THE IMAGE COMPONENT'S STATUS, on its control channel - 0 where it does not run.
-fn image_status(image: u64) -> Result<HibernationStatus, String> {
-	if image == 0 {
-		return Err(String::from("the hibernation image component does not run"));
-	}
-	match hibernation_image::Client::with_deadline(ChannelTransport { chan: image }, clock().saturating_add(STATUS_TICKS)).status() {
-		Some(Ok(status)) => Ok(status),
-		Some(Err(error)) => Err(format!("the image component answered {error:?}")),
-		None => Err(String::from("the image component did not answer")),
-	}
-}
-
 // ------------------------------------------------------------------ the served interface
 
 struct Api<'a> {
 	sleeper: &'a mut Sleeper,
 	client: u64,
-	// The image component's control channel, 0 where it does not run.
-	image: u64,
+	// What the image component said of itself, or why it did not - for the two requests that ask it.
+	image: Result<HibernationStatus, String>,
 }
 
 impl system_sleep::Service for Api<'_> {
@@ -889,11 +947,11 @@ impl system_sleep::Service for Api<'_> {
 		if state == SleepState::Disk {
 			return Err(Error::Invalid);
 		}
-		self.sleeper.request(state, timed_wake_ms, reason, false, 0)
+		self.sleeper.request(state, timed_wake_ms, reason, false, &self.image)
 	}
 
 	fn hibernate(&mut self, hybrid: bool, reason: SleepReason) -> Result<(), Error> {
-		self.sleeper.request(SleepState::Disk, 0, reason, hybrid, self.image)
+		self.sleeper.request(SleepState::Disk, 0, reason, hybrid, &self.image)
 	}
 
 	fn inhibit(&mut self, milliseconds: u32, reason: String) -> Result<(), Error> {
@@ -930,9 +988,9 @@ impl system_sleep::Service for Api<'_> {
 		}
 		let now = clock();
 		let inhibitors = self.sleeper.inhibitors.iter().filter(|inhibitor| inhibitor.until > now).take(16).map(|inhibitor| SleepInhibitor { reason: inhibitor.reason.clone(), remaining_ms: (inhibitor.until - now).saturating_mul(1000) / TICKS_PER_SECOND }).collect();
-		let (hibernation_set_up, hibernation_why, last_image) = match image_status(self.image) {
-			Ok(status) => (status.set_up, status.why, status.last_image),
-			Err(why) => (false, why, String::from("none")),
+		let (hibernation_set_up, hibernation_why, last_image) = match &self.image {
+			Ok(status) => (status.set_up, status.why.clone(), status.last_image.clone()),
+			Err(why) => (false, why.clone(), String::from("none")),
 		};
 		Ok(SleepStatus { idle: offered & (1 << SLEEP_STATE_IDLE) != 0, ram: offered & (1 << SLEEP_STATE_RAM) != 0, disk: offered & (1 << SLEEP_STATE_DISK) != 0, wake_sources, inhibitors, watchdog_cap_ms: self.sleeper.last_awake_by_ms, scheduled_wake: self.sleeper.scheduled, hibernation_set_up, hibernation_why, last_image })
 	}
@@ -951,41 +1009,149 @@ impl system_sleep::Service for Api<'_> {
 	}
 }
 
-// ONE REQUEST ON A `system-sleep` CONNECTION; a connection that closed is retired. `image` is the image component's
-// control channel, 0 where it does not run.
-pub(super) fn serve(near: u64, sleeper: &mut Sleeper, buf: &mut [u8], image: u64) {
-	let (len, mut handles) = match try_recv_caps(near, buf) {
-		PolledCaps::Message { len, handles } => (len, handles),
-		PolledCaps::Empty => return,
-		PolledCaps::Closed => {
-			retire(near, sleeper);
-			return;
-		}
-	};
-	// THE SERVER CONVENTIONS every root answers: a `CONNECT` mints a fresh connection - PermissionManager grants each
-	// launch one, minted from the connection it holds - and a heartbeat is answered.
-	let op: u16 = if len >= 2 { u16::from_le_bytes([buf[0], buf[1]]) } else { 0 };
-	if op == CONNECT_OP || op == HEARTBEAT_OP {
-		for &leftover in handles.as_slice() {
-			close(leftover);
-		}
-		if op == HEARTBEAT_OP {
-			let _ = try_send(near, b"PONG", 0);
-		} else {
-			let minted: u64 = mint_with(may_wake(near)).unwrap_or(0);
-			if !try_send(near, &[], minted) && minted != 0 {
-				close(minted);
+impl Supervisor {
+	// ONE REQUEST ON A `system-sleep` CONNECTION; a connection that closed is retired.
+	pub(super) fn serve_sleep(&mut self, near: u64) {
+		let bytes = match take(near) {
+			Taken::Message { bytes, handles } => {
+				io::close_all(&handles);
+				bytes
 			}
+			Taken::Nothing => return,
+			Taken::Gone => {
+				retire(near, &mut self.sleeper);
+				return;
+			}
+		};
+		// THE SERVER CONVENTIONS every root answers: a `CONNECT` mints a fresh connection - PermissionManager grants each
+		// launch one, minted from the connection it holds - and a heartbeat is answered.
+		match bytes.first_chunk().map(|op| u16::from_le_bytes(*op)) {
+			Some(HEARTBEAT_OP) => {
+				let _ = try_send(near, b"PONG", 0);
+			}
+			Some(CONNECT_OP) => {
+				let minted: u64 = mint_with(may_wake(near)).unwrap_or(0);
+				if !try_send(near, &[], minted) {
+					io::close_all(&[minted]);
+				}
+			}
+			// THE TWO THAT NEED THE IMAGE COMPONENT'S WORD are answered when it has given it.
+			Some(system_sleep::OP_STATUS | system_sleep::OP_HIBERNATE) => self.ask_image(near, bytes),
+			_ => self.answer_sleep(near, &bytes, Err(String::from("the image component was not asked"))),
 		}
-		return;
 	}
-	let mut reply = alloc::vec![0u8; 4096];
-	let mut reply_handles = wire::Handles::new();
-	let written = system_sleep::dispatch(&mut Api { sleeper, client: near, image }, &buf[..len], &mut handles, &mut reply, &mut reply_handles);
-	for &leftover in handles.as_slice().iter().chain(reply_handles.as_slice()) {
-		close(leftover);
+
+	fn ask_image(&mut self, caller: u64, request: Vec<u8>) {
+		let unavailable = |why: &str| Err(String::from(why));
+		if self.sleeper.running() {
+			// ITS CHANNEL IS THE TRANSACTION'S while one runs.
+			return self.answer_sleep(caller, &request, unavailable("a sleep's transaction is using the image component"));
+		}
+		if self.sleeper.query.is_some() {
+			return self.refuse_sleep(caller, &request);
+		}
+		let Some((_, channel)) = self.set.at(b"hibernation_service") else {
+			return self.answer_sleep(caller, &request, unavailable("the hibernation image component does not run"));
+		};
+		let (bytes, _) = io::request_of(|script| hibernation_image::Client::new(script).status());
+		let exchange = Exchange::new(channel, bytes, self.sleeper.correlation(), clock().saturating_add(STATUS_TICKS));
+		self.sleeper.query = Some(Query { caller, request, exchange });
 	}
-	if let Some(written) = written {
-		let _ = try_send(near, &reply[..written], 0);
+
+	// ANSWERED WITH WHAT THE COMPONENT SAID, through the interface's own dispatcher: everything else a request asks is looked
+	// up now, and a sleep is accepted on how things stand now.
+	fn answer_sleep(&mut self, caller: u64, request: &[u8], image: Result<HibernationStatus, String>) {
+		let before = self.sleeper.running();
+		// A MACHINE THAT IS GOING DOWN IS NOT PUT TO SLEEP.
+		if self.shutting_down && matches!(request.first_chunk().map(|op| u16::from_le_bytes(*op)), Some(system_sleep::OP_SUSPEND | system_sleep::OP_HIBERNATE)) {
+			return self.refuse_sleep(caller, request);
+		}
+		let mut reply = alloc::vec![0u8; 4096];
+		let written = system_sleep::dispatch(&mut Api { sleeper: &mut self.sleeper, client: caller, image }, request, &mut wire::Handles::new(), &mut reply, &mut wire::Handles::new());
+		if let Some(written) = written {
+			let _ = try_send(caller, &reply[..written], 0);
+		}
+		// THE TRANSACTION ASKS THE COMPONENT ITSELF, on the same channel: a question still out is given up on and its asker told.
+		if !before
+			&& self.sleeper.running()
+			&& let Some(query) = self.sleeper.query.take()
+		{
+			self.answer_sleep(query.caller, &query.request, Err(String::from("a sleep's transaction is using the image component")));
+		}
+	}
+
+	// `Again`, to a request that asks for one thing at a time.
+	fn refuse_sleep(&mut self, caller: u64, request: &[u8]) {
+		let mut reply = [0u8; 64];
+		if let Some(written) = system_sleep::dispatch(&mut Busy, request, &mut wire::Handles::new(), &mut reply, &mut wire::Handles::new()) {
+			let _ = try_send(caller, &reply[..written], 0);
+		}
+	}
+
+	// The image component's answer on its control channel, if it is one to the question out. Whether it was.
+	pub(super) fn image_answered(&mut self, channel: u64, bytes: &[u8]) -> bool {
+		let Some(query) = self.sleeper.query.take_if(|query| query.exchange.channel() == channel && query.exchange.is_answered_by(bytes)) else { return false };
+		let image = match query.exchange.read(bytes, |script| hibernation_image::Client::new(script).status()) {
+			Some(Ok(status)) => Ok(status),
+			Some(Err(error)) => Err(format!("the image component answered {error:?}")),
+			None => Err(String::from("the image component's answer does not read")),
+		};
+		self.answer_sleep(query.caller, &query.request, image);
+		true
+	}
+
+	// The service on `channel` has gone, and with it an answer it owed.
+	pub(super) fn image_lost(&mut self, channel: u64) {
+		if let Some(query) = self.sleeper.query.take_if(|query| query.exchange.channel() == channel) {
+			self.answer_sleep(query.caller, &query.request, Err(String::from("the image component ended before it answered")));
+		}
+	}
+
+	pub(super) fn drive_sleep(&mut self, now: u64) -> bool {
+		if self.sleeper.query.as_mut().is_some_and(|query| !query.exchange.drive(now))
+			&& let Some(query) = self.sleeper.query.take()
+		{
+			self.answer_sleep(query.caller, &query.request, Err(String::from("the image component did not answer")));
+		}
+		self.sleeper.expire();
+		let Some(ended) = self.sleeper.drive(&self.set) else { return false };
+		// THE ORDERLY SEQUENCE THAT ENDED IT runs now, before anything that was held back meanwhile is looked at.
+		if let Some(door) = ended.door {
+			self.power_due = Some((door.action, false));
+		}
+		true
+	}
+}
+
+// Every request refused as one that may be made again.
+struct Busy;
+
+impl system_sleep::Service for Busy {
+	fn suspend(&mut self, _: SleepState, _: u64, _: SleepReason) -> Result<(), Error> {
+		Err(Error::Again)
+	}
+
+	fn hibernate(&mut self, _: bool, _: SleepReason) -> Result<(), Error> {
+		Err(Error::Again)
+	}
+
+	fn inhibit(&mut self, _: u32, _: String) -> Result<(), Error> {
+		Err(Error::Again)
+	}
+
+	fn release(&mut self) -> Result<(), Error> {
+		Err(Error::Again)
+	}
+
+	fn last_sleep(&mut self) -> Result<SleepRecord, Error> {
+		Err(Error::Again)
+	}
+
+	fn status(&mut self) -> Result<SleepStatus, Error> {
+		Err(Error::Again)
+	}
+
+	fn schedule_wake(&mut self, _: u64) -> Result<(), Error> {
+		Err(Error::Again)
 	}
 }

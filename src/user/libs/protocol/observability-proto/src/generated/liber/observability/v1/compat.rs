@@ -559,9 +559,33 @@ fn graph_wire_is_stable() {
 }
 #[test]
 fn supervisor_stat_wire_is_stable() {
-	let sample = SupervisorStat { name: String::from("x"), state: String::from("x"), desired: String::from("x"), epoch: 7, last_reason: String::from("x"), restarts: 7, watchdog_trips: 7, last_failure: String::from("x") };
+	let sample = SupervisorStat { name: String::from("x"), state: String::from("x"), desired: String::from("x"), epoch: 7, last_reason: String::from("x"), restarts: 7, watchdog_trips: 7, last_failure: String::from("x"), policy: String::from("x"), spent: 7, due_ms: Some(7) };
 	let bytes = sample.encode_vec().expect("encode");
-	let golden: &[u8] = &[1, 0, 120, 1, 0, 120, 1, 0, 120, 7, 0, 0, 0, 0, 0, 0, 0, 1, 0, 120, 7, 0, 0, 0, 7, 0, 0, 0, 1, 0, 120];
+	let golden: &[u8] = &[1, 0, 120, 1, 0, 120, 1, 0, 120, 7, 0, 0, 0, 0, 0, 0, 0, 1, 0, 120, 7, 0, 0, 0, 7, 0, 0, 0, 1, 0, 120, 1, 0, 120, 7, 0, 0, 0, 1, 7, 0, 0, 0, 0, 0, 0, 0];
 	assert_eq!(bytes, golden);
 	assert_eq!(SupervisorStat::decode(&bytes).unwrap(), sample);
+}
+#[test]
+fn restart_parameter_wire_is_stable() {
+	let sample = RestartParameter { name: String::from("x"), value: String::from("x") };
+	let bytes = sample.encode_vec().expect("encode");
+	let golden: &[u8] = &[1, 0, 120, 1, 0, 120];
+	assert_eq!(bytes, golden);
+	assert_eq!(RestartParameter::decode(&bytes).unwrap(), sample);
+}
+#[test]
+fn restart_outcome_wire_is_stable() {
+	let sample = RestartOutcome::Refused;
+	let bytes = sample.encode_vec().expect("encode");
+	let golden: &[u8] = &[0];
+	assert_eq!(bytes, golden);
+	assert_eq!(RestartOutcome::decode(&bytes).unwrap(), sample);
+}
+#[test]
+fn restart_change_wire_is_stable() {
+	let sample = RestartChange { target: String::from("x"), outcome: RestartOutcome::Refused, why: String::from("x") };
+	let bytes = sample.encode_vec().expect("encode");
+	let golden: &[u8] = &[1, 0, 120, 0, 1, 0, 120];
+	assert_eq!(bytes, golden);
+	assert_eq!(RestartChange::decode(&bytes).unwrap(), sample);
 }

@@ -1875,7 +1875,7 @@ fn drain_names(consumer: u64) -> Vec<u64> {
 pub extern "C" fn __user_main(bootstrap: u64) -> ! {
 	let mut roles: [u64; BOOTSTRAP_ROLES.len()] = [0; BOOTSTRAP_ROLES.len()];
 	if let Err(error) = receive_roles(bootstrap, &BOOTSTRAP_ROLES, &mut roles) {
-		fail_bootstrap(bootstrap, error.tag(), error.reason());
+		refuse_role(bootstrap, error);
 	}
 	let [journal_root, time_root, display_root, input_root, catalogue, factory_root, audit_root, test_root] = roles;
 	// THE TEST CONTROLS EXIST IN A DEVELOPMENT IMAGE ALONE. A shipping build closes the root it was handed, so

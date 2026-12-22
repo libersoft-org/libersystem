@@ -281,11 +281,11 @@ pub extern "C" fn __user_main(bootstrap: u64) -> ! {
 			// log line is the text before the NUL, unchanged - and a reader that does not look past
 			// it behaves exactly as it did.
 			if block_formats.try_reserve_exact(probe_count).is_err() {
-				rt::fail_bootstrap(bootstrap, b"classification table", b"allocation failed");
+				rt::fail_bootstrap(bootstrap, rt::FailureClass::Transient, b"classification table", b"allocation failed");
 			}
 			for probe in probes[..probe_count].iter() {
 				// The one being served is known without asking: it is the volume just mounted.
-				block_formats.push(if *probe == serving && serving != 0 { FORMAT_LIBERFS } else { classify_block(*probe) });
+				block_formats.push(if *probe == serving && serving != 0 { FORMAT_SERVED } else { classify_block(*probe) });
 			}
 			for probe in probes[..probe_count].iter() {
 				if *probe != 0 && *probe != serving {
@@ -385,7 +385,7 @@ pub extern "C" fn __user_main(bootstrap: u64) -> ! {
 			let expected = if len == 11 { u32::from_le_bytes(buf[7..11].try_into().unwrap()) as usize } else { 0 };
 			let probes = receive_probes(bootstrap, expected, &mut buf);
 			if block_formats.try_reserve_exact(expected).is_err() {
-				rt::fail_bootstrap(bootstrap, b"classification table", b"allocation failed");
+				rt::fail_bootstrap(bootstrap, rt::FailureClass::Transient, b"classification table", b"allocation failed");
 			}
 			for probe in probes {
 				block_formats.push(classify_block(probe));
@@ -452,19 +452,19 @@ pub extern "C" fn __user_main(bootstrap: u64) -> ! {
 	// of the seven it is, and lets that suite assert the SET that came up.
 	let report = match storage_bootstrap_report(vol.name(), routed, &block_formats) {
 		Ok(report) => report,
-		Err(reason) => rt::fail_bootstrap(bootstrap, b"classification report", reason),
+		Err((class, reason)) => rt::fail_bootstrap(bootstrap, class, b"classification report", reason),
 	};
 	send_blocking(bootstrap, &report, 0);
 	serve_volume(&mut vol, service, admin, usb, bootstrap, area, hibernation);
 }
 
 // Build the entire report or fail; an announced classification tail is never optional.
-fn storage_bootstrap_report(name: &[u8], routed: bool, formats: &[u8]) -> Result<Vec<u8>, &'static [u8]> {
+fn storage_bootstrap_report(name: &[u8], routed: bool, formats: &[u8]) -> Result<Vec<u8>, (rt::FailureClass, &'static [u8])> {
 	let prefix = b"StorageService: online (vol://";
 	let text = prefix.len().checked_add(name.len()).and_then(|size| size.checked_add(1 + if routed { 7 } else { 0 }));
-	let size = text.and_then(|size| size.checked_add(usize::from(!formats.is_empty()))).and_then(|size| size.checked_add(formats.len())).filter(|size| *size <= rt::MAX_MESSAGE_BYTES).ok_or(&b"report exceeds IPC capacity"[..])?;
+	let size = text.and_then(|size| size.checked_add(usize::from(!formats.is_empty()))).and_then(|size| size.checked_add(formats.len())).filter(|size| *size <= rt::MAX_MESSAGE_BYTES).ok_or((rt::FailureClass::Permanent, &b"report exceeds IPC capacity"[..]))?;
 	let mut report = Vec::new();
-	report.try_reserve_exact(size).map_err(|_| &b"allocation failed"[..])?;
+	report.try_reserve_exact(size).map_err(|_| (rt::FailureClass::Transient, &b"allocation failed"[..]))?;
 	report.extend_from_slice(prefix);
 	report.extend_from_slice(name);
 	report.push(b')');
@@ -1701,7 +1701,7 @@ fn serve_volume(vol: &mut Volume, root: u64, mut admin: u64, mut usb: Option<Pro
 	}
 	// AN IMAGE ON THE SYSTEM DISK HOLDS EVERY WRITE FROM THE START, until the image component's verdict: a restore
 	// replaces memory with a machine whose volume must be exactly as it left it, and a refusal lets them go.
-	let mut image_hold: bool = area.as_ref().is_some_and(|area| area.image_at_mount);
+	let mut image_hold: bool = area.as_ref().is_some_and(|area| area.image_at_mount.get());
 	if image_hold {
 		print(b"StorageService: a hibernation image is on the system disk - every write to vol://system is held until its verdict\n");
 		held = true;
@@ -2830,7 +2830,34 @@ impl Volume {
 	fn exists(&mut self, name: &[u8]) -> bool {
 		self.fs.stat_entry(name).is_ok()
 	}
+
+	// A FILE THAT OPENS AND CANNOT BE MAPPED, for as long as a gate keeps one named `<file>.unmapped` beside it: the buffer
+	// goes out without the right to map it, and its reader meets a mapping that fails. In a development build alone - a
+	// mapping fails for want of memory, which no gate can bring about for this one read and take back when it has seen
+	// what it came to see.
+	#[cfg(feature = "development")]
+	fn held_unmapped(&mut self, name: &[u8], handle: u64) -> Result<u64, Error> {
+		if !self.exists(&[name, b".unmapped"].concat()) {
+			return Ok(handle);
+		}
+		let bare: i64 = duplicate(handle, RIGHT_READ | RIGHT_TRANSFER);
+		close(handle);
+		if bare > 0 { Ok(bare as u64) } else { Err(Error::Again) }
+	}
+
+	// A WRITE WHOSE COMMIT NOBODY CAN BE SURE OF, while a gate keeps a file named `<file>.uncommitted` beside it: the device
+	// refuses the superblock write that ends it, as one that is failing would, and the filesystem does what it does then.
+	#[cfg(feature = "development")]
+	fn lose_the_commit(&mut self, name: &[u8]) {
+		if self.exists(&[name, b".uncommitted"].concat()) {
+			SUPERBLOCK_LOST.store(true, core::sync::atomic::Ordering::Relaxed);
+		}
+	}
 }
+
+// Whether the next superblock write of a volume on a disk fails - see `Volume::lose_the_commit`.
+#[cfg(feature = "development")]
+static SUPERBLOCK_LOST: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 impl volume::Service for Volume {
 	// Resolve a vol:// path and hand back the file's bytes as a read-only shared
@@ -2846,6 +2873,8 @@ impl volume::Service for Volume {
 		}
 		let file: Vec<u8> = self.fs.read_file(target.path.as_bytes())?;
 		let handle: u64 = unsafe { make_file_buffer(&file) }.ok_or(Error::Again)?;
+		#[cfg(feature = "development")]
+		let handle: u64 = self.held_unmapped(target.path.as_bytes(), handle)?;
 		Ok(OpenResult { file: handle, size: file.len() as u64 })
 	}
 
@@ -2898,6 +2927,8 @@ impl volume::Service for Volume {
 		// Asked BEFORE the write, because afterwards every path exists and the answer would always
 		// be `modified` - a watcher waiting for a file to appear would never hear that it had.
 		let existed: bool = self.exists(name);
+		#[cfg(feature = "development")]
+		self.lose_the_commit(name);
 		self.fs.write_file(name, buffer.as_slice())?;
 		self.note(if existed { FileEventKind::Modified } else { FileEventKind::Created }, &path, data.len);
 		Ok(())
@@ -4219,6 +4250,11 @@ impl BlockDevice for ChannelBlockDevice {
 		if index >= self.limit {
 			return false;
 		}
+		// Its first two blocks are its superblock's two slots.
+		#[cfg(feature = "development")]
+		if index < 2 && SUPERBLOCK_LOST.swap(false, core::sync::atomic::Ordering::Relaxed) {
+			return false;
+		}
 		let lba: u64 = self.base + index * SECTORS_PER_BLOCK;
 		unsafe { block_write(self.chan, lba, SECTORS_PER_BLOCK as u32, buf.as_ptr()) }
 	}
@@ -4394,6 +4430,9 @@ const FORMAT_LIBERFS: u8 = 1;
 const FORMAT_ISO9660: u8 = 2;
 const FORMAT_UDF: u8 = 3;
 const FORMAT_FAT: u8 = 4;
+// The one disk this instance serves the system volume from. The same format as `FORMAT_LIBERFS`, and a
+// different fact: a decoy or another system's disk is only a LiberFS volume.
+const FORMAT_SERVED: u8 = 5;
 
 fn classify_block(chan: u64) -> u8 {
 	if chan == 0 {
@@ -4421,10 +4460,10 @@ fn receive_probes(bootstrap: u64, expected: usize, buf: &mut [u8]) -> Vec<u64> {
 	let allocated = expected <= rt::MAX_MESSAGE_BYTES && probes.try_reserve_exact(expected).is_ok();
 	for _ in 0..expected {
 		let Received::Message { len, handle } = recv_blocking(bootstrap, buf) else {
-			rt::fail_bootstrap(bootstrap, b"classification probes", b"channel closed before announced count");
+			rt::fail_bootstrap(bootstrap, rt::FailureClass::Transient, b"classification probes", b"channel closed before announced count");
 		};
 		if len != 5 || &buf[..5] != b"PROBE" {
-			rt::fail_bootstrap(bootstrap, b"classification probes", b"invalid probe message");
+			rt::fail_bootstrap(bootstrap, rt::FailureClass::Permanent, b"classification probes", b"invalid probe message");
 		}
 		if allocated {
 			probes.push(handle);
@@ -4434,8 +4473,11 @@ fn receive_probes(bootstrap: u64, expected: usize, buf: &mut [u8]) -> Vec<u64> {
 			close(handle);
 		}
 	}
+	if expected > rt::MAX_MESSAGE_BYTES {
+		rt::fail_bootstrap(bootstrap, rt::FailureClass::Permanent, b"classification probes", b"count refused");
+	}
 	if !allocated {
-		rt::fail_bootstrap(bootstrap, b"classification probes", b"count or allocation refused");
+		rt::fail_bootstrap(bootstrap, rt::FailureClass::Transient, b"classification probes", b"allocation refused");
 	}
 	probes
 }
@@ -4667,14 +4709,34 @@ fn disk_pool_blocks(block_client: u64) -> u64 {
 // ------------------------------------------------------------------ the hibernation area
 
 // THE HIBERNATION AREA - the GPT partition of the LiberSystem hibernation type on the system disk: where it is, how large,
-// and whether an image header was on it at mount. No filesystem is on it; the image component reads and writes it in whole
-// sectors, a megabyte and a sector at most per call.
+// and whether an image header was on it at mount - until a verdict has refused that image, after which it was never there. No
+// filesystem is on it; the image component reads and writes it in whole sectors, a megabyte and a sector at most per call.
 struct Area {
 	chan: u64,
 	first: u64,
 	sectors: u64,
 	max_sectors: u32,
-	image_at_mount: bool,
+	image_at_mount: core::cell::Cell<bool>,
+}
+
+impl Area {
+	// STRIKE OUT THE IMAGE THE VOLUME WAS MOUNTED WITH, where its header still is one. What that image would put back is a
+	// machine whose volume is as it left it, and the writes about to be let go end that - so a header left for a later
+	// component, or for the next boot, to find would restore memory over a volume that has moved on.
+	fn strike_out(&self) -> bool {
+		let mut header = [0u8; SECTOR_SIZE];
+		if !unsafe { block_read(self.chan, self.first, 1, header.as_mut_ptr()) } {
+			return false;
+		}
+		if partition::holds_hibernation_image(&header) {
+			let blank = [0u8; SECTOR_SIZE];
+			if !unsafe { block_write(self.chan, self.first, 1, blank.as_ptr()) } || !block_flush(self.chan) {
+				return false;
+			}
+		}
+		self.image_at_mount.set(false);
+		true
+	}
 }
 
 const AREA_BATCH: usize = 1024 * 1024 + 4096;
@@ -4688,7 +4750,7 @@ fn find_area(chan: u64) -> Option<Area> {
 	let image_at_mount = unsafe { block_read(chan, first, 1, header.as_mut_ptr()) } && partition::holds_hibernation_image(&header);
 	let max_sectors = block_request_sectors(chan).max(1);
 	print(if image_at_mount { b"StorageService: the system disk has a hibernation partition, holding an image\n".as_slice() } else { b"StorageService: the system disk has a hibernation partition\n".as_slice() });
-	Some(Area { chan, first, sectors: last - first + 1, max_sectors, image_at_mount })
+	Some(Area { chan, first, sectors: last - first + 1, max_sectors, image_at_mount: core::cell::Cell::new(image_at_mount) })
 }
 
 struct AreaView<'a> {
@@ -4716,7 +4778,7 @@ impl AreaView<'_> {
 impl hibernation_area::Service for AreaView<'_> {
 	fn describe(&mut self) -> Result<HibernationAreaInfo, Error> {
 		Ok(match self.area {
-			Some(area) => HibernationAreaInfo { present: true, bytes: area.sectors * SECTOR_SIZE as u64, image_at_mount: area.image_at_mount },
+			Some(area) => HibernationAreaInfo { present: true, bytes: area.sectors * SECTOR_SIZE as u64, image_at_mount: area.image_at_mount.get() },
 			None => HibernationAreaInfo { present: false, bytes: 0, image_at_mount: false },
 		})
 	}
@@ -4770,6 +4832,11 @@ impl hibernation_area::Service for AreaView<'_> {
 			return Ok(());
 		}
 		if *self.image_hold {
+			// AND THE IMAGE GOES FIRST: with its header still on the disk nothing is let go, and whoever asked is told so.
+			if self.area.is_some_and(|area| !area.strike_out()) {
+				print(b"StorageService: the refused image could not be struck out - the held writes stay held\n");
+				return Err(Error::Io);
+			}
 			print(b"StorageService: no image is restored - the held writes go to vol://system\n");
 			*self.image_hold = false;
 			self.released = true;

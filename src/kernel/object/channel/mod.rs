@@ -16,7 +16,7 @@ use alloc::collections::VecDeque;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::any::Any;
-use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering, fence};
 
 use super::domain::Domain;
 use super::handle::Capability;
@@ -79,11 +79,27 @@ pub struct Message {
 	// `Channel::return_to_head` (the message is back on the queue, occupying the slot it never gave
 	// up). Every `recv_identified` must reach exactly one of the two; the drop below says so.
 	slot_reserved: bool,
+	// WHEN IT WAS QUEUED, on the monotonic clock `SYS_CLOCK_GET` answers from.
+	//
+	// A receiver that judges an answer against a deadline has only its own clock at the moment it
+	// READS, and a receiver with other work to do reads late: the answer then looks late although it
+	// was not. Only the enqueue knows when the message came, so the enqueue writes it - `send_inner`,
+	// under the receiver's inbox lock, which is what makes the stamps along one queue nondecreasing.
+	//
+	// PRIVATE, and no constructor takes one: a time the sender could name is a deadline the sender
+	// could move. It travels with the message through `return_to_head`, because a copy that failed did
+	// not make the message arrive again.
+	arrived: u64,
 }
 
 impl Message {
 	pub fn new(bytes: Vec<u8>, caps: Vec<Capability>) -> Self {
-		Self { id: NEXT_MESSAGE_ID.fetch_add(1, Ordering::Relaxed), bytes, caps, queue_charge: None, slot_reserved: false }
+		Self { id: NEXT_MESSAGE_ID.fetch_add(1, Ordering::Relaxed), bytes, caps, queue_charge: None, slot_reserved: false, arrived: 0 }
+	}
+
+	// The tick this message was queued at. Zero on a message that was never sent.
+	pub fn arrived(&self) -> u64 {
+		self.arrived
 	}
 
 	// Charge this message's byte length to `domain`'s in-transit IPC quota, to be
@@ -308,6 +324,9 @@ impl Channel {
 				}
 			}
 			super::trace::channel_event(super::trace::ENQUEUE, peer.trace_id, msg.id, 0, peer.limit as u32, super::trace::OK);
+			// Stamped with nothing left that could refuse it, so a stamp exists exactly for a message
+			// that is queued - see `Message::arrived`.
+			msg.arrived = crate::arch::apic::ticks();
 			inbox.push_back(msg);
 		}
 		// The peer endpoint is now readable: wake any thread blocked waiting on it - a MESSAGE, which
@@ -488,7 +507,16 @@ impl Channel {
 			// As above: the charge travels with the message and is released when delivery commits.
 			return Ok(msg);
 		}
-		if self.is_peer_closed() { Err(RecvRefusal::Gone(ChannelError::PeerClosed)) } else { Err(RecvRefusal::Gone(ChannelError::Empty)) }
+		at_race_point(self, RacePoint::TakeFoundNothing);
+		if !self.is_peer_closed() {
+			return Err(RecvRefusal::Gone(ChannelError::Empty));
+		}
+		// Another receiver took the head this caller looked at. What is queued now is a message it has
+		// not looked at, which is what `Superseded` means - see `confirmed_head_after_close`.
+		match self.confirmed_head_after_close() {
+			Some(_) => Err(RecvRefusal::Superseded),
+			None => Err(RecvRefusal::Gone(ChannelError::PeerClosed)),
+		}
 	}
 
 	// The byte length of the next pending message without dequeuing it, so a
@@ -510,11 +538,40 @@ impl Channel {
 
 	// The same, plus the identity that lets a caller act on the message it just looked at.
 	pub fn peek_identified(&self) -> Result<(u64, usize, usize), ChannelError> {
-		if let Some(msg) = self.inbox.lock().front() {
-			super::trace::channel_event(super::trace::PEEK, self.trace_id, msg.id, super::trace::actor(), self.limit as u32, super::trace::OK);
-			return Ok((msg.id, msg.bytes.len(), msg.caps.len()));
+		if let Some(shape) = self.head_shape() {
+			return Ok(shape);
 		}
-		if self.is_peer_closed() { Err(ChannelError::PeerClosed) } else { Err(ChannelError::Empty) }
+		at_race_point(self, RacePoint::PeekFoundNothing);
+		if !self.is_peer_closed() {
+			return Err(ChannelError::Empty);
+		}
+		self.confirmed_head_after_close().ok_or(ChannelError::PeerClosed)
+	}
+
+	// The identity and shape of whatever is at the head now.
+	fn head_shape(&self) -> Option<(u64, usize, usize)> {
+		let inbox = self.inbox.lock();
+		let msg = inbox.front()?;
+		super::trace::channel_event(super::trace::PEEK, self.trace_id, msg.id, super::trace::actor(), self.limit as u32, super::trace::OK);
+		Some((msg.id, msg.bytes.len(), msg.caps.len()))
+	}
+
+	// The head once more, for a caller that found the inbox empty and THEN found the peer gone.
+	//
+	// AN EMPTY INBOX AND A CLOSED PEER, SEEN IN THAT ORDER, ARE NOT A DRAINED CHANNEL. The two are
+	// looked at one after the other with the lock released in between, and a peer that sends its last
+	// message and goes does both in that gap: the message was queued and the receiver was told
+	// `PeerClosed`, after which nobody reads the channel again. A driver's `STOPPED`, or the reason it
+	// refused its bind, is exactly such a last message.
+	//
+	// Looking again is enough and needs no loop. A peer that is gone cannot send, so nothing can be
+	// queued after this look, and what it finds is the end of the channel either way.
+	fn confirmed_head_after_close(&self) -> Option<(u64, usize, usize)> {
+		// The peer's count going to zero is read with no ordering of its own, and this look has to see
+		// everything the peer did before it went. Pairs with the release its last reference was dropped
+		// with.
+		fence(Ordering::Acquire);
+		self.head_shape()
 	}
 }
 
@@ -589,3 +646,60 @@ fn enqueue_allocation_refused() -> bool {
 fn enqueue_allocation_refused() -> bool {
 	false
 }
+
+// WHAT ANOTHER THREAD CAN DO IN THE GAPS OF A RECEIVE, DONE THERE ON PURPOSE.
+//
+// A receive looks at the inbox, lets go of the lock and looks at the peer, and the defect
+// `confirmed_head_after_close` closes lives in between. Two threads meet there once in a long while
+// and a test cannot wait for it, so a test arms what the other thread would do and the receive runs
+// it at the named point, with the inbox unlocked - the same operations on the same endpoint, in the
+// one order that matters. The production build compiles the calls away.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum RacePoint {
+	// `peek_identified` found the inbox empty and has not looked at the peer yet.
+	PeekFoundNothing,
+	// `recv_identified` found the inbox empty - the head its caller inspected is gone - and has not
+	// looked at the peer yet.
+	TakeFoundNothing,
+	// A receive inspected the head and reserved for it, and has not taken it yet.
+	BeforeTake,
+}
+
+#[cfg(test)]
+struct ArmedRace {
+	channel: u64,
+	point: RacePoint,
+	run: alloc::boxed::Box<dyn FnOnce() + Send>,
+}
+
+#[cfg(test)]
+static ARMED_RACES: SpinLock<Vec<ArmedRace>> = SpinLock::new(Vec::new());
+// How many are armed, so a receive that no test is interested in costs one load and not a lock shared by every core.
+#[cfg(test)]
+static ARMED_RACE_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+// Run `run` once, the next time a receive on `channel` reaches `point`.
+#[cfg(test)]
+pub fn arm_race(channel: &Channel, point: RacePoint, run: impl FnOnce() + Send + 'static) {
+	// ALLOC-OK: a test's own call, in a function no other build contains.
+	ARMED_RACES.lock().push(ArmedRace { channel: channel.header.koid(), point, run: alloc::boxed::Box::new(run) });
+	ARMED_RACE_COUNT.fetch_add(1, Ordering::SeqCst);
+}
+
+#[cfg(test)]
+pub fn at_race_point(channel: &Channel, point: RacePoint) {
+	if ARMED_RACE_COUNT.load(Ordering::SeqCst) == 0 {
+		return;
+	}
+	let armed = {
+		let mut races = ARMED_RACES.lock();
+		races.iter().position(|race| race.channel == channel.header.koid() && race.point == point).map(|at| races.remove(at))
+	};
+	if let Some(race) = armed {
+		ARMED_RACE_COUNT.fetch_sub(1, Ordering::SeqCst);
+		(race.run)();
+	}
+}
+
+#[cfg(not(test))]
+pub fn at_race_point(_channel: &Channel, _point: RacePoint) {}

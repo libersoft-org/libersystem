@@ -16,6 +16,11 @@
 # tree node is the row - `tcg,tpm-tis-mmio`, its one resource the 4 KiB page at the node's translated base - and the
 # same host checks.
 #
+# AND A STORED DISABLE, on every target, in two boots of its own on ONE system disk: the first disables the TPM by its
+# identity and powers off; the second boots cold, and from its first line to the enable nothing binds the device or
+# serves a TPM - the row is listed disabled and the `tpm` command is refused - after which the driver comes online and
+# answers.
+#
 # WHAT IT DOES NOT CLAIM: a TPM on real hardware.
 
 set -euo pipefail
@@ -69,11 +74,12 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# One run of the scenario behind `frontend`, then what the host checks of its log.
-run() {
-	local frontend="$1" interface="$2"
-	local state="$work/$frontend"
+# `swtpm` over the state directory `state`, and the scenario behind `frontend`; the serial log is kept in `state`.
+# `scenario` is a document of `harness/scenarios` with this target's row and interface to be written in.
+drive() {
+	local frontend="$1" interface="$2" state="$3" scenario="$4"
 	mkdir -p "$state"
+	rm -f "$state/swtpm.sock"
 	swtpm socket --tpm2 --tpmstate "dir=$state" --ctrl "type=unixio,path=$state/swtpm.sock" --log "file=$state/swtpm.log" &
 	tpm_pid="$!"
 	for _ in $(seq 1 100); do
@@ -81,7 +87,7 @@ run() {
 		sleep 0.05
 	done
 	[[ -S "$state/swtpm.sock" ]] || fail "swtpm did not open its control socket"
-	python3 - "$root/harness/scenarios/tpm-tool.toml" "$state/tpm-tool.toml" "$interface" "$row_head" "$row_tail" "$identity" <<'FILL'
+	python3 - "$root/harness/scenarios/$scenario.toml" "$state/$scenario.toml" "$interface" "$row_head" "$row_tail" "$identity" <<'FILL'
 import sys
 source, copy, interface, head, tail, identity = sys.argv[1:]
 text = open(source, encoding='utf-8').read()
@@ -89,12 +95,19 @@ for name, value in (('@IFACE@', interface), ('@ROW_HEAD@', head), ('@ROW_TAIL@',
     text = text.replace(name, value)
 open(copy, 'w', encoding='utf-8').write(text)
 FILL
-	TPM_SOCKET="$state/swtpm.sock" TPM_FRONTEND="$frontend" "$repo/lab.sh" scenario-cold "$arch" "$state/tpm-tool.toml" || fail "the $frontend scenario failed (serial log: $log; swtpm log: $state/swtpm.log)"
-	[[ -f "$log" ]] || fail "the $frontend scenario left no serial log at $log"
+	TPM_SOCKET="$state/swtpm.sock" TPM_FRONTEND="$frontend" "$repo/lab.sh" scenario-cold "$arch" "$state/$scenario.toml" || fail "the $frontend scenario $scenario failed (serial log: $log; swtpm log: $state/swtpm.log)"
+	[[ -f "$log" ]] || fail "the $frontend scenario $scenario left no serial log at $log"
 	cp "$log" "$state/serial.log"
 	kill "$tpm_pid" 2>/dev/null || true
 	wait "$tpm_pid" 2>/dev/null || true
 	tpm_pid=""
+}
+
+# One run of the tool's scenario behind `frontend`, then what the host checks of its log.
+run() {
+	local frontend="$1" interface="$2"
+	local state="$work/$frontend"
+	drive "$frontend" "$interface" "$state" tpm-tool
 	python3 - "$state/serial.log" "$state" "$frontend" <<'EOF' || fail "the $frontend run's TPM answers do not hold on the host"
 import hashlib
 import re
@@ -161,11 +174,60 @@ EOF
 	[[ "$(grep -ac "driver.tpm: online - $interface interface" "$state/serial.log")" -ge 2 ]] || fail "the $frontend run's driver did not come online again after its enable"
 }
 
+# THE STORED DISABLE, over a power-off: two boots of one system disk and one TPM.
+stored_disable() {
+	local frontend="$1" interface="$2"
+	local state="$work/stored-disable"
+	mkdir -p "$state"
+	export RUN_DISK="$state/system.img"
+	drive "$frontend" "$interface" "$state" tpm-policy-store
+	cp "$state/serial.log" "$state/first.log"
+	[[ -f "$RUN_DISK" ]] || fail "the first boot did not run from the disk it was given"
+	drive "$frontend" "$interface" "$state" tpm-policy-cold
+	unset RUN_DISK
+	python3 - "$state/first.log" "$state/serial.log" "$identity" <<'EOF' || fail "the stored disable did not hold over the cold boot"
+import re
+import sys
+
+first, cold, identity = sys.argv[1:]
+
+
+def lines(path):
+    text = open(path, 'rb').read().decode('utf-8', 'replace')
+    return [re.sub(r'\x1b\[[0-9;?]*[A-Za-z]', '', line).strip() for line in text.splitlines()]
+
+
+def need(condition, what):
+    if not condition:
+        print(f'qemu-tpm-tool: stored disable: {what}', file=sys.stderr)
+        sys.exit(1)
+
+
+served = [line for line in lines(first) if 'driver.tpm: online' in line]
+need(served, 'the first boot never had a TPM to disable')
+log = lines(cold)
+enable = next((at for at, line in enumerate(log) if f'lsdev --enable {identity}' in line), None)
+need(enable is not None, 'the cold boot was never asked to enable the device')
+before, after = log[:enable], log[enable:]
+early = [line for line in before if 'driver.tpm:' in line or 'TpmService: a TPM is served' in line]
+need(not early, f'the cold boot bound the disabled device before the enable: {early[:1]}')
+decided = [line for line in before if 'stays unbound - an operator disabled it and that is stored' in line]
+need(len(decided) == 1, f'the cold boot said the stored decision {len(decided)} time(s), not once')
+rows = [line for line in before if line.startswith('{index=') and 'state=disabled' in line]
+need(len(rows) == 1 and 'artifact=tpm' in rows[0] and 'attempts=0' in rows[0] and 'providers=0' in rows[0], f'the listing before the enable is not one disabled TPM with no attempt and no provider: {rows}')
+need(any('driver.tpm: online' in line for line in after), 'the driver did not come online after the enable')
+need(any(re.fullmatch(r'tpm: random [0-9a-f]{16}', line) for line in after), 'the TPM drew no bytes after the enable')
+print('qemu-tpm-tool: a disable stored in one boot left the TPM without a driver in the next, and the enable brought it back')
+EOF
+}
+
 if [[ "$arch" == x86_64 ]]; then
+	stored_disable crb CRB
 	run crb CRB
 	run tis FIFO
-	echo "qemu-tpm-tool: PASS - behind CRB and behind TIS, the TPM2 table's row is one 4 KiB page with no interrupt, the driver binds it and restarts under a held connection, TpmService serves the tool and refuses the probe by name, and the quote verifies"
+	echo "qemu-tpm-tool: PASS - behind CRB and behind TIS, the TPM2 table's row is one 4 KiB page with no interrupt, the driver binds it and restarts under a held connection, TpmService serves the tool and refuses the probe by name, the quote verifies, and a stored disable holds from the first line of the next boot"
 else
+	stored_disable tis FIFO
 	run tis FIFO
-	echo "qemu-tpm-tool: PASS on $arch - behind tpm-tis-device, the tree node's row is one 4 KiB page with no interrupt, the driver binds it and restarts under a held connection, TpmService serves the tool and refuses the probe by name, and the quote verifies"
+	echo "qemu-tpm-tool: PASS on $arch - behind tpm-tis-device, the tree node's row is one 4 KiB page with no interrupt, the driver binds it and restarts under a held connection, TpmService serves the tool and refuses the probe by name, the quote verifies, and a stored disable holds from the first line of the next boot"
 fi

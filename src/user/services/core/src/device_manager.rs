@@ -22,9 +22,24 @@ use service_logic::catalogue_scope::Scope;
 
 include!(concat!(env!("OUT_DIR"), "/program_path.rs"));
 
+mod device_reply;
+
 #[cfg(feature = "development")]
 #[path = "device_manager/tests.rs"]
 mod tests;
+
+#[cfg(feature = "development")]
+#[path = "device_manager/faults.rs"]
+mod faults;
+#[path = "device_manager/policy.rs"]
+mod policy;
+
+use policy::{PolicyView, StoredPolicy};
+
+// How often a device is bound again and how soon, and by whose rules.
+#[path = "device_manager/restarts.rs"]
+mod restarts;
+use restarts::{Further, Retries, Rules};
 
 #[path = "device_manager/sleep.rs"]
 mod sleep;
@@ -48,17 +63,6 @@ const STATE_UNBOUND: u8 = 3;
 // is inconsistent with its own registry - a different fault from an unsupported device, and the one
 // an operator can act on.
 const STATE_DRIVER_MISSING: u8 = 4;
-
-// How many times DeviceManager restarts a driver that crashes during bring-up
-// before giving up on its device.
-// AT MOST THREE AUTOMATIC ATTEMPTS PER NODE PER BOOT, which is two backoffs between them.
-//
-// Named for what it bounds. As `MAX_DRIVER_RESTARTS` it was compared against `node.attempt`, which is
-// ZERO on the first attempt - so 0, 1 and 2 all passed and the node ran a FOURTH attempt before the
-// budget was spent, with a third backoff that re-used the 200ms entry because `BACKOFF_TICKS` is two
-// long and the index was clamped. M5 states the numbers: three attempts, two backoffs, 100ms then
-// 200ms.
-const MAX_AUTOMATIC_ATTEMPTS: u32 = 3;
 
 // Say which budget this launch is working to.
 //
@@ -148,9 +152,9 @@ fn machine_scale() -> u64 {
 	(window / BASELINE_BOOT_WINDOW).max(1)
 }
 
-// The delays between automatic attempts: 100 ms, then 200 ms. Two of them, because three attempts
-// have two gaps. A backoff that would end after the incident deadline is not entered at all.
-const BACKOFF_TICKS: [u64; 2] = [TICKS_PER_SECOND / 10, TICKS_PER_SECOND / 5];
+// How long until a device somebody else is still giving back is looked at again: a tenth of a second. How often a device
+// is bound again and how long after a failure is not in this file - see `restarts`.
+const CLAIM_RECHECK_TICKS: u64 = TICKS_PER_SECOND / 10;
 
 // The share of the boot window ONE device's bring-up may spend, and the share of THAT reserved for
 // giving the device back.
@@ -223,10 +227,10 @@ impl Incident {
 	// then starts with no provider and the five services behind it never start at all.
 	//
 	// THE FIRST ATTEMPT IS UNCHANGED, so a driver that genuinely hangs is still caught in two
-	// seconds and still reported as an incident. What doubles is the patience of the retries, beside
-	// `BACKOFF_TICKS`, which is the delay between them - the two halves of one policy this program
-	// already owns. The incident's own budget still bounds the whole of it, so a widened attempt can
-	// never outlive the window a boot has.
+	// seconds and still reported as an incident. What doubles is the patience of the retries, and only
+	// that: how many there are and the delay between them are the policy's (see `restarts`), and no
+	// setting reaches this one. The incident's own budget still bounds the whole of it, so a widened
+	// attempt can never outlive the window a boot has.
 	fn attempt_deadline(&self, attempt: u32) -> u64 {
 		let now: u64 = clock();
 		// SCALED BY THE MACHINE AND THEN DOUBLED BY THE ATTEMPT, in that order and for two different
@@ -258,9 +262,8 @@ impl Incident {
 		clock().saturating_add(if self.teardown_reserve == 0 { TEARDOWN_FALLBACK_TICKS } else { self.teardown_reserve })
 	}
 
-	// Whether there is time for a backoff of `delay` and an attempt after it. A backoff that would
-	// end after the deadline is not entered at all: the node goes straight to its verdict rather
-	// than sleeping through the last of its budget and waking up to be told it is out.
+	// Whether there is time for a backoff of `delay` and an attempt after it. Only the TIME: a bind this
+	// chain cannot fit is not refused for it, it waits for a chain of its own - see `restarts`.
 	fn allows_backoff(&self, delay: u64) -> bool {
 		self.deadline == 0 || clock().saturating_add(delay) < self.deadline.saturating_sub(self.teardown_reserve)
 	}
@@ -443,14 +446,14 @@ pub extern "C" fn __user_main(bootstrap: u64) -> ! {
 	let mut buf: [u8; 256] = [0u8; 256];
 	unsafe {
 		// 1. receive the init package shared buffer (to spawn drivers from) and map it.
-		let (_pkg_handle, archive): (u64, &[u8]) = recv_package(bootstrap, &mut buf).unwrap_or_else(|| fail_bootstrap(bootstrap, b"package", b"init package not delivered"));
-		let package: Package = Package::parse(archive).unwrap_or_else(|| fail_bootstrap(bootstrap, b"package", b"init package malformed"));
+		let (_pkg_handle, archive): (u64, &[u8]) = recv_package(bootstrap, &mut buf).unwrap_or_else(|(class, why)| fail_bootstrap(bootstrap, class, b"package", why));
+		let package: Package = Package::parse(archive).unwrap_or_else(|| fail_bootstrap(bootstrap, FailureClass::Permanent, b"package", b"init package malformed"));
 		// 1b. receive the SystemPower connection - the narrow door to stopping the machine, which
 		//     this service holds only to mint one per keyboard driver. It used to be the
 		//     root-Domain handle itself. `SYS_SYSTEM_POWER`
 		//     checks it, and the Power key is the one path to stopping the machine that must
 		//     survive a wedged supervisor, so it cannot be routed through ServiceManager.
-		let power: u64 = recv_tagged(bootstrap, &mut buf, b"SYSPOWER").unwrap_or_else(|| fail_bootstrap(bootstrap, b"power", b"missing SystemPower connection"));
+		let power: u64 = require_tagged(bootstrap, &mut buf, b"SYSPOWER");
 		// 1b2. and the ConsoleInputSource capability, held only to delegate to the same two
 		//      keyboard drivers. `SYS_CONSOLE_FEED` requires it: a keyboard without one types
 		//      nothing rather than typing on an authority it does not hold. Optional, like the
@@ -577,6 +580,9 @@ pub extern "C" fn __user_main(bootstrap: u64) -> ! {
 			tests::catalogue_cap_refusal();
 			tests::pending_shutdown_outcomes();
 			tests::boot_attempt_budget();
+			tests::sleep_rebinds();
+			tests::restart_settings();
+			tests::full_binding_snapshot();
 		}
 		// One node per device, for the life of this program - see `launch_boot_drivers`. Both
 		// bring-up phases append to this, and what supervises a driver afterwards reads it.
@@ -584,14 +590,14 @@ pub extern "C" fn __user_main(bootstrap: u64) -> ! {
 		// The connections minted from the catalogue's root. Bounded: a server that mints a channel
 		// per request without a bound is a server a client can exhaust.
 		let mut catalogue_clients = CatalogueClients::new();
-		// The operator endpoint and the ConfigService connection its writes go through. Both arrive
-		// after bring-up; 0 until they do, and a boot that grants neither simply has no operator
-		// path rather than a half-built one.
+		// The operator endpoint, and what is stored behind it - read once for the boot, and through this program's
+		// ConfigService connection from when that arrives. The endpoint and the connection come after bring-up, and a
+		// boot that grants neither simply has no operator path rather than a half-built one.
 		let mut policy_service: u64 = 0;
+		let mut stored_policy = StoredPolicy::new();
 		// The connections minted from the policy endpoint's root. One table per endpoint, because a
 		// request arriving on one must not be answered by the other's view.
 		let mut policy_clients = CatalogueClients::new();
-		let mut policy_config: u64 = 0;
 		// THE BOOT WIRE'S SHAPE, NOT THIS PROGRAM'S LIMIT, and the difference is the whole of M7.
 		//
 		// These were four named locals - `block_client`, `block2_client`, `block3_client`,
@@ -604,8 +610,11 @@ pub extern "C" fn __user_main(bootstrap: u64) -> ! {
 		// A connection to each block provider for whoever has to CHOOSE among them - see
 		// `mint_connection` and the `PROBE` tags below.
 		let mut probe_blocks: Vec<u64> = Vec::new();
+		// The device behind each of those positions, and where the system volume is once the supervisor
+		// has named one of them - see `driver_binding::SystemRoot`.
+		let mut probe_devices: Vec<driver_binding::BindingId> = Vec::new();
 		let mut raw_keys: u64 = 0;
-		// What a post-`Online` restart needs, filled in by phase two. See `Recovery`.
+		// What a post-`Online` restart needs: the rules from the start, and the rest filled in by phase two. See `Recovery`.
 		#[cfg(feature = "development")]
 		machine_log(b"DeviceManager: PROBE this is a development build\n");
 		let mut recovery: Recovery = Recovery::none();
@@ -614,7 +623,8 @@ pub extern "C" fn __user_main(bootstrap: u64) -> ! {
 		// program has finished starting drivers - and so its death is noticed and answered.
 		#[cfg(feature = "development")]
 		let mut dev: DevAgent = DevAgent::default();
-		launch_boot_drivers(&package, &mut catalogue, &mut nodes, power, console_input, device_privilege, &mut buf, &mut boot_blocks, &mut probe_blocks);
+		launch_boot_drivers(&package, &mut catalogue, &mut nodes, power, console_input, device_privilege, &mut buf, &mut boot_blocks, &mut probe_blocks, &mut probe_devices);
+		recovery.rules.govern(&mut nodes);
 
 		// 3. report in once the disks are bound, transferring the block service channel up
 		//    the boot chain, then the second/third/fourth block disks' service channels (the
@@ -646,6 +656,9 @@ pub extern "C" fn __user_main(bootstrap: u64) -> ! {
 			send_blocking(bootstrap, b"PROBE", probe);
 		}
 
+		// WHAT THE SUPERVISOR SAYS IS READ INTO A BUFFER OF ITS OWN, as long as the longest thing it says: the scratch one is
+		// for tags and frames, and a set of restart settings would be cut by it.
+		let mut control: Vec<u8> = alloc::vec![0; restarts::CONTROL_BYTES];
 		// Rotate the node portion when all live bindings do not fit beside the service handles.
 		let mut wait_node_cursor: usize = 0;
 		// THE SLEEP'S DRIVER STEP, while one runs or holds the drivers suspended - see `sleep`. While it is here nothing
@@ -664,23 +677,9 @@ pub extern "C" fn __user_main(bootstrap: u64) -> ! {
 			// terminal stays terminal - there is no volume to reload a driver from at this point,
 			// so a rebind is P02M0165 M6's subject and not this loop's.
 			let mut soonest: u64 = tick_heartbeats(&mut nodes, &mut buf);
-			soonest = tick_handshakes(&mut nodes, soonest);
-			// AND A NODE WAITING OUT ITS BACKOFF IS SOMETHING TO WAKE FOR. The loop skips such a node
-			// rather than sleeping on it, so without this the wait could park past the moment it
-			// became due and the retry would land whenever something unrelated next arrived.
+			soonest = tick_handshakes(&nodes, soonest);
 			for node in nodes.iter() {
-				// AND ONLY WHERE SOMETHING WILL ACT ON IT (corrected 2026-09-04). This woke for any
-				// nonzero `retry_at` whatever state the node was in, while the arm below clears and
-				// acts on one only for a node in `Backoff`. An operator's disable on a backing-off
-				// node is a supported `Backoff -> Disabled` move that changes the record and leaves
-				// the deadline behind, so from the moment it passed, `wait_any` returned the timeout
-				// immediately, every pass, for ever - nothing could clear it - and DeviceManager
-				// spun instead of serving. A wake condition that does not match the action it wakes
-				// for is a busy loop waiting for the right state to happen.
-				if node.record.state == BindingState::Backoff && node.retry_at != 0 && (soonest == 0 || node.retry_at < soonest) {
-					soonest = node.retry_at;
-				}
-				// AND A PLANNED STOP RUNNING OUT OF ITS SLICE - see `Node::stop_deadline`. Without
+				// A PLANNED STOP RUNNING OUT OF ITS SLICE - see `Node::stop_deadline`. Without
 				// this the loop had nothing to wake for: the node is not supervised while it is
 				// `Stopping` and its channel is not in the central wait, so a driver that never
 				// answered was never noticed.
@@ -695,26 +694,32 @@ pub extern "C" fn __user_main(bootstrap: u64) -> ! {
 					}
 				}
 			}
+			// WHAT IS STORED, AS FAR AS THE OWNER'S ANSWERS ALREADY IN ALLOW - ahead of the nodes, so a bind one of them
+			// permits starts on this pass. NOT WHILE A SLEEP'S STEP RUNS: the volume's writes are held from before the
+			// drivers suspend until after they resume, and a verb's effect would start or stop a driver under the step.
+			if sleep_run.is_none() {
+				stored_policy.drive(&mut nodes, &mut catalogue, recovery.rules.root(), &mut policy_clients);
+			}
 			// A NODE WAITING FOR A PROVIDER THAT HAS ARRIVED, AND ONE WHOSE PROVIDER HAS GONE. The
 			// standing loop is where a driver bound in phase two publishes what a later one waits
 			// for, and where a withdrawal reaches an online node.
 			settle_dependencies(&mut nodes, &mut catalogue);
 			for at in 0..nodes.len() {
 				let name: &[u8] = nodes[at].driver_name();
+				// WHETHER A BIND MAY START ON THIS TURN. Not before phase two has handed over what one needs, not while a
+				// sleep holds the drivers - and NOT WHILE THE SUPERVISOR HAS SOMETHING TO SAY, asked before each of them
+				// because the one before may have taken seconds: a new limit already waiting to be read is what decides
+				// whether this attempt is still allowed. The wait below ends on that message at once.
+				let may_bind: bool = recovery.armed() && sleep_run.is_none() && !poll_ready(bootstrap);
 				// A NODE WHOSE BACKOFF HAS COME DUE. `advance` is event-driven and a node parked in
 				// `Backoff` raises none, so without this a deferred attempt - a retryable failure, or
 				// a device that was still being released when this manager looked - would wait for
 				// some unrelated message to arrive before anything tried again.
-				if nodes[at].record.state == BindingState::Backoff && nodes[at].retry_at != 0 && clock() >= nodes[at].retry_at && recovery.armed() && sleep_run.is_none() {
+				if nodes[at].retry_due() != 0 && clock() >= nodes[at].retry_due() && may_bind {
 					nodes[at].retry_at = 0;
+					nodes[at].open_for_a_retry();
 					start_candidate_at(&mut nodes, at, recovery.storage, recovery.package(), recovery.key_producer, power, console_input, device_privilege, &mut catalogue, &mut recovery.state);
 				}
-				// AND A PLANNED STOP THAT RAN OUT OF ITS SLICE IS FORCED, AND SAYS SO (added
-				// 2026-09-04). M3: the deadline that expires forces the revocation and never claims
-				// the work was flushed. `Wedged` is the same event the shutdown path and the
-				// heartbeat watchdog inject, so this takes the one teardown route rather than
-				// inventing a second - what differs is only the reason it was entered.
-				expire_planned_stop(&mut nodes[at], clock());
 				// AN OPERATOR'S RETRY, PERFORMED. One attempt, from wherever the node was left -
 				// but never on a node that still HAS a binding.
 				//
@@ -723,9 +728,12 @@ pub extern "C" fn __user_main(bootstrap: u64) -> ! {
 				// running. `Online -> Binding` is not an edge, so every attempt failed and
 				// `start_candidate` advanced the cursor for it, walking the list to exhaustion on a
 				// device that was working the whole time.
-				if nodes[at].restart_requested && recovery.armed() && sleep_run.is_none() {
+				//
+				// NOR ONE WHOSE STORED POLICY IS STILL BEING ASKED FOR: the request stays until that is known.
+				if nodes[at].restart_requested && !nodes[at].policy_pending && may_bind {
 					nodes[at].restart_requested = false;
 					if nodes[at].binding.is_none() && nodes[at].teardown.is_none() {
+						nodes[at].open_for_a_retry();
 						start_candidate_at(&mut nodes, at, recovery.storage, recovery.package(), recovery.key_producer, power, console_input, device_privilege, &mut catalogue, &mut recovery.state);
 					}
 				}
@@ -734,12 +742,8 @@ pub extern "C" fn __user_main(bootstrap: u64) -> ! {
 				// the bring-up loops that handle `Again` had returned long before. Recovery is only
 				// possible once phase two has handed over what a rebind needs.
 				match advance(&mut nodes[at], name, &mut catalogue) {
-					// THE STANDING LOOP DOES NOT WAIT AT ALL. It comes round on its own bounded wait,
-					// so a node whose backoff has not passed is simply skipped this time - which is
-					// what "one node's delay is not every node's" means in the loop that has others.
-					Step::Again if recovery.armed() && clock() >= nodes[at].retry_at && sleep_run.is_none() => {
-						start_candidate_at(&mut nodes, at, recovery.storage, recovery.package(), recovery.key_producer, power, console_input, device_privilege, &mut catalogue, &mut recovery.state);
-					}
+					// `Step::Again` IS NOT ACTED ON HERE: the node waits in `Backoff` and is started when it is due, by the
+					// one place above - which is also where the supervisor's word comes first.
 					Step::NextCandidate if recovery.armed() => {
 						spend_candidate(&mut nodes[at]);
 						// AN OPERATOR'S ONE ATTEMPT IS SPENT HERE - see `Node::retry_once`. The
@@ -749,10 +753,12 @@ pub extern "C" fn __user_main(bootstrap: u64) -> ! {
 						if nodes[at].finish_operator_attempt() {
 							print(b"DeviceManager: the attempt an operator asked for is spent; the next candidate is not started automatically\n");
 						} else if nodes[at].candidate < nodes[at].candidates.len() {
-							if sleep_run.is_some() {
-								// Started once the sleep's step has ended, by the request the loop already honours.
+							if sleep_run.is_some() || poll_ready(bootstrap) {
+								// Started once the sleep's step has ended or the supervisor has been heard, by the request
+								// the loop already honours.
 								nodes[at].restart_requested = true;
 							} else {
+								nodes[at].open_for_a_retry();
 								start_candidate_at(&mut nodes, at, recovery.storage, recovery.package(), recovery.key_producer, power, console_input, device_privilege, &mut catalogue, &mut recovery.state);
 							}
 						}
@@ -771,14 +777,8 @@ pub extern "C" fn __user_main(bootstrap: u64) -> ! {
 				}
 				if done {
 					sleep_run = None;
+					stored_policy.resume();
 				}
-			}
-			// AND ANY NEW INCIDENT IS WRITTEN DOWN, so it outlives this program - see `persist_incidents`. NOT WHILE A
-			// SLEEP'S STEP RUNS: the volume's writes are held from before the drivers suspend until after they resume,
-			// and a write waited on here would hold the very answer that releases them. Those incidents are written
-			// once the step has answered.
-			if sleep_run.is_none() {
-				persist_incidents(&mut nodes, policy_config);
 			}
 			// ONE WAIT, AND ONLY A READY BOOTSTRAP FALLS THROUGH TO THE RECEIVE.
 			//
@@ -844,17 +844,31 @@ pub extern "C" fn __user_main(bootstrap: u64) -> ! {
 			}
 			// NOT WHILE THE SLEEP HOLDS THE DRIVERS: a verb would bind or stop one. The request waits for the resume.
 			let policy_waited: bool = policy_service != 0 && sleep_run.is_none();
-			let policy_at: usize = waiting_count;
-			if policy_waited {
+			let mut policy_at: usize = usize::MAX;
+			if policy_waited && !stored_policy.owes(policy_service) {
+				policy_at = waiting_count;
 				waiting[waiting_count] = policy_service;
 				waiting_count += 1;
 			}
+			// AND NOT A CLIENT THAT IS OWED AN ANSWER: it is listened to again once it has it. Which slot each waited entry
+			// is in is kept beside it, because the ones left out leave no gap here.
 			let policy_clients_at: usize = waiting_count;
+			let mut policy_slots: [usize; MAX_CATALOGUE_CLIENTS] = [0; MAX_CATALOGUE_CLIENTS];
+			let mut policy_slot_count: usize = 0;
 			if policy_waited {
-				for &client in policy_clients.live() {
+				for (slot, &client) in policy_clients.live().iter().enumerate().filter(|(_, client)| !stored_policy.owes(**client)) {
 					waiting[waiting_count] = client;
 					waiting_count += 1;
+					policy_slots[policy_slot_count] = slot;
+					policy_slot_count += 1;
 				}
+			}
+			// AND THE OWNER'S OWN CONNECTION, whose answers `stored_policy` reads at the top of the next pass.
+			let policy_owner: u64 = if sleep_run.is_none() { stored_policy.connection() } else { 0 };
+			let policy_owner_at: usize = waiting_count;
+			if policy_owner != 0 {
+				waiting[waiting_count] = policy_owner;
+				waiting_count += 1;
 			}
 			let catalogue_clients_at: usize = waiting_count;
 			for &client in catalogue_clients.live() {
@@ -892,7 +906,7 @@ pub extern "C" fn __user_main(bootstrap: u64) -> ! {
 						(if teardown.pending.state.is_some() { 0 } else { teardown.pending.claim }, WAIT_CLAIM),
 					]
 				} else if let Some(binding) = &node.binding {
-					[(binding.channel, WAIT_CHANNEL), (binding.process, WAIT_EXIT)]
+					[(binding.channel, WAIT_CHANNEL), (node.awaited_process(), WAIT_EXIT)]
 				} else {
 					continue;
 				};
@@ -925,14 +939,21 @@ pub extern "C" fn __user_main(bootstrap: u64) -> ! {
 			acpi_pass(&mut nodes, &mut catalogue);
 			// Transitions above can start a new bind/backoff/teardown on this very pass.
 			// Include its deadline before sleeping, even if no existing driver will wake us.
-			soonest = tick_handshakes(&mut nodes, soonest);
+			soonest = tick_handshakes(&nodes, soonest);
+			// A NODE WAITING OUT ITS BACKOFF IS SOMETHING TO WAKE FOR, AND ONLY WHERE SOMETHING WILL ACT ON IT (corrected
+			// 2026-09-04): `retry_due` answers for a node in `Backoff` alone, and no bind starts before phase two or under a
+			// sleep's step. A wake whose action is not taken is a loop that spins until something else changes the state.
+			let binds: bool = recovery.armed() && sleep_run.is_none();
 			for node in nodes.iter() {
-				for due in [if node.record.state == BindingState::Backoff { node.retry_at } else { 0 }, node.stop_deadline, node.teardown.as_ref().map_or(0, |teardown| teardown.deadline)] {
+				let asked: u64 = if node.restart_requested && !node.policy_pending { clock().max(1) } else { 0 };
+				for due in [if binds { node.retry_due() } else { 0 }, if binds { asked } else { 0 }, node.stop_deadline, node.teardown.as_ref().map_or(0, |teardown| teardown.deadline)] {
 					if due != 0 && (soonest == 0 || due < soonest) {
 						soonest = due;
 					}
 				}
-				if !node.queue.is_empty() {
+				// AND A CHANNEL WHOSE LAST PASS STOPPED SHORT, whatever stopped it: what it still holds may be the answer
+				// its deadline is about, and every other node has had its turn since.
+				if !node.queue.is_empty() || node.exchange.unfinished {
 					soonest = clock().max(1);
 				}
 			}
@@ -963,11 +984,12 @@ pub extern "C" fn __user_main(bootstrap: u64) -> ! {
 			// ONLY WHEN THE POLL IS THE ONLY REASON TO WAKE, though. A retry, a stop deadline or a teardown
 			// IS work in flight and has to stay visible as such; when one of those is pending this wait is
 			// an ordinary one whose deadline the poll may only shorten.
-			if let Some(run) = &sleep_run {
-				let due: u64 = run.wake_at();
-				if due != 0 && (soonest == 0 || due < soonest) {
-					soonest = due;
-				}
+			let due: u64 = match &sleep_run {
+				Some(run) => run.wake_at(),
+				None => stored_policy.wake_at(&nodes),
+			};
+			if due != 0 && (soonest == 0 || due < soonest) {
+				soonest = due;
 			}
 			let mut housekeeping: bool = false;
 			if platform_events != 0 {
@@ -988,21 +1010,10 @@ pub extern "C" fn __user_main(bootstrap: u64) -> ! {
 				if ready > 0 {
 					let at: usize = ready as usize;
 					if at >= teardowns_at {
-						// A TEARDOWN CONFIRMATION. Queued on its node like every other event, and
-						// `advance` above is what reads it on the next pass.
+						// A NODE'S OWN HANDLE: a teardown confirmation, a frame, or a driver that ended. Queued on its
+						// node like every other event, and `advance` above is what reads it on the next pass.
 						let which: usize = teardown_owner[at - teardowns_at];
-						let generation: u64 = nodes[which].id.generation;
-						if teardown_kind[at - teardowns_at] == WAIT_CHANNEL {
-							drain_channel(&mut nodes[which], &mut buf);
-						} else if teardown_kind[at - teardowns_at] == WAIT_CLAIM {
-							if let Ok(info) = device_claim_info(waiting[at]) {
-								if info.settled != 0 {
-									nodes[which].push(BindingEvent::ClaimSettled { generation, state: info.state });
-								}
-							}
-						} else {
-							nodes[which].push(BindingEvent::Exited { generation });
-						}
+						node_woke(&mut nodes[which], teardown_kind[at - teardowns_at], waiting[at], &mut buf);
 						continue;
 					}
 					// AND A CONNECTION WHOSE PEER HAS GONE IS GIVEN BACK RATHER THAN WAITED ON AGAIN.
@@ -1023,7 +1034,7 @@ pub extern "C" fn __user_main(bootstrap: u64) -> ! {
 						continue;
 					}
 					if bus_waited && at == bus_events_at {
-						serve_bus_events(bus_events, &mut nodes, &mut catalogue, power, console_input, device_privilege, &mut recovery, &mut buf);
+						serve_bus_events(bus_events, &mut nodes, &mut catalogue, power, console_input, device_privilege, &mut recovery, &mut stored_policy, &mut buf);
 						continue;
 					}
 					if platform_events != 0 && at == platform_events_at {
@@ -1034,11 +1045,14 @@ pub extern "C" fn __user_main(bootstrap: u64) -> ! {
 						}
 						continue;
 					}
-					if policy_waited && (at == policy_at || (at >= policy_clients_at && at < policy_clients_at + policy_clients.live().len())) {
+					if policy_owner != 0 && at == policy_owner_at {
+						continue;
+					}
+					if policy_waited && (at == policy_at || (at >= policy_clients_at && at < policy_clients_at + policy_slot_count)) {
 						let is_root: bool = at == policy_at;
-						if !serve_policy_once(waiting[at], is_root, &mut policy_clients, &mut nodes, &mut catalogue, policy_config, &mut buf) && !is_root {
+						if !serve_policy_once(waiting[at], is_root, &mut policy_clients, &nodes, &mut stored_policy, &mut buf) && !is_root {
 							print(b"DeviceManager: a device-policy client closed its connection; the slot is given back\n");
-							policy_clients.retire(at - policy_clients_at);
+							policy_clients.retire(policy_slots[at - policy_clients_at]);
 						}
 					} else if catalogue_admin != 0 && at == catalogue_admin_at {
 						if !serve_catalogue_admin_once(waiting[at], &mut catalogue_clients, &mut buf) {
@@ -1076,14 +1090,56 @@ pub extern "C" fn __user_main(bootstrap: u64) -> ! {
 			//
 			// AN EMPTY READ IS A PASS AND NOT A PARK. The bootstrap handle is in `waiting` like every
 			// other; returning to the top means the ONE wait covers it, which is what that rule says.
-			let taken: Received = match try_recv(bootstrap, &mut buf) {
+			let taken: Received = match try_recv(bootstrap, &mut control) {
 				Polled::Message { len, handle } => Received::Message { len, handle },
 				Polled::Closed => Received::Closed,
 				Polled::Empty => continue,
 			};
 			match taken {
-				Received::Message { len, handle } if len >= 7 && &buf[..7] == b"DRIVERS" => {
-					launch_volume_drivers(handle, Some(archive), &mut catalogue, &mut nodes, power, console_input, device_privilege, &mut buf, &mut raw_keys, &mut recovery);
+				// WHERE THE SYSTEM VOLUME IS, once it is mounted and before the drivers on it are asked
+				// for. A boot that never says leaves every bootstrap device protected.
+				Received::Message { len, handle } if control[..len].starts_with(driver_binding::SystemRoot::TAG) => {
+					if handle != 0 {
+						close(handle);
+					}
+					recovery.rules.resolve_root(&control[driver_binding::SystemRoot::TAG.len()..len], &probe_devices, &mut nodes);
+					report_system_root(recovery.rules.root());
+				}
+				// HOW OFTEN A DEVICE IS BOUND AGAIN, as an operator set it. The answer goes on the channel that came with it,
+				// without waiting: nobody there to take it is somebody who will ask again.
+				Received::Message { len, handle } if control[..len].starts_with(service_logic::driver_settings::TAG) => {
+					let applied: Option<Vec<u8>> = recovery.rules.install(&control[..len], &mut nodes);
+					if handle != 0 {
+						if let Some(applied) = applied {
+							let _ = try_send(handle, &applied, 0);
+						}
+						close(handle);
+					}
+				}
+				// WHERE THE STORED POLICY IS READ FROM, ahead of the drivers it decides.
+				Received::Message { len, handle } if len == 10 && &control[..10] == b"POLICYTREE" => stored_policy.hold_directory(handle),
+				Received::Message { len, handle } if len >= 7 && &control[..7] == b"DRIVERS" => {
+					// WHAT THE BUS HAS SAID SO FAR IS TAKEN IN FIRST, so the table phase two goes over is the one it says: a
+					// departure ends its node here, and an arrival waits for that pass over the table.
+					if bus_events != 0 {
+						serve_bus_events(bus_events, &mut nodes, &mut catalogue, power, console_input, device_privilege, &mut recovery, &mut stored_policy, &mut buf);
+					}
+					// THEN WHAT AN OPERATOR STORED IS READ, AND DECIDED for the disks, which are bound already. Which of them were
+					// turned off is answered at once: the supervisor holds a connection to each and gives none of those to a
+					// media volume, however far the stop has got.
+					stored_policy.read();
+					stored_policy.decide_bound(&mut nodes, &mut catalogue, recovery.rules.root());
+					// SUPERVISOR-WAIT-OK: the supervisor drove this handshake and is waiting for exactly these
+					// answers - the peer that could stall this send is the peer that asked for it.
+					send_blocking(bootstrap, &policy::exclusions(&nodes, &probe_devices), 0);
+					launch_volume_drivers(handle, Some(archive), &mut catalogue, &mut nodes, power, console_input, device_privilege, &mut buf, &mut raw_keys, &mut recovery, &mut stored_policy);
+					// AND WHAT THE BUS HAD SAID ABOUT THE ROWS THAT HAD NO NODE YET, now that they have one.
+					for index in stored_policy.take_faults() {
+						begin_quarantine(index, &mut nodes);
+					}
+					for index in stored_policy.take_arrivals() {
+						admit_arrival(index, &mut nodes, &mut catalogue, power, console_input, device_privilege, &mut recovery, &mut stored_policy);
+					}
 					// THE DEVELOPMENT AGENT IS STARTED HERE, ONCE, AND NOT BY A DRIVER'S NAME.
 					//
 					// It used to be started from `route_offers`, the moment a binding whose artifact
@@ -1177,14 +1233,14 @@ pub extern "C" fn __user_main(bootstrap: u64) -> ! {
 				// Forwarded rather than held: this program has no use for it, and the agent
 				// could not have been given one when it started.
 				#[cfg(feature = "development")]
-				Received::Message { len, handle } if len >= 7 && &buf[..7] == b"DEVPERM" => dev.hold_launcher(handle),
+				Received::Message { len, handle } if len >= 7 && &control[..7] == b"DEVPERM" => dev.hold_launcher(handle),
 				// A SHIPPING BOOT STILL RECEIVES BOTH. ServiceManager sends them whenever
 				// PermissionManager comes up and its own comment says a boot with no agent ignores
 				// them - so they are consumed and closed here. Without this arm they fall through
 				// to the catch-all below, which reads any other message as "stop" and takes
 				// DeviceManager down with the first one.
 				#[cfg(not(feature = "development"))]
-				Received::Message { len, handle } if (len >= 7 && &buf[..7] == b"DEVPERM") || (len >= 6 && &buf[..6] == b"DEVREG") => {
+				Received::Message { len, handle } if (len >= 7 && &control[..7] == b"DEVPERM") || (len >= 6 && &control[..6] == b"DEVREG") => {
 					if handle != 0 {
 						close(handle);
 					}
@@ -1193,36 +1249,35 @@ pub extern "C" fn __user_main(bootstrap: u64) -> ! {
 				// ask the registry whether it has a generation of the artifact it is about to
 				// read off the volume.
 				#[cfg(feature = "development")]
-				Received::Message { len, handle } if len >= 6 && &buf[..6] == b"DEVREG" => dev.hold_registry(handle),
+				Received::Message { len, handle } if len >= 6 && &control[..6] == b"DEVREG" => dev.hold_registry(handle),
 				// The operator endpoint and this program's own ConfigService connection, both
 				// arriving after ConfigService exists - which cannot be at this program's own
 				// bootstrap, because ConfigService depends on the block driver this program binds.
 				// THE ACPI SERVICE'S ADMIN CONNECTION, after each of its starts: the one before it served an instance that ended.
-				Received::Message { len, handle } if len == 4 && &buf[..4] == b"ACPI" => {
+				Received::Message { len, handle } if len == 4 && &control[..4] == b"ACPI" => {
 					let old: u64 = ACPI_ADMIN.swap(handle, core::sync::atomic::Ordering::AcqRel);
 					if old != 0 {
 						close(old);
 					}
 					print(b"DeviceManager: the ACPI service's admin connection arrived\n");
 				}
-				Received::Message { len, handle } if len >= 6 && &buf[..6] == b"POLICY" && len < 9 => {
+				Received::Message { len, handle } if len >= 6 && &control[..6] == b"POLICY" && len < 9 => {
 					policy_service = handle;
 				}
-				Received::Message { len, handle } if len >= 9 && &buf[..9] == b"POLICYCFG" => {
-					policy_config = handle;
-					// READ BACK WHAT WAS STORED, now that there is somewhere to read it from.
-					load_stored_policy(&mut nodes, policy_config);
-					// AND THE RECORDS THAT NO LONGER DESCRIBE ANYTHING GO. The one moment this
-					// program has both the inventory and somewhere to write - see the function.
-					forget_absent_incidents(&nodes, policy_config);
+				Received::Message { len, handle } if len >= 9 && &control[..9] == b"POLICYCFG" => {
+					// AND IT IS THE LIVE OWNER FROM HERE ON. What this boot started was decided before it started, so nothing
+					// is decided again: see `StoredPolicy::take_owner`.
+					if handle != 0 {
+						stored_policy.take_owner(handle, &mut nodes, &mut catalogue, recovery.rules.root(), &mut policy_clients);
+					}
 				}
 				// A RESTORE'S LAST STEP BEFORE MEMORY IS REPLACED: every binding stopped as a shutdown stops them - and this
 				// program goes on, to be replaced with the rest.
-				Received::Message { len, handle } if sleep::is_stop_all(&buf[..len]).is_some() => {
+				Received::Message { len, handle } if sleep::is_stop_all(&control[..len]).is_some() => {
 					if handle != 0 {
 						close(handle);
 					}
-					let correlation = sleep::is_stop_all(&buf[..len]).unwrap_or(0);
+					let correlation = sleep::is_stop_all(&control[..len]).unwrap_or(0);
 					print(b"DeviceManager: a restore stops every binding before memory is replaced\n");
 					stop_all(&mut nodes, &mut catalogue, driver_binding::StopIntent::Shutdown, &mut buf);
 					if let Some(answer) = sleep::answer_stopped(correlation, &nodes)
@@ -1233,11 +1288,11 @@ pub extern "C" fn __user_main(bootstrap: u64) -> ! {
 				}
 				// THE SLEEP'S DRIVER STEP, asked by ServiceManager: answered at once for a check and for a resume with nothing
 				// suspended, and by the step itself, once it is over, for the rest.
-				Received::Message { len, handle } if sleep::is_request(&buf[..len]) => {
+				Received::Message { len, handle } if sleep::is_request(&control[..len]) => {
 					if handle != 0 {
 						close(handle);
 					}
-					if let Some(answer) = sleep::request(&mut sleep_run, &mut nodes, &buf[..len])
+					if let Some(answer) = sleep::request(&mut sleep_run, &mut nodes, &control[..len])
 						&& !send_with_room(bootstrap, &answer, 0)
 					{
 						print(b"DeviceManager: a sleep answer could not reach ServiceManager\n");
@@ -1270,9 +1325,9 @@ pub extern "C" fn __user_main(bootstrap: u64) -> ! {
 // device's MMIO capability and info. Each disk's block-read service channel is routed up
 // (system / media / iso / udf, in discovery order). The non-bootstrap drivers are skipped
 // here - they load from the volume in phase 2, once it is mounted.
-fn launch_boot_drivers(package: &Package, catalogue: &mut Catalogue, nodes: &mut Vec<Node>, power: u64, console_input: u64, device_privilege: u64, buf: &mut [u8], boot_blocks: &mut Vec<u64>, probe_blocks: &mut Vec<u64>) {
+fn launch_boot_drivers(package: &Package, catalogue: &mut Catalogue, nodes: &mut Vec<Node>, power: u64, console_input: u64, device_privilege: u64, buf: &mut [u8], boot_blocks: &mut Vec<u64>, probe_blocks: &mut Vec<u64>, probe_devices: &mut Vec<driver_binding::BindingId>) {
 	let count: u64 = device_count();
-	// ONE NODE PER BOOT-CRITICAL DEVICE, and they come up TOGETHER. Four disks used to be bound
+	// ONE NODE PER BOOTSTRAP DEVICE, and they come up TOGETHER. Four disks used to be bound
 	// one after another, each waiting out its own handshake before the next was started; they
 	// are independent devices and there was never a reason for the fourth to wait on the first.
 	// NODES OUTLIVE BRING-UP. They were locals in each phase, so a device could be supervised
@@ -1287,20 +1342,19 @@ fn launch_boot_drivers(package: &Package, catalogue: &mut Catalogue, nodes: &mut
 			i += 1;
 			continue;
 		}
-		// PHASE ONE IS THE BOOT-CRITICAL LIFECYCLE, declared in the manifest, rather than the
-		// name `virtio_blk` written here. That is the milestone's bootstrap exception stated as
-		// a rule: only a driver needed to mount the system volume lives in `init.pkg`, and
-		// `system-manifest` refuses a boot-critical driver staged anywhere else.
+		// PHASE ONE IS WHAT THE MANIFEST PINS INTO `init.pkg`, rather than the name `virtio_blk`
+		// written here. That is the milestone's bootstrap exception stated as a rule: only a
+		// driver that provides a disk may be pinned, and `system-manifest` refuses any other.
 		let Some(entry) = registry_entry(&info) else {
 			i += 1;
 			continue;
 		};
-		if !entry.boot_critical || nodes.len() >= MAX_NODES_IN_FLIGHT {
+		if !entry.bootstrap || nodes.len() >= MAX_NODES_IN_FLIGHT {
 			i += 1;
 			continue;
 		}
 		let mut node = Node::new(i, &info, alloc::vec![entry]);
-		// Boot-critical dependencies are checked against the catalogue like later bindings.
+		// Their dependencies are checked against the catalogue like later bindings.
 		// Keep pending nodes so another boot driver's publication can satisfy them.
 		// A NODE WHOSE BIND FAILED AND WHOSE TEARDOWN HAS NOT CONFIRMED IS STILL KEPT.
 		//
@@ -1334,7 +1388,8 @@ fn launch_boot_drivers(package: &Package, catalogue: &mut Catalogue, nodes: &mut
 		// `observe_claim` answers `Terminal` once it passes, which ends the node rather than
 		// parking it again.
 		for at in first_node..nodes.len() {
-			if !nodes[at].restart_requested && !(nodes[at].record.state == BindingState::Backoff && nodes[at].retry_at != 0 && clock() >= nodes[at].retry_at) {
+			let due: u64 = nodes[at].retry_due_in_this_pass();
+			if !(nodes[at].restart_requested && !nodes[at].retries.carried) && !(due != 0 && clock() >= due) {
 				continue;
 			}
 			nodes[at].restart_requested = false;
@@ -1363,22 +1418,10 @@ fn launch_boot_drivers(package: &Package, catalogue: &mut Catalogue, nodes: &mut
 					nodes[at].offers.close_all();
 				}
 				// A BOOT DRIVER HAS ONE CANDIDATE, so the two rollback answers differ only in
-				// whether another attempt follows. `Again` re-opens the same entry; the rest is
-				// terminal for this device and the boot goes on without that disk.
-				Step::Again => {
-					// NOT BEFORE ITS BACKOFF HAS PASSED. The delay used to be a sleep inside
-					// `advance`; it is now a deadline, and honouring it is the caller's job.
-					if clock() < nodes[at].retry_at {
-						continue;
-					}
-					let entry = nodes[at].candidates[nodes[at].candidate];
-					if !gate_on_requirements(&mut nodes[at], entry, catalogue) {
-						continue;
-					}
-					let Some(elf) = package.lookup(entry.artifact) else { continue };
-					let info = nodes[at].info;
-					begin_bind(&mut nodes[at], &info, elf, entry.name, 0, power, console_input, device_privilege, None);
-				}
+				// whether another attempt follows. `Again` waits out its backoff and the loop above
+				// re-opens the same entry; the rest is terminal for this device and the boot goes on
+				// without that disk.
+				Step::Again => {}
 				// RESTING IS NOT A VERDICT THIS PHASE ACTS ON either: a boot driver an operator
 				// disabled, or one parked on a provider that went away, keeps its cursor and is
 				// revived by whatever asked for the stop. See `Step::Resting`.
@@ -1423,14 +1466,19 @@ fn launch_boot_drivers(package: &Package, catalogue: &mut Catalogue, nodes: &mut
 	let mut block_entries: Vec<usize> = catalogue.entries.iter().enumerate().filter(|(_, entry)| entry.as_ref().is_some_and(|held| held.kind == driver_protocol::provider::BLOCK)).map(|(index, _)| index).collect();
 	driver_binding::sort_probe_slots(&mut block_entries, &catalogue.entries, |provider| provider.id);
 	for found in block_entries {
+		// AND WHOSE DISK EACH POSITION IS, a position whose connection could not be minted included: the
+		// supervisor names the disk the system volume is on by its position here, and publications and
+		// slots change after this while the device behind a position does not.
+		let Some(device) = catalogue.entries[found].as_ref().map(|provider| provider.id.binding) else { continue };
 		let minted = mint_connection(catalogue, nodes, found);
 		// ALLOC-OK: one per block provider, and the catalogue that holds them is bounded.
-		if probe_blocks.try_reserve(1).is_err() {
+		if probe_blocks.try_reserve(1).is_err() || probe_devices.try_reserve(1).is_err() {
 			print(b"DeviceManager: no room to record a probe connection for a block provider; it is published and unprobed\n");
 			close(minted);
 			break;
 		}
 		probe_blocks.push(minted);
+		probe_devices.push(device);
 	}
 	// GLOBAL ON PURPOSE: this caller is choosing AMONG every block provider the boot found, by bus
 	// address, which is what `take` is for. It is the last take in this program - the origin-scoped
@@ -1507,7 +1555,7 @@ static ACPI_REPORT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU6
 static ACPI_LOADED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 static TRUSTED_KEY_CONSUMER: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
-fn launch_volume_drivers(storage: u64, boot_package: Option<&[u8]>, catalogue: &mut Catalogue, nodes: &mut Vec<Node>, power: u64, console_input: u64, device_privilege: u64, buf: &mut [u8], raw_keys: &mut u64, recovery: &mut Recovery) {
+fn launch_volume_drivers(storage: u64, boot_package: Option<&[u8]>, catalogue: &mut Catalogue, nodes: &mut Vec<Node>, power: u64, console_input: u64, device_privilege: u64, buf: &mut [u8], raw_keys: &mut u64, recovery: &mut Recovery, stored_policy: &mut StoredPolicy) {
 	unsafe {
 		let (key_producer, key_consumer): (u64, u64) = match channel() {
 			Some(pair) => pair,
@@ -1532,7 +1580,8 @@ fn launch_volume_drivers(storage: u64, boot_package: Option<&[u8]>, catalogue: &
 		while i < count {
 			let idx: usize = i as usize;
 			let mut info: DeviceInfo = DeviceInfo::default();
-			if !device_info(i, &mut info) {
+			// A ROW WHOSE DEVICE HAS LEFT is still a row, and there is nothing in it to start a driver for.
+			if !device_info(i, &mut info) || info.on_bus == 0 {
 				i += 1;
 				continue;
 			}
@@ -1545,13 +1594,16 @@ fn launch_volume_drivers(storage: u64, boot_package: Option<&[u8]>, catalogue: &
 				i += 1;
 				continue;
 			}
-			if candidates[0].boot_critical {
-				// bound in phase 1, before there was a volume to load from; count them as online.
-				state[idx] = STATE_ONLINE;
+			if candidates[0].bootstrap {
+				// Opened in phase 1, before there was a volume to load from. What became of it is read
+				// off its node once this phase is over.
+				state[idx] = STATE_FAILED;
 				i += 1;
 				continue;
 			}
-			if nodes.len() >= MAX_NODES_IN_FLIGHT {
+			// NOR A ROW THAT HAS A NODE ALREADY: a disk's, which left before this and whose place something else has taken.
+			// That arrival is on its way here, and it is what replaces the node - see `admit_arrival`.
+			if nodes.len() >= MAX_NODES_IN_FLIGHT || nodes[..first_node].iter().any(|node| node.index == i) {
 				i += 1;
 				continue;
 			}
@@ -1559,11 +1611,17 @@ fn launch_volume_drivers(storage: u64, boot_package: Option<&[u8]>, catalogue: &
 			nodes.push(Node::new(i, &info, candidates));
 			i += 1;
 		}
+		// EVERY NODE IS DECIDED BEFORE THE FIRST IS STARTED: what an operator stored about each device, and how often it is
+		// bound again.
+		stored_policy.decide_unbound(&mut nodes[first_node..]);
+		recovery.rules.govern(&mut nodes[first_node..]);
 		// Open the first candidate on every node. A device whose first candidate cannot even be
 		// opened falls through to the next one in the loop below, exactly as it did when this was
 		// sequential.
 		for at in first_node..nodes.len() {
-			start_candidate_at(nodes, at, storage, boot_package, key_producer, power, console_input, device_privilege, catalogue, &mut state);
+			if nodes[at].record.state == BindingState::Unbound {
+				start_candidate_at(nodes, at, storage, boot_package, key_producer, power, console_input, device_privilege, catalogue, &mut state);
+			}
 		}
 		while pump(nodes, first_node, catalogue, buf) {
 			// WHAT ARRIVED AND WHAT WENT AWAY - see `settle_dependencies`. A node it wakes asks for
@@ -1571,14 +1629,15 @@ fn launch_volume_drivers(storage: u64, boot_package: Option<&[u8]>, catalogue: &
 			// the node is `Unbound` and the bind that starts it is this phase's.
 			settle_dependencies(nodes, catalogue);
 			for at in first_node..nodes.len() {
-				if nodes[at].restart_requested && nodes[at].binding.is_none() && nodes[at].teardown.is_none() {
+				if nodes[at].restart_requested && !nodes[at].retries.carried && nodes[at].binding.is_none() && nodes[at].teardown.is_none() {
 					nodes[at].restart_requested = false;
 					start_candidate_at(nodes, at, storage, boot_package, key_producer, power, console_input, device_privilege, catalogue, &mut state);
 				}
 				// AND THE OTHER REASON A NODE IS WAITING TO BE LOOKED AT AGAIN - see
 				// `Node::waiting_for_claim`. The same re-read phase one performs, reached through
 				// the ordinary candidate path because this phase has the volume to read from.
-				if nodes[at].record.state == BindingState::Backoff && nodes[at].retry_at != 0 && clock() >= nodes[at].retry_at {
+				let due: u64 = nodes[at].retry_due_in_this_pass();
+				if due != 0 && clock() >= due {
 					start_candidate_at(nodes, at, storage, boot_package, key_producer, power, console_input, device_privilege, catalogue, &mut state);
 				}
 			}
@@ -1590,14 +1649,8 @@ fn launch_volume_drivers(storage: u64, boot_package: Option<&[u8]>, catalogue: &
 						state[nodes[at].index as usize] = STATE_ONLINE;
 						route_offers(&mut nodes[at], name);
 					}
-					// The same candidate, once more. The window and the attempt budget have already
-					// said there is room for it.
-					Step::Again => {
-						if clock() < nodes[at].retry_at {
-							continue;
-						}
-						start_candidate_at(nodes, at, storage, boot_package, key_producer, power, console_input, device_privilege, catalogue, &mut state);
-					}
+					// The same candidate, once more, when the loop above finds it due.
+					Step::Again => {}
 					// EACH CANDIDATE IN TURN, most specific first, and the next one only after the
 					// last is gone - which the rollback has just guaranteed. Every rejection is
 					// said: which driver, and why. A fallback that quietly succeeds hides the fact
@@ -1621,17 +1674,20 @@ fn launch_volume_drivers(storage: u64, boot_package: Option<&[u8]>, catalogue: &
 				}
 			}
 		}
+		// A BOOTSTRAP DEVICE IS ONLINE WHEN ITS NODE IS, by the kernel's device index: one that never
+		// bound, or stopped since, is a device with a driver that is not running.
+		for node in nodes[..first_node].iter().filter(|node| node.record.state == BindingState::Online) {
+			state[node.index as usize] = STATE_ONLINE;
+		}
+		report_state(&state);
 		// KEPT, NOT CLOSED - see `Recovery`. A driver that crashes after coming online is rebound by
 		// the standing loop, and an input driver's key sink is minted from this end.
-		*recovery = Recovery {
-			storage,
-			key_producer,
-			// KEPT FOR THE REBIND THAT CANNOT READ THE VOLUME - see `Recovery`.
-			package_bytes: boot_package.map_or(0, |bytes| bytes.as_ptr() as u64),
-			package_len: boot_package.map_or(0, <[u8]>::len),
-			state: core::mem::take(&mut state),
-		};
-		report_state(&state);
+		recovery.storage = storage;
+		recovery.key_producer = key_producer;
+		// KEPT FOR THE REBIND THAT CANNOT READ THE VOLUME - see `Recovery`.
+		recovery.package_bytes = boot_package.map_or(0, |bytes| bytes.as_ptr() as u64);
+		recovery.package_len = boot_package.map_or(0, <[u8]>::len);
+		recovery.state = state;
 		report_catalogue(catalogue, b"after every device");
 	}
 }
@@ -1684,6 +1740,12 @@ unsafe fn start_candidate(node: &mut Node, storage: u64, package: Option<&[u8]>,
 			node.record.move_to(BindingState::Disabled, None);
 			return;
 		}
+		// AND ONE THAT IS NOT KNOWN YET LEAVES IT EXACTLY WHERE IT IS, for the same reason: not knowing is not permission,
+		// and it is not an attempt either. Whatever asked for this start is answered when the records are - see
+		// `Node::policy_pending`.
+		if node.policy_pending {
+			return;
+		}
 		// WHETHER THE LAST THING THAT WENT WRONG WAS A MISSING ARTIFACT, so exhaustion can say which
 		// of the two failures it was. See the block at the top of the loop.
 		let mut missing = false;
@@ -1712,13 +1774,19 @@ unsafe fn start_candidate(node: &mut Node, storage: u64, package: Option<&[u8]>,
 				if missing && !node.record.record_failure(FailureCause::DriverMissing) {
 					print(b"DeviceManager: a device whose every candidate artifact is missing could not be recorded as failed\n");
 				}
+				node.call_off();
 				return;
 			}
-			if !node.has_bind_allowance() || (node.incident.opened && !node.incident.allows_backoff(0)) {
-				node.retry_at = 0;
-				node.waiting_for_claim = false;
+			// THE COUNT ENDS IT AND THE TIME ONLY MOVES IT - see `restarts`. What the count refuses has failed; what the chain
+			// has no time left for waits for one of its own.
+			if node.allowance(clock()).is_none() {
+				node.call_off();
 				let cause = node.record.failure.unwrap_or(FailureCause::HandshakeTimeout);
 				node.record.record_failure(cause);
+				return;
+			}
+			if node.incident.opened && !node.incident.allows_backoff(0) {
+				node.carry_over();
 				return;
 			}
 			let entry = node.candidates[node.candidate];
@@ -1752,11 +1820,10 @@ unsafe fn start_candidate(node: &mut Node, storage: u64, package: Option<&[u8]>,
 					print(b" is not readable on the volume; starting it from the init package this boot came up on\n");
 					let info = node.info;
 					let started = begin_bind(node, &info, elf, driver_name, key_producer, power, console_input, device_privilege, Some((&mut *catalogue, publishers)));
-					if matches!(started, BindStart::Opened | BindStart::WaitingForTheClaim) || node.teardown.is_some() {
+					if matches!(started, BindStart::Opened | BindStart::WaitingForTheClaim | BindStart::OutOfTime) || node.teardown.is_some() {
 						return;
 					}
 					node.candidate += 1;
-					node.attempt = driver_binding::budget_after_nothing_ran(node.retry_once, node.attempt);
 					continue;
 				}
 				// The registry names an artifact the volume does not have. That is the image
@@ -1767,14 +1834,9 @@ unsafe fn start_candidate(node: &mut Node, storage: u64, package: Option<&[u8]>,
 				print(b"DeviceManager: ");
 				print_driver_name(driver_name);
 				print(b" is named by the registry and not on the volume; trying the next candidate\n");
+				// NOTHING RAN, SO NOTHING IS SPENT AND NOTHING IS GIVEN BACK: the count stands, and so do an
+				// operator's one attempt and a sleep's free one, for the candidate that does start.
 				node.candidate += 1;
-				// AN OPERATOR'S BUDGET SURVIVES A CANDIDATE THAT NEVER STARTED - see
-				// `Node::retry_once` (2026-09-01). Resetting here unconditionally handed the NEXT
-				// candidate a full automatic budget, so one `retry` on a device whose first artifact
-				// is missing opened three attempts on the second. Nothing ran, so the operator's one
-				// attempt is not spent; what must not happen is it turning back into the automatic
-				// budget the operator request must not replace.
-				node.attempt = driver_binding::budget_after_nothing_ran(node.retry_once, node.attempt);
 				continue;
 			};
 			let elf: &[u8] = core::slice::from_raw_parts(mapped as *const u8, size);
@@ -1793,7 +1855,8 @@ unsafe fn start_candidate(node: &mut Node, storage: u64, package: Option<&[u8]>,
 			// nothing, because there was nothing left to start. A device briefly held by a teardown
 			// could therefore exhaust its whole candidate list and never bind - a transient state
 			// made permanent. The cursor stays where it is and the node waits in `Backoff`.
-			if matches!(started, BindStart::Opened | BindStart::WaitingForTheClaim) || node.teardown.is_some() {
+			// NOR IS ONE ITS CHAIN HAD NO TIME FOR: it is started in a later one.
+			if matches!(started, BindStart::Opened | BindStart::WaitingForTheClaim | BindStart::OutOfTime) || node.teardown.is_some() {
 				return;
 			}
 			// It could not even be opened - the claim refused, the spawn refused. `begin_bind` has
@@ -1810,12 +1873,10 @@ unsafe fn start_candidate(node: &mut Node, storage: u64, package: Option<&[u8]>,
 			// names the artifact that WAS read. An operator was told the file is absent about a file
 			// this manager opened, which is the one question M3's cause exists to answer.
 			missing = false;
-			node.candidate += 1;
 			// The same rule as the missing-artifact advance above: a candidate that could not be
-			// STARTED does not spend an operator's one attempt, and must not restore the automatic
-			// budget either. The flag itself is consumed where an attempt actually ends - the two
-			// `Step::NextCandidate` handlers - and when a bind comes online.
-			node.attempt = driver_binding::budget_after_nothing_ran(node.retry_once, node.attempt);
+			// STARTED spends nothing. The operator's flag itself is consumed where an attempt actually
+			// ends - the two `Step::NextCandidate` handlers - and when a bind comes online.
+			node.candidate += 1;
 		}
 	}
 }
@@ -2131,11 +2192,13 @@ struct Recovery {
 	package_bytes: u64,
 	package_len: usize,
 	state: Vec<u8>,
+	// HOW OFTEN AND HOW SOON, which holds from the first bind on: a device that arrives is given its policy with this.
+	rules: Rules,
 }
 
 impl Recovery {
 	fn none() -> Self {
-		Self { storage: 0, key_producer: 0, package_bytes: 0, package_len: 0, state: Vec::new() }
+		Self { storage: 0, key_producer: 0, package_bytes: 0, package_len: 0, state: Vec::new(), rules: Rules::new() }
 	}
 
 	/// The init package's archive, when this program still holds it.
@@ -2175,8 +2238,8 @@ struct Node {
 	incident: Incident,
 	// Latched when BIND is sent; unrelated wakes cannot extend this attempt.
 	ready_deadline: u64,
-	// Automatic attempts spent by this node during this boot; a new incident does not refund them.
-	attempt: u32,
+	// What its automatic binds have cost and what the next one waits for; a new incident refunds none of it.
+	retries: Retries,
 	// The registry candidates left to try, most specific first, and which one is being tried.
 	candidates: Vec<&'static Entry>,
 	candidate: usize,
@@ -2215,8 +2278,8 @@ struct Node {
 	// the same value until something moves the cursor, and the difference only matters on the paths
 	// that rewind it: a retry after exhaustion used to rewind to zero and hand an operator the
 	// registry order instead of the driver they selected, because the preference existed only as a
-	// stored string nothing reread until the next boot. Set by the live `select` verb and by
-	// `load_stored_policy`, which are the two places a preference can come from.
+	// stored string nothing reread until the next boot. Set by the live `select` verb and by what is
+	// stored, which are the two places a preference can come from.
 	preferred: Option<usize>,
 	// One ordered queue. Two nodes are independent; one node never handles two events at once.
 	queue: BindingQueue,
@@ -2260,9 +2323,10 @@ struct Node {
 	// The operator allowance has not yet acquired a claim. Missing/refused candidates retain it.
 	retry_pending: bool,
 	incident_report: Option<Diagnostic>,
-	// WHETHER THAT REPORT HAS BEEN WRITTEN SOMEWHERE THAT OUTLIVES THIS PROGRAM. See
-	// `persist_incidents`: held only here, the snapshot died with the manager that took it.
+	// WHETHER THAT REPORT HAS BEEN WRITTEN SOMEWHERE THAT OUTLIVES THIS PROGRAM, and which report of this node's it is:
+	// held only here, the snapshot died with the manager that took it - see `StoredPolicy`.
 	incident_stored: bool,
+	incident_serial: u64,
 	// AN OPERATOR ASKED FOR ONE MORE ATTEMPT. Consumed by the standing loop - see `PolicyVerb::Retry`.
 	restart_requested: bool,
 	// THE TICK THIS NODE MAY TRY AGAIN AT, 0 for "now". Set by `back_off_until` instead of sleeping,
@@ -2290,6 +2354,8 @@ struct Node {
 	// its Domain and its charged resources in `Stopping` for the rest of the boot, and the device
 	// could not be enabled again.
 	stop_deadline: u64,
+	// How far this binding's side of the conversation has been read and settled - see `Exchange`.
+	exchange: Exchange,
 	// THE SLEEP'S QUESTION OUTSTANDING ON THIS BINDING, and its answer once it came - see `sleep`. An answer nobody
 	// asked for is refused, as an unasked `STOPPED` is.
 	sleep_asked: SleepAsked,
@@ -2305,10 +2371,37 @@ struct Node {
 	// policy that was still on disk.
 	//
 	// Kept apart from `record.state` because the two answer different questions: the state is where
-	// this binding IS, and this is what the operator asked for. An already-online device stays live
-	// until its next bind - taking it down under a running system is not what a stored record asks -
-	// and that next bind is refused.
+	// this binding IS, and this is what the operator asked for. Every bind is refused while it is set,
+	// whatever the state was when it was.
 	disabled_by_policy: bool,
+	// WHICH ARRIVAL IN ITS ROW THIS NODE IS FOR: zero for a device the boot found, and counted from there. A row is
+	// refilled by whatever is plugged in next, and an answer about the device that was there is not about this one.
+	arrival: u64,
+	// The bus said this node's device has gone.
+	departed: bool,
+	// WHAT IS STORED ABOUT ITS DEVICE HAS BEEN ASKED FOR AND NOT ANSWERED. Nothing is started while it is set and nothing
+	// is spent: the device may be one an operator turned off - see `StoredPolicy::admits_bind`.
+	policy_pending: bool,
+}
+
+// WHAT ONE BINDING HAS BEEN ASKED, AND HOW FAR ITS ANSWERS HAVE BEEN READ.
+//
+// REPLACED WHOLE where a binding is installed and where one is taken away, which is what ties every field here to one
+// generation: a stop's delivery, an exit already seen and a channel already read to its end are each about the driver
+// that was running, and none of them may be true of the next one.
+#[derive(Clone, Copy, Default)]
+struct Exchange {
+	// THE OUTCOME OF THE BIND OR THE PLANNED STOP THIS BINDING IS IN IS QUEUED - its answer or its expiry, whichever was
+	// established first. One question has one outcome: a second answer is refused and a later deadline says nothing.
+	settled: bool,
+	// The tick read just before the `STOP` that was delivered. None until one was, and then a `STOPPED` answers nothing.
+	stop_sent: Option<u64>,
+	// ITS PROCESS HAS ENDED and its channel may still hold what it said last - see `node_woke`.
+	exited: bool,
+	// Its channel has been read to its end and that end is queued, so there is nothing more to take from it.
+	ended: bool,
+	// The last pass over its channel stopped with something left on it.
+	unfinished: bool,
 }
 
 // A TEARDOWN THAT HAS BEEN STARTED AND NOT YET CONFIRMED.
@@ -2344,6 +2437,8 @@ struct Teardown {
 	intent: driver_binding::StopIntent,
 	// The tick the binding's end began - where the time the node spends without a driver starts.
 	began_at: u64,
+	// One more failure of a run too long to write each of them down - see `Further::Quietly`.
+	quiet: bool,
 }
 
 // WHAT WAS TRUE WHEN A BINDING WENT WRONG, taken BEFORE the process is gone.
@@ -2382,32 +2477,33 @@ impl Node {
 		// A DEVICE THE FIRMWARE DESCRIBES IS NAMED BY ITS PLATFORM NUMBER - its row - and never by the zero
 		// address it reports, which is the host bridge's.
 		let id = if info.platform.kind == ROW_KIND_PLATFORM { BindingId::platform(index as u32, 0) } else { BindingId::new(info.bus, info.dev, info.func, 0) };
-		Node { id, index, info: *info, record: BindingRecord::new(), restart_requested: false, retry_at: 0, binding: None, offers: Offers::new(), incident: Incident { opened: false, deadline: 0, teardown_reserve: 0 }, ready_deadline: 0, attempt: 0, candidates, candidate: 0, running: None, spent: None, selection_pending: false, preferred: None, queue: BindingQueue::new(), node_request: 0, acpi_granted: (0, 0), needs: needs_of(info), beat: Heartbeat::default(), matched_rule: 0, granted_resources: 0, stop_intent: driver_binding::StopIntent::default(), last_opcode: 0, last_frame_at: 0, bind_at: 0, ended_at: 0, retry_once: false, retry_pending: false, incident_report: None, incident_stored: false, teardown: None, waiting_for_claim: false, stop_deadline: 0, sleep_asked: SleepAsked::None, sleep_answer: None, disabled_by_policy: false }
+		Node { id, index, info: *info, record: BindingRecord::new(), restart_requested: false, retry_at: 0, binding: None, offers: Offers::new(), incident: Incident { opened: false, deadline: 0, teardown_reserve: 0 }, ready_deadline: 0, retries: Retries::default(), candidates, candidate: 0, running: None, spent: None, selection_pending: false, preferred: None, queue: BindingQueue::new(), node_request: 0, acpi_granted: (0, 0), needs: needs_of(info), beat: Heartbeat::default(), matched_rule: 0, granted_resources: 0, stop_intent: driver_binding::StopIntent::default(), last_opcode: 0, last_frame_at: 0, bind_at: 0, ended_at: 0, retry_once: false, retry_pending: false, incident_report: None, incident_stored: false, incident_serial: 0, teardown: None, waiting_for_claim: false, stop_deadline: 0, exchange: Exchange::default(), sleep_asked: SleepAsked::None, sleep_answer: None, disabled_by_policy: false, arrival: 0, departed: false, policy_pending: false }
 	}
 
-	// A manual grant is separate from the automatic count and survives only until one claim.
-	fn has_bind_allowance(&self) -> bool {
-		if self.retry_once { self.retry_pending } else { self.attempt < MAX_AUTOMATIC_ATTEMPTS }
+	// TAKE A BINDING, and with it nothing of the last one's: its exchange starts empty, and so does its watchdog - which is
+	// armed at `READY` and until then holds no ping, no expiry and no count of anyone else's misses.
+	fn install(&mut self, binding: Binding) {
+		self.binding = Some(binding);
+		self.exchange = Exchange::default();
+		self.beat = Heartbeat::default();
 	}
 
-	fn admit_bind_attempt(&mut self, now: u64) -> bool {
-		if self.retry_once {
-			return self.retry_pending && (self.incident.deadline == 0 || now < self.incident.deadline.saturating_sub(self.incident.teardown_reserve));
-		}
-		driver_binding::admit_attempt(&mut self.attempt, MAX_AUTOMATIC_ATTEMPTS, now, self.incident.deadline, self.incident.teardown_reserve)
+	// The process a live binding's end is waited for on, or 0 once it has been seen: a process that has ended is ready for
+	// ever, and what is left to do about it is on the channel.
+	fn awaited_process(&self) -> u64 {
+		self.binding.as_ref().map_or(0, |binding| if self.exchange.exited { 0 } else { binding.process })
 	}
 
-	fn refund_unclaimed_attempt(&mut self) {
-		if !self.retry_once {
-			self.attempt -= 1;
-		}
+	// WHAT WENT WRONG LAST, kept to be shown and to be stored. The one before it is over, stored or not.
+	fn keep_incident(&mut self, report: Diagnostic) {
+		self.incident_report = Some(report);
+		self.incident_stored = false;
+		self.incident_serial += 1;
 	}
 
-	fn claim_admitted(&mut self) {
-		if self.retry_once {
-			self.retry_pending = false;
-		}
-		self.record.attempts = self.record.attempts.saturating_add(1);
+	// Whether this device refuses policy, because the system volume is on it or may be.
+	fn protected(&self, root: driver_binding::SystemRoot) -> bool {
+		root.protects(self.candidates.first().is_some_and(|entry| entry.bootstrap), self.id)
 	}
 
 	// A pre-claim refusal can try another candidate under the same unspent operator grant.
@@ -2541,7 +2637,7 @@ impl Attempt {
 			offers.close_all();
 			out
 		};
-		Teardown { pending, deadline, landed: None, cause: FailureCause::TeardownUnconfirmed, retrying: false, planned_stop: false, intent: driver_binding::StopIntent::Fault, began_at: clock() }
+		Teardown { pending, deadline, landed: None, cause: FailureCause::TeardownUnconfirmed, retrying: false, quiet: false, planned_stop: false, intent: driver_binding::StopIntent::Fault, began_at: clock() }
 	}
 }
 
@@ -3437,14 +3533,24 @@ const SEND_ROOM_TICKS: u64 = 100;
 /// receives in this file that were waits with no end, and it is the same fix - a bound, after which
 /// the answer is `false` and the caller's existing failure path runs.
 fn send_with_room(channel: u64, bytes: &[u8], xfer: u64) -> bool {
+	send_with_room_at(channel, bytes, xfer).is_some()
+}
+
+/// The same send, answering WHEN IT WAS DELIVERED - and None when it was not.
+///
+/// The tick is read immediately before each attempt and only the delivering one's is kept, so it is never later than the
+/// moment the message was queued: an answer to it is stamped at that tick or after, and a frame stamped before it was on
+/// its way already. A tick of zero is a tick.
+fn send_with_room_at(channel: u64, bytes: &[u8], xfer: u64) -> Option<u64> {
 	let deadline = clock().saturating_add(SEND_ROOM_TICKS);
 	loop {
+		let asked = clock();
 		match try_send_outcome(channel, bytes, xfer) {
-			SendOutcome::Delivered => return true,
-			SendOutcome::Failed => return false,
+			SendOutcome::Delivered => return Some(asked),
+			SendOutcome::Failed => return None,
 			SendOutcome::Stalled => {
 				if clock() >= deadline {
-					return false;
+					return None;
 				}
 				yield_now();
 			}
@@ -3466,6 +3572,20 @@ fn offer_frame(channel: u64, opcode: driver_protocol::Opcode, generation: u64, p
 	let mut frame = [0u8; driver_protocol::HEADER_LEN + driver_protocol::MAX_PAYLOAD];
 	let len = encode_frame(&mut frame, opcode, generation, payload);
 	try_send_outcome(channel, &frame[..len], 0)
+}
+
+// Ask a driver to stop, and keep WHEN the question reached it. Every planned stop goes through here - an operator's
+// disable, a lost dependency, a device that left or failed, and the shutdown - because a `STOPPED` is only an answer to a
+// `STOP` that was delivered, whoever asked. Answers whether it was.
+//
+// THE WINDOW OPENS WITH THE QUESTION: what was settled before it was about the bind.
+fn send_stop(node: &mut Node) -> bool {
+	let Some(binding) = &node.binding else { return false };
+	let mut frame = [0u8; driver_protocol::HEADER_LEN + driver_protocol::MAX_PAYLOAD];
+	let len = encode_frame(&mut frame, driver_protocol::Opcode::Stop, node.id.generation, &[]);
+	node.exchange.settled = false;
+	node.exchange.stop_sent = send_with_room_at(binding.channel, &frame[..len], 0);
+	node.exchange.stop_sent.is_some()
 }
 
 // Send one frame, optionally moving one capability with it under `mask`.
@@ -3503,8 +3623,8 @@ fn send_frame(channel: u64, opcode: driver_protocol::Opcode, generation: u64, pa
 // which the crate's own `retryable()` classifies as worth another try. So a transient spawn shortage
 // ended the node permanently, and M3's `Stopping -> Backoff` edge was unreachable from the one place
 // that needed it.
-fn give_up_retryable(record: &mut BindingRecord, txn: &mut Attempt, offers: &mut Offers, pending: &mut Option<Teardown>, deadline: u64, cause: FailureCause, driver_name: &[u8], attempts_left: bool) -> bool {
-	give_up_with_budget(record, txn, offers, pending, deadline, cause, driver_binding::StopIntent::Fault, driver_name, attempts_left && cause.retryable())
+fn give_up_retryable(record: &mut BindingRecord, txn: &mut Attempt, offers: &mut Offers, pending: &mut Option<Teardown>, deadline: u64, cause: FailureCause, driver_name: &[u8], further: Further) -> bool {
+	give_up_with_budget(record, txn, offers, pending, deadline, cause, driver_binding::StopIntent::Fault, driver_name, if cause.retryable() { further } else { Further::No })
 }
 
 // The same, for a node that was asked to stop rather than one that failed.
@@ -3515,12 +3635,12 @@ fn give_up_retryable(record: &mut BindingRecord, txn: &mut Attempt, offers: &mut
 // ignores the intent entirely and ends at `Quarantined`, because what is unknown is whether the
 // device is still live and no intent changes that.
 fn give_up_with(record: &mut BindingRecord, txn: &mut Attempt, offers: &mut Offers, pending: &mut Option<Teardown>, deadline: u64, cause: FailureCause, intent: driver_binding::StopIntent, driver_name: &[u8]) -> bool {
-	give_up_with_budget(record, txn, offers, pending, deadline, cause, intent, driver_name, false)
+	give_up_with_budget(record, txn, offers, pending, deadline, cause, intent, driver_name, Further::No)
 }
 
-// `attempts_left` is what the table's confirmed outcome branches on - see `give_up_retryable`.
+// `further` is what the table's confirmed outcome branches on - see `give_up_retryable`.
 #[allow(clippy::too_many_arguments)]
-fn give_up_with_budget(record: &mut BindingRecord, txn: &mut Attempt, offers: &mut Offers, pending: &mut Option<Teardown>, deadline: u64, cause: FailureCause, intent: driver_binding::StopIntent, driver_name: &[u8], attempts_left: bool) -> bool {
+fn give_up_with_budget(record: &mut BindingRecord, txn: &mut Attempt, offers: &mut Offers, pending: &mut Option<Teardown>, deadline: u64, cause: FailureCause, intent: driver_binding::StopIntent, driver_name: &[u8], further: Further) -> bool {
 	// THE PATH THROUGH THE TABLE DEPENDS ON WHETHER A DEVICE WAS TAKEN, and flattening that was
 	// wrong. `Binding -> Failed` is for a transaction that failed BEFORE the claim; once there
 	// is a device to quieten, the table's only way out is `Binding -> Stopping -> Failed`,
@@ -3539,9 +3659,14 @@ fn give_up_with_budget(record: &mut BindingRecord, txn: &mut Attempt, offers: &m
 	// whatever they say. `Shutdown` answers None: the manager is going away, so there is no next
 	// binding to describe and entering a state nobody will read is a state nobody wrote down for
 	// a reason.
-	teardown.landed = intent.confirmed_lands_at(attempts_left);
+	teardown.landed = intent.confirmed_lands_at(further != Further::No);
 	teardown.retrying = false;
 	teardown.intent = intent;
+	teardown.quiet = further == Further::Quietly;
+	if teardown.quiet {
+		*pending = Some(teardown);
+		return false;
+	}
 	print(b"DeviceManager: ");
 	print_driver_name(driver_name);
 	if intent == driver_binding::StopIntent::Fault {
@@ -3564,12 +3689,22 @@ fn resolve_teardown(node: &mut Node, driver_name: &[u8], now: u64) -> Option<Bin
 	let Some(teardown) = node.teardown.as_mut() else { return None };
 	let mut closes = Syscalls;
 	let deadline = teardown.deadline;
+	// A CONFIRMATION THAT IS THERE IS READ BEFORE THE DEVICE IS CALLED UNCONFIRMED. A wait hands over one ready handle a
+	// pass, the lowest in its set first, so with several drivers failing at once a node late in it is not reached until the
+	// earlier ones are quiet - and its slice was judged by when this manager came round, with the exit and the settled claim
+	// both waiting: a device that had been given back was kept from its driver for the boot.
+	if now >= deadline {
+		teardown.pending.exited |= teardown.pending.process != 0 && poll_ready(teardown.pending.process);
+		if teardown.pending.state.is_none() && teardown.pending.claim != 0 {
+			teardown.pending.state = settled_claim(teardown.pending.claim);
+		}
+	}
 	let confirmed = match teardown.pending.settle(&mut closes, now, deadline)? {
 		driver_binding::Settled::Free => BindingState::Backoff,
 		driver_binding::Settled::Unconfirmed => BindingState::Quarantined,
 	};
 	let (cause, landed, retrying) = (teardown.cause, teardown.landed, teardown.retrying);
-	let (planned_stop, intent, began_at) = (teardown.planned_stop, teardown.intent, teardown.began_at);
+	let (planned_stop, intent, began_at, quiet) = (teardown.planned_stop, teardown.intent, teardown.began_at, teardown.quiet);
 	node.teardown = None;
 	// Cleanup of an empty transaction only proves that this manager owns nothing.
 	// A kernel quarantine observed at acquisition is terminal even when that cleanup succeeds.
@@ -3594,8 +3729,7 @@ fn resolve_teardown(node: &mut Node, driver_name: &[u8], now: u64) -> Option<Bin
 			// carries the cause that describes it rather than the one the stop was labelled with.
 			let report = capture(node, FailureCause::TeardownUnconfirmed);
 			report_incident(driver_name, &report);
-			node.incident_report = Some(report);
-			node.incident_stored = false;
+			node.keep_incident(report);
 		}
 		return Some(BindingState::Quarantined);
 	}
@@ -3609,6 +3743,9 @@ fn resolve_teardown(node: &mut Node, driver_name: &[u8], now: u64) -> Option<Bin
 	if retrying {
 		node.record.move_to(BindingState::Backoff, Some(cause));
 		node.ended_at = began_at;
+		if quiet {
+			return Some(BindingState::Backoff);
+		}
 		print(b"DeviceManager: restarting ");
 		print_driver_name(driver_name);
 		// WHAT ITS CHAIN HAS LEFT, said with it: a recovery the boot's deadline had clamped to under a second looked
@@ -3627,20 +3764,29 @@ fn resolve_teardown(node: &mut Node, driver_name: &[u8], now: u64) -> Option<Bin
 		Some(landed) if node.record.move_to(landed, Some(cause)) => landed,
 		_ => node.record.state,
 	};
+	if quiet && state == BindingState::Backoff {
+		return Some(state);
+	}
 	print(b"DeviceManager: ");
 	print_driver_name(driver_name);
 	print(b" - the node is ");
 	print(state.name());
+	// A FAILURE ANOTHER BIND COULD HAVE CHANGED, AND THERE IS NONE LEFT: said apart from one that ended the device by itself.
+	if state == BindingState::Failed && cause.retryable() && node.allowance(now).is_none() {
+		print(b": ");
+		print(service_logic::restart_schedule::Over::Spent.text().as_bytes());
+	}
 	print(b"\n");
 	Some(state)
 }
 
 // GIVE THE ATTEMPT BACK AND TRY AGAIN. Answers false when the teardown did not confirm, which ends
 // the node rather than rebinding over a device that may still be writing to memory.
-fn retry_or_quarantine(txn: &mut Attempt, offers: &mut Offers, pending: &mut Option<Teardown>, deadline: u64, cause: FailureCause) {
+fn retry_or_quarantine(txn: &mut Attempt, offers: &mut Offers, pending: &mut Option<Teardown>, deadline: u64, cause: FailureCause, quiet: bool) {
 	let mut teardown = txn.begin_teardown(offers, deadline);
 	teardown.cause = cause;
 	teardown.retrying = true;
+	teardown.quiet = quiet;
 	*pending = Some(teardown);
 }
 
@@ -3672,17 +3818,58 @@ const WAIT_CHANNEL: u8 = 0;
 const WAIT_EXIT: u8 = 1;
 const WAIT_CLAIM: u8 = 2;
 
-fn tick_handshakes(nodes: &mut [Node], mut soonest: u64) -> u64 {
-	let now = clock();
-	for node in nodes.iter_mut().filter(|node| node.binding.is_some() && node.record.state == BindingState::Binding) {
-		if driver_binding::handshake_expired(node.record.state, node.ready_deadline, now) {
-			node.push(BindingEvent::TimedOut { generation: node.id.generation });
-		}
-		if node.ready_deadline != 0 && (soonest == 0 || node.ready_deadline < soonest) {
-			soonest = node.ready_deadline;
+// WHEN THE NEXT BIND WINDOW CLOSES, for the wait to come back at.
+//
+// IT EXPIRES NOTHING. It used to queue a timeout for every window the clock had passed, and the clock passing one is no
+// evidence that nothing came: the answer may have arrived while this program was starting another driver, and be waiting
+// unread. The wake is a reason to look at the channel again, and `drain_channel` is where looking decides.
+fn tick_handshakes(nodes: &[Node], mut soonest: u64) -> u64 {
+	for node in nodes.iter().filter(|node| node.binding.is_some() && node.record.state == BindingState::Binding) {
+		let due = window_of(node);
+		if due != 0 && (soonest == 0 || due < soonest) {
+			soonest = due;
 		}
 	}
 	soonest
+}
+
+// THE STATE A RELEASED CLAIM ENDED IN, or None while it has not: a read that failed, or one that says the release has not
+// settled after the handle signalled, is neither a terminal state nor a confirmation, and a teardown that cannot learn one
+// ends at its deadline.
+fn settled_claim(claim: u64) -> Option<u32> {
+	device_claim_info(claim).ok().filter(|info| info.settled != 0).map(|info| info.state)
+}
+
+// WHAT A WAKE ON ONE OF A NODE'S OWN HANDLES MEANS, in the one place both loops ask.
+//
+// AN EXIT IS READ AFTER THE CHANNEL AND NOT INSTEAD OF IT. A wait over several handles looks at them one after another, so
+// a driver that says its last word and goes between two of those looks is reported by its process and not by its channel -
+// and its answer to a stop, or its reason for refusing the bind, is still queued. Taken as `Exited` there and then, a clean
+// stop was recorded as a driver that died and a refusal lost its cause. So the exit of a LIVE binding is remembered and
+// queued by the pass that finds nothing left to read; one that arrives for a teardown is the confirmation it waits for.
+fn node_woke(node: &mut Node, kind: u8, handle: u64, buf: &mut [u8]) {
+	let generation: u64 = node.id.generation;
+	match kind {
+		WAIT_CLAIM => {
+			// THE OTHER HALF OF THE TEARDOWN. Read once the wait has woken, which is what the claim
+			// handle is waitable for - a manager on one `wait_any` loop cannot spin on a status.
+			//
+			if let Some(state) = settled_claim(handle) {
+				node.push(BindingEvent::ClaimSettled { generation, state });
+			}
+		}
+		WAIT_EXIT if node.binding.is_some() && node.teardown.is_none() => {
+			node.exchange.exited = true;
+			drain_channel(node, buf);
+		}
+		WAIT_EXIT => {
+			node.push(BindingEvent::Exited { generation });
+		}
+		// A READABLE CHANNEL IS DRAINED, not read once. Several frames can be waiting - a driver
+		// sends its offers and its `READY` back to back - and taking one per wait would cost a
+		// syscall per frame and reorder nothing.
+		_ => drain_channel(node, buf),
+	}
 }
 
 // Wait for one thing to happen anywhere, and queue it on the node it belongs to.
@@ -3693,9 +3880,7 @@ fn pump(nodes: &mut [Node], in_flight_from: usize, catalogue: &mut Catalogue, bu
 	// flight changes every pass.
 	let mut handles: [u64; abi::MAX_WAIT_HANDLES] = [0; abi::MAX_WAIT_HANDLES];
 	let mut owner: [usize; abi::MAX_WAIT_HANDLES] = [0; abi::MAX_WAIT_HANDLES];
-	let mut is_process: [bool; abi::MAX_WAIT_HANDLES] = [false; abi::MAX_WAIT_HANDLES];
-	// WHAT EACH READY HANDLE MEANS. `is_process` answered two questions with one bool while
-	// there were only two kinds of handle in the set; a claim is a third.
+	// What each ready handle means - see `node_woke`.
 	let mut kind: [u8; abi::MAX_WAIT_HANDLES] = [WAIT_CHANNEL; abi::MAX_WAIT_HANDLES];
 	let mut set: usize = 0;
 	// The earliest deadline anywhere, so the wait ends when the FIRST node runs out rather than
@@ -3743,14 +3928,12 @@ fn pump(nodes: &mut [Node], in_flight_from: usize, catalogue: &mut Catalogue, bu
 			if teardown.pending.process != 0 && !teardown.pending.exited {
 				handles[set] = teardown.pending.process;
 				owner[set] = at;
-				is_process[set] = true;
 				kind[set] = WAIT_EXIT;
 				set += 1;
 			}
 			if teardown.pending.claim != 0 && teardown.pending.state.is_none() && set < abi::MAX_WAIT_HANDLES {
 				handles[set] = teardown.pending.claim;
 				owner[set] = at;
-				is_process[set] = false;
 				kind[set] = WAIT_CLAIM;
 				set += 1;
 			}
@@ -3762,20 +3945,24 @@ fn pump(nodes: &mut [Node], in_flight_from: usize, catalogue: &mut Catalogue, bu
 		let Some(binding) = &node.binding else { continue };
 		handles[set] = binding.channel;
 		owner[set] = at;
-		is_process[set] = false;
 		kind[set] = WAIT_CHANNEL;
 		set += 1;
-		if binding.process != 0 {
-			handles[set] = binding.process;
+		let process: u64 = node.awaited_process();
+		if process != 0 {
+			handles[set] = process;
 			owner[set] = at;
-			is_process[set] = true;
 			kind[set] = WAIT_EXIT;
 			set += 1;
 		}
-		let deadline: u64 = if node.record.state == BindingState::Binding { node.ready_deadline } else { node.stop_deadline };
-		if soonest == 0 || deadline < soonest {
+		let deadline: u64 = window_of(node);
+		if deadline != 0 && (soonest == 0 || deadline < soonest) {
 			soonest = deadline;
 		}
+	}
+	// A CHANNEL WHOSE LAST PASS STOPPED SHORT IS LOOKED AT AGAIN BEFORE ANYTHING SLEEPS. The wait below still runs, with no
+	// time to spend, so the handles that are ready have their turn too.
+	if nodes.iter().any(|node| node.exchange.unfinished) {
+		soonest = clock().max(1);
 	}
 	// A NODE PARKED ON SOMEBODY ELSE'S RELEASE IS WORK IN FLIGHT WITH NO HANDLE TO WAIT ON.
 	//
@@ -3785,14 +3972,16 @@ fn pump(nodes: &mut [Node], in_flight_from: usize, catalogue: &mut Catalogue, bu
 	// to do", and the loop returned for the last time with the node still parked: the re-read
 	// `BindStart::WaitingForTheClaim` promises was never performed by anything. The wait such a
 	// node needs is a DEADLINE rather than a handle, so it is one here.
-	let parked: Option<u64> = nodes.iter().skip(in_flight_from).filter(|node| node.record.state == BindingState::Backoff && node.retry_at != 0).map(|node| node.retry_at).min();
+	//
+	// NOT A NODE WHOSE NEXT BIND IS THE STANDING LOOP'S: this pass ends without it - see `Retries::carried`.
+	let parked: Option<u64> = nodes.iter().skip(in_flight_from).map(Node::retry_due_in_this_pass).filter(|due| *due != 0).min();
 	if let Some(due) = parked
 		&& (soonest == 0 || due < soonest)
 	{
 		soonest = due;
 	}
 	if set == 0 {
-		if nodes.iter().skip(in_flight_from).any(|node| node.restart_requested) || settle_dependencies(nodes, catalogue) > 0 {
+		if nodes.iter().skip(in_flight_from).any(|node| node.restart_requested && !node.retries.carried) || settle_dependencies(nodes, catalogue) > 0 {
 			return true;
 		}
 		// Nothing to wake ON, so the deadline IS the wait. Bounded by the kernel's own latched
@@ -3806,44 +3995,21 @@ fn pump(nodes: &mut [Node], in_flight_from: usize, catalogue: &mut Catalogue, bu
 	}
 	let ready: i64 = wait_any(&handles[..set], soonest);
 	if ready < 0 {
-		tick_handshakes(nodes, soonest);
+		// A timer wake says nothing about any one node: the next pass looks at every channel again, and that is what a
+		// deadline is judged by. An invalid wait set is another matter - it cannot supervise its bindings at all.
 		if ready != abi::ERR_TIMED_OUT {
-			// An invalid wait set cannot supervise its bindings. Actual timer wakes only
-			// expire each node's own deadline, including heartbeat and teardown timers.
-			for node in nodes.iter_mut().skip(in_flight_from).filter(|node| node.in_flight()) {
-				node.push(BindingEvent::TimedOut { generation: node.id.generation });
+			for node in nodes.iter_mut().skip(in_flight_from).filter(|node| node.in_flight() && !node.exchange.settled) {
+				if node.push(BindingEvent::TimedOut { generation: node.id.generation }) {
+					node.exchange.settled = true;
+				}
 			}
 		}
 		return true;
 	}
 	let at: usize = ready as usize;
-	if at >= set {
-		return true;
+	if at < set {
+		node_woke(&mut nodes[owner[at]], kind[at], handles[at], buf);
 	}
-	let which: usize = owner[at];
-	if kind[at] == WAIT_CLAIM {
-		// THE OTHER HALF OF THE TEARDOWN. Read once the wait has woken, which is what the claim
-		// handle is waitable for - a manager on one `wait_any` loop cannot spin on a status.
-		let generation: u64 = nodes[which].id.generation;
-		let state: u32 = match device_claim_info(handles[at]) {
-			Ok(info) if info.settled != 0 => info.state,
-			// A read that failed, or one that says the release has not settled after the handle
-			// signalled: neither is a terminal state, and a teardown that cannot learn one ends
-			// at its deadline rather than being called confirmed.
-			_ => return true,
-		};
-		nodes[which].push(BindingEvent::ClaimSettled { generation, state });
-		return true;
-	}
-	if is_process[at] {
-		let generation: u64 = nodes[which].id.generation;
-		nodes[which].push(BindingEvent::Exited { generation });
-		return true;
-	}
-	// A READABLE CHANNEL IS DRAINED, not read once. Several frames can be waiting - a driver
-	// sends its offers and its `READY` back to back - and taking one per wait would cost a
-	// syscall per frame and reorder nothing.
-	drain_channel(&mut nodes[which], buf);
 	true
 }
 
@@ -3851,54 +4017,113 @@ fn pump(nodes: &mut [Node], in_flight_from: usize, catalogue: &mut Catalogue, bu
 // slot, so draining until Empty would let it prevent all other supervision from running.
 const MAX_DRIVER_FRAMES_PER_PASS: usize = 64;
 
+// THE DEADLINE OF WHAT THIS BINDING HAS BEEN ASKED AND HAS NOT ANSWERED, or 0 when nothing is owed.
+//
+// One question at a time, and the state says which: its bind while it is `Binding`, the outstanding ping while it is
+// `Online`, its stop while it is `Stopping`. A question whose outcome is queued is owed nothing more.
+fn window_of(node: &Node) -> u64 {
+	match node.record.state {
+		BindingState::Binding if !node.exchange.settled => node.ready_deadline,
+		BindingState::Online if node.beat.awaiting() => node.beat.wake_at(),
+		BindingState::Stopping if !node.exchange.settled => node.stop_deadline,
+		_ => 0,
+	}
+}
+
+// CLOSE THE WINDOW OF WHATEVER THIS BINDING WAS ASKED, if `evidence` says nothing came inside it.
+//
+// `evidence` IS NEVER SIMPLY THE TIME - see `driver_binding::window_closed`: it is the tick read before a poll that found
+// nothing, or the stamp of the first frame nobody has judged yet. Every deadline a driver is held to on this channel is
+// decided here and nowhere else, so none of them can be decided by a clock while the answer waits unread.
+fn expire_window(node: &mut Node, evidence: u64) {
+	match node.record.state {
+		BindingState::Binding => {
+			if node.binding.is_some() && !node.exchange.settled && driver_binding::handshake_expired(node.record.state, node.ready_deadline, evidence) && node.push(BindingEvent::TimedOut { generation: node.id.generation }) {
+				node.exchange.settled = true;
+			}
+		}
+		BindingState::Online => expire_heartbeat(node, evidence),
+		BindingState::Stopping => expire_planned_stop(node, evidence),
+		_ => {}
+	}
+}
+
 // Establish an elapsed deadline before any later frame can renew it or fill the event queue.
 // Only the Online binding owns this watchdog; rebind and planned stop have their own deadlines.
-fn expire_heartbeat(node: &mut Node, now: u64) {
-	if node.record.state == BindingState::Online && node.binding.is_some() && node.beat.expire(now) && node.push(BindingEvent::Wedged { generation: node.id.generation }) {
+fn expire_heartbeat(node: &mut Node, evidence: u64) {
+	if node.record.state == BindingState::Online && node.binding.is_some() && node.beat.expire(evidence) && node.push(BindingEvent::Wedged { generation: node.id.generation }) {
 		node.beat.expiry_queued();
 	}
 }
 
-// Queue a bounded batch; any remaining frames stay readable for the central loop's next pass.
+// Read what this binding's driver has said, and settle what it was asked by WHEN IT ANSWERED.
+//
+// THE FRAMES FIRST AND THE DEADLINE AFTER THEM was the order this was corrected to once already, when a deadline checked
+// before the read put a timeout in the queue AHEAD of an answer sitting in the channel - and the manager reported a driver
+// that "never answered its bind at all" while holding the sentence it had answered with (measured on the q35 chipset's
+// built-in SATA controller: two full bind windows waited out for a refusal given twice).
+//
+// THE ORDER WAS NOT ENOUGH, because the time an answer was given was still the time it was READ. This program is one
+// thread, and between two waits it starts drivers and takes others down, each a matter of seconds on a slow machine.
+// Measured after a resume on riscv64: a `READY` read 1.7 s after it was sent, three ticks past its deadline, and the
+// network driver was torn down for never having answered. The kernel stamps each message as it is queued, so what is judged
+// is the arrival; the clock says when to look, and what was found is what decides (`expire_window`).
+//
+// THE LAST PASS STOPPING SHORT IS REMEMBERED, for the loops to come back before they sleep: a cut-off pass has proved
+// nothing about silence, and what is left may be the answer.
 fn drain_channel(node: &mut Node, buf: &mut [u8]) {
-	let now = clock();
-	expire_heartbeat(node, now);
-	expire_planned_stop(node, now);
-	// THE FRAMES FIRST AND THE DEADLINE AFTER THEM, WHICH IS THE ORDER THE TWO ACTUALLY HAPPENED IN.
-	//
-	// This checked the bind deadline BEFORE reading the channel, so on the pass where the deadline
-	// fell the timeout went into the queue AHEAD of an answer that was already sitting in the
-	// channel, unread. The queue is drained in order, so the timeout was acted on and the answer was
-	// then an event outside its binding phase - and the manager reported a driver that "never
-	// answered its bind at all" while holding, in its own buffer, the sentence it had answered with.
-	//
-	// A DEADLINE IS ABOUT SILENCE, AND THERE IS NO SILENCE WHEN THE ANSWER HAS ARRIVED. The incident
-	// this produced even carried the contradiction: `last opcode 5 4 tick(s) ago` - a terminal frame,
-	// four ticks before the timeout that said nothing had been said.
-	//
-	// Measured on the q35 chipset's built-in SATA controller, which carries only an ATAPI device:
-	// the AHCI driver refused it with `unsupported-device` on both attempts, and the boot spent two
-	// full bind windows waiting each time.
-	drain_frames(node, buf);
-	if driver_binding::handshake_expired(node.record.state, node.ready_deadline, clock()) {
-		node.push(BindingEvent::TimedOut { generation: node.id.generation });
-	}
+	let finished = drain_frames(node, buf);
+	node.exchange.unfinished = !finished;
 }
 
-// Queue a bounded batch of this binding's frames; any left stay readable for the next pass.
-fn drain_frames(node: &mut Node, buf: &mut [u8]) {
-	let Some(binding) = &node.binding else { return };
+// Queue a bounded batch of this binding's frames. Answers whether its channel was read to where it ends now; the frames a
+// pass leaves behind stay readable for the next one.
+fn drain_frames(node: &mut Node, buf: &mut [u8]) -> bool {
+	let Some(binding) = &node.binding else { return true };
 	let (channel, generation): (u64, u64) = (binding.channel, node.id.generation);
+	if node.exchange.ended {
+		return true;
+	}
+	// An expiry already established and refused by a full queue goes in front of anything this pass reads.
+	expire_window(node, 0);
 	for _ in 0..MAX_DRIVER_FRAMES_PER_PASS {
-		let frame = try_recv_caps(channel, buf);
-		let (len, handles) = match frame {
-			PolledCaps::Message { len, handles } => (len, handles),
-			PolledCaps::Empty => return,
-			PolledCaps::Closed => {
-				node.push(BindingEvent::Closed { generation });
-				return;
+		// ROOM FOR WHAT ONE FRAME CAN RAISE, BEFORE IT IS TAKEN: its own event, and the expiry its stamp may prove. A
+		// frame taken into a full queue is an answer lost by the only program that was waiting for it, and the wait would
+		// then run to a deadline about an answer already given. Left on the channel it is there after the older events
+		// are.
+		if node.queue.room() < 2 {
+			return false;
+		}
+		// THE CLOCK BEFORE THE POLL, so that finding nothing means nothing came up to this tick.
+		let sampled: u64 = clock();
+		let (len, handles, arrived) = match try_recv_caps_stamped(channel, buf) {
+			PolledStamped::Message { len, handles, arrived } => (len, handles, arrived),
+			PolledStamped::Empty => {
+				// THE LAST THING A DEAD PROCESS SAID HAS BEEN READ, so its end is what comes next - once, and with no
+				// verdict about a deadline beside it: a driver that is gone is not one that is slow.
+				if node.exchange.exited {
+					node.push(BindingEvent::Exited { generation });
+					node.exchange.ended = true;
+					return true;
+				}
+				expire_window(node, sampled);
+				// THE DEADLINE CAME AFTER THAT CLOCK WAS READ, so the poll says nothing about it. Once more, with a clock
+				// that can.
+				if driver_binding::window_closed(window_of(node), clock()) {
+					continue;
+				}
+				return true;
+			}
+			PolledStamped::Closed => {
+				node.push(if node.exchange.exited { BindingEvent::Exited { generation } } else { BindingEvent::Closed { generation } });
+				node.exchange.ended = true;
+				return true;
 			}
 		};
+		// THE FIRST FRAME PAST THE DEADLINE CLOSES THE WINDOW BEFORE IT IS LOOKED AT, whatever it is: everything that came
+		// earlier has been read by now and none of it was the answer. Traffic is not an answer, and a driver that keeps
+		// talking about something else is as silent about this as one that says nothing.
+		expire_window(node, arrived);
 		let refuse = |handles: &wire::Handles| {
 			for &handle in handles.as_slice() {
 				close(handle);
@@ -3917,8 +4142,7 @@ fn drain_frames(node: &mut Node, buf: &mut [u8]) {
 		// WHEN THIS DRIVER LAST SAID ANYTHING, for the capture. Recorded on the way past rather
 		// than reconstructed later: after the process is gone there is nobody to ask.
 		node.last_opcode = header.opcode as u16;
-		node.last_frame_at = clock();
-		expire_heartbeat(node, node.last_frame_at);
+		node.last_frame_at = arrived;
 		match header.opcode {
 			// A DRIVER SENDING `CONNECT` IS SENDING THE MANAGER'S OWN FRAME BACK. This is
 			// manager-to-driver and nothing else; a frame arriving here under it is refused with
@@ -3941,41 +4165,13 @@ fn drain_frames(node: &mut Node, buf: &mut [u8]) {
 			}
 			driver_protocol::Opcode::Ready => {
 				if driver_protocol::decode_ready(header.payload(buf)).is_ok() {
-					// Draining can cross the deadline after its initial check. Receipt decides
-					// admission; a timely READY already queued keeps its position before expiry.
-					if driver_binding::handshake_expired(node.record.state, node.ready_deadline, node.last_frame_at) {
-						node.push(BindingEvent::TimedOut { generation });
-					} else {
-						// THE WINDOW THIS DRIVER TOOK, printed on the ordinary path rather than only
-						// when something failed. The timer runs at 100 Hz on every architecture, so
-						// a tick is ten milliseconds and this is the number a driver item records
-						// for this target.
-						if node.bind_at != 0 {
-							let mut line = [0u8; 96];
-							let mut n = 0;
-							for byte in b"DeviceManager: bind window " {
-								line[n] = *byte;
-								n += 1;
-							}
-							let name = node.driver_name();
-							for byte in name.iter().take(24) {
-								line[n] = *byte;
-								n += 1;
-							}
-							for byte in b" = " {
-								line[n] = *byte;
-								n += 1;
-							}
-							let mut number = [0u8; 20];
-							let digits = decimal(clock().saturating_sub(node.bind_at), &mut number);
-							line[n..n + digits].copy_from_slice(&number[..digits]);
-							n += digits;
-							for byte in b" tick(s) from BIND to READY\n" {
-								line[n] = *byte;
-								n += 1;
-							}
-							print(&line[..n]);
-						}
+					let answers = node.record.state == BindingState::Binding && !node.exchange.settled;
+					// LATE IS NOT SILENT, and the two are reported apart: this driver answered, by this much too late.
+					let late = (node.record.state == BindingState::Binding && driver_binding::window_closed(node.ready_deadline, arrived)).then(|| arrived.saturating_sub(node.ready_deadline));
+					if node.bind_at != 0 && (answers || late.is_some()) {
+						report_bind_window(node, arrived, late);
+					}
+					if answers {
 						// AND, AFTER A RESTART, HOW LONG THE NODE WAS WITHOUT A DRIVER: from the tick its last driver's end
 						// began - the teardown, the backoff and this bind together - which is the recovery a driver item
 						// records and the one figure no other line gives.
@@ -3989,7 +4185,11 @@ fn drain_frames(node: &mut Node, buf: &mut [u8]) {
 							print(b" tick(s) after its last driver ended\n");
 							node.ended_at = 0;
 						}
-						node.push(BindingEvent::Ready { generation });
+						node.exchange.settled = node.push(BindingEvent::Ready { generation });
+					} else if late.is_none() {
+						print(b"DeviceManager: ");
+						print_driver_name(node.driver_name());
+						print(b" said it was ready and no bind was waiting for it; the frame is refused\n");
 					}
 				}
 			}
@@ -4017,21 +4217,24 @@ fn drain_frames(node: &mut Node, buf: &mut [u8]) {
 				print_driver_name(node.driver_name());
 				print(b" answered its bind with a refusal - ");
 				print(code.name());
-				if !node.push(BindingEvent::Failed { generation, code }) {
-					print(b" (and the binding's event queue would not take it)");
+				// THE FIRST ANSWER INSIDE THE WINDOW IS THE ANSWER. A refusal behind a `READY`, or past the deadline, is
+				// said with the code it carried and changes nothing.
+				if node.record.state == BindingState::Binding && !node.exchange.settled {
+					node.exchange.settled = node.push(BindingEvent::Failed { generation, code });
+				} else {
+					print(b" (and that bind was already answered or out of time)");
 				}
 				print(b"\n");
 			}
 			driver_protocol::Opcode::Pong => {
-				// Receipt is the observable deadline boundary: queued frames carry no trusted
-				// arrival timestamp. Settle a timely answer immediately so later lifecycle
-				// processing cannot expire it, and reuse the timestamp already sampled above.
+				// Settled here rather than as an event, by the tick it ARRIVED at, so later lifecycle
+				// processing cannot expire a beat that was answered.
 				//
 				// A MISMATCH STILL BECOMES AN EVENT, because that is the case worth reporting: a
 				// duplicate, one from an earlier round, or a number nobody asked with does NOT
 				// reset the watchdog, and saying so is the whole difference from `rt::heartbeat`.
 				if let Ok(sequence) = driver_protocol::decode_sequence(header.payload(buf)) {
-					if node.record.state == BindingState::Online && node.beat.answered(sequence, node.last_frame_at, driver_protocol::heartbeat_period(node.beat.deadline())) {
+					if node.record.state == BindingState::Online && node.beat.answered(sequence, arrived, driver_protocol::heartbeat_period(node.beat.deadline())) {
 					} else {
 						node.push(BindingEvent::Ponged { generation, sequence });
 					}
@@ -4044,11 +4247,14 @@ fn drain_frames(node: &mut Node, buf: &mut [u8]) {
 				// planned stop is a state this manager put the node INTO; an unsolicited frame
 				// claiming one is a driver describing a conversation that did not happen.
 				if node.record.state == BindingState::Stopping && node.stop_intent != driver_binding::StopIntent::Fault {
-					// The receive time decides whether the stop beat its deadline. Expiry must
-					// enter the queue before a late reply, including when draining crossed a tick.
-					expire_planned_stop(node, node.last_frame_at);
-					if node.last_frame_at < node.stop_deadline && node.push(BindingEvent::Stopped { generation }) {
+					// AND ONLY AN ANSWER TO THE `STOP` THAT REACHED IT, INSIDE THE SLICE: a frame already on its way when
+					// the question went certifies nothing about what the driver did with it, and neither does one behind a
+					// question that was never delivered. Refused, it leaves the wait as it was - the answer may still be
+					// behind it.
+					if !node.exchange.settled && driver_binding::answers_in_time(node.exchange.stop_sent, node.stop_deadline, arrived) && node.push(BindingEvent::Stopped { generation }) {
 						// A timely answer is settled even if its queued event is handled later.
+						node.exchange.settled = true;
+						node.exchange.stop_sent = None;
 						node.stop_deadline = 0;
 					} else {
 						print(b"DeviceManager: a late or duplicate STOPPED was refused\n");
@@ -4112,6 +4318,35 @@ fn drain_frames(node: &mut Node, buf: &mut [u8]) {
 			driver_protocol::Opcode::Bind | driver_protocol::Opcode::Resource | driver_protocol::Opcode::Node | driver_protocol::Opcode::NodeAbsent | driver_protocol::Opcode::Suspend | driver_protocol::Opcode::Resume | driver_protocol::Opcode::Pressed => refuse(&handles),
 		}
 	}
+	// THE PASS'S OWN LIMIT, reached with the channel not known to be empty.
+	false
+}
+
+// THE WINDOW THIS DRIVER TOOK, printed on the ordinary path rather than only when something failed. The timer runs at
+// 100 Hz on every architecture, so a tick is ten milliseconds and the first number is the one a driver item records for
+// this target.
+//
+// TWO NUMBERS AND NOT THEIR SUM: how long the driver took, and how long its answer then waited for this program to read
+// it. One figure for both charged a driver for this program's own work. `late` is by how much an answer missed the
+// deadline, and an answer that met it exactly missed it by nothing and is refused all the same.
+fn report_bind_window(node: &Node, arrived: u64, late: Option<u64>) {
+	let (mut took, mut waited, mut missed) = ([0u8; 20], [0u8; 20], [0u8; 20]);
+	let took_len = decimal(arrived.saturating_sub(node.bind_at), &mut took);
+	let waited_len = decimal(clock().saturating_sub(arrived), &mut waited);
+	let missed_len = decimal(late.unwrap_or(0), &mut missed);
+	let refused: [&[u8]; 3] = if late.is_some() { [b", ", &missed[..missed_len], b" tick(s) past its deadline - refused"] } else { [b"", b"", b""] };
+	say_line(&[
+		b"bind window ",
+		node.driver_name(),
+		b" = ",
+		&took[..took_len],
+		b" tick(s) from BIND to READY, read ",
+		&waited[..waited_len],
+		b" tick(s) after it arrived",
+		refused[0],
+		refused[1],
+		refused[2],
+	]);
 }
 
 // One decimal number into `out`, answering how many bytes it wrote.
@@ -4357,28 +4592,6 @@ fn gate_on_requirements(node: &mut Node, entry: &'static Entry, catalogue: &Cata
 	false
 }
 
-// Whether another automatic attempt is allowed: the attempt budget AND the time budget, which are
-// two different budgets and are spent in different places.
-//
-// The table has an edge for each - `Binding -> Failed` when the attempts are spent, `Backoff ->
-// Failed` when the time is - and reading only the first is how a node sits in a backoff whose
-// deadline passed while it slept.
-fn may_try_again(incident: &Incident, attempt: u32) -> bool {
-	// The counter records admitted attempts. A retry spends its count at admission, while
-	// this decision only reserves enough time for the next backoff.
-	attempt < MAX_AUTOMATIC_ATTEMPTS && incident.allows_backoff(BACKOFF_TICKS[(attempt as usize).saturating_sub(1).min(BACKOFF_TICKS.len() - 1)])
-}
-
-// Sleep the backoff before attempt number `attempt` (1-based: the delay before the second attempt
-// is the first of `BACKOFF_TICKS`).
-//
-// `may_try_again` has already established there is room for it, so this only has to say WHEN.
-//
-// A DEADLINE, NOT A SLEEP. This called `sleep_until`, which parks the ONE DeviceManager thread - so a
-// node's 100 ms or 200 ms backoff was 100 ms or 200 ms during which no other node's handshake, exit,
-// heartbeat or catalogue query was looked at. M2's node independence is the whole point of the queue
-// and the multiplexed wait above it, and a sleep in the middle of the loop undoes both. The node
-// records when it may try again and the loop's own wait is bounded by the soonest of them.
 // SPEND THE CANDIDATE THAT ENDED, which is not always the one the cursor is on.
 //
 // Both `Step::NextCandidate` handlers used to do `candidate += 1` directly, and that is only right
@@ -4413,17 +4626,11 @@ fn spend_candidate(node: &mut Node) {
 	// `begin_bind` clearing the flag is what spends it. All three lived in a binary no host test can
 	// run, and both of the corrections recorded above were found by reading rather than by a failure.
 	node.candidate = driver_binding::cursor_after_an_attempt(ran, node.candidate, node.selection_pending);
-	// AND THE ATTEMPT BUDGET IS NOT RESET HERE, WHICH IS THE HALF THAT MADE IT PER CANDIDATE
-	// (corrected 2026-09-04). M5's budget is "at most 3 AUTOMATIC bind attempts per node per boot"
-	// and one absolute deadline "across every attempt on a node"; zeroing the counter on every cursor
-	// advance handed each fallback candidate three more attempts and, through `begin_bind`'s
-	// chain-start test, a fresh absolute window with them. A three-candidate node therefore had nine
-	// attempts and three windows, which is the boot-time multiplication both bounds exist to prevent.
-	//
-	// A candidate that could not RUN still spends nothing - `budget_after_nothing_ran` is where that
-	// is decided and it is untouched - so a fallback list still works for the failures it is for. What
-	// no longer happens is a driver that ran and crashed exhausting its budget and the next entry
-	// starting again as though the node were fresh.
+	// AND THE COUNT IS NOT RESET HERE, WHICH IS THE HALF THAT MADE IT PER CANDIDATE (corrected
+	// 2026-09-04). It is the NODE's, and so is the chain's deadline; zeroing it on every cursor advance
+	// handed each fallback candidate three more attempts and a fresh window with them, which is the
+	// boot-time multiplication both bounds exist to prevent. A candidate that could not RUN spends
+	// nothing, so a fallback list still works for the failures it is for.
 }
 
 // HOW LONG A PLANNED STOP THIS MANAGER ASKED FOR HAS TO BE ANSWERED IN.
@@ -4435,34 +4642,27 @@ fn planned_stop_deadline(node: &Node) -> u64 {
 	clock().saturating_add(node.incident.teardown_reserve.max(driver_protocol::MAX_HEARTBEAT_DEADLINE as u64))
 }
 
-// Latch expiry before reading late acknowledgements. All stop waiters share this event ordering.
-fn expire_planned_stop(node: &mut Node, now: u64) {
-	if node.stop_deadline == 0 || now < node.stop_deadline {
+// A PLANNED STOP THAT RAN OUT OF ITS SLICE IS FORCED, AND SAYS SO (added 2026-09-04). M3: the deadline that expires forces
+// the revocation and never claims the work was flushed. `Wedged` is the event the heartbeat watchdog raises too, so a
+// forced stop takes the one teardown route rather than inventing a second.
+//
+// Every stop comes here through `expire_window`, whoever asked for it and whichever loop is waiting - with evidence of
+// silence rather than a clock, and before a late acknowledgement can be read as a timely one.
+fn expire_planned_stop(node: &mut Node, evidence: u64) {
+	if node.exchange.settled || !driver_binding::window_closed(node.stop_deadline, evidence) {
 		return;
 	}
 	if node.record.state == BindingState::Stopping && node.binding.is_some() {
 		if !node.push(BindingEvent::Wedged { generation: node.id.generation }) {
 			return;
 		}
+		node.exchange.settled = true;
+		node.exchange.stop_sent = None;
 		print(b"DeviceManager: ");
 		print_driver_name(node.driver_name());
 		print(b" did not answer the stop inside its slice; the teardown is FORCED and nothing here says its work was flushed\n");
 	}
 	node.stop_deadline = 0;
-}
-
-fn back_off_until(incident: &Incident, attempt: u32) -> u64 {
-	let index: usize = (attempt as usize).saturating_sub(1).min(BACKOFF_TICKS.len() - 1);
-	let mut until: u64 = clock().saturating_add(BACKOFF_TICKS[index]);
-	// NEVER PAST THE INCIDENT. A backoff is not a reason to overrun the window; if the delay
-	// would end after what is spendable, what is spendable is where it ends.
-	if incident.deadline != 0 {
-		let spendable: u64 = incident.deadline.saturating_sub(incident.teardown_reserve);
-		if until > spendable {
-			until = spendable;
-		}
-	}
-	until
 }
 
 // OPEN THE TRANSACTION AND SEND `BIND`, AND DO NOT WAIT FOR THE ANSWER.
@@ -4497,18 +4697,32 @@ enum BindStart {
 	// claim when `retry_at` comes due. Bounded by the kernel's own latched release deadline, after
 	// which `observe_claim` answers `Terminal` instead and this stops being reachable.
 	WaitingForTheClaim,
+	// Nothing was started and this candidate is NOT spent: its chain has no time left for a bind. The
+	// node waits for one the standing loop opens - see `restarts`.
+	OutOfTime,
+}
+
+// AND ONE THAT TOOK THE DEVICE AND CAME TO NOTHING IS A FAILURE OF THE RUN, counted here once for every way out of it: a
+// claim is what moves the node's generation, and a bind refused before that has run nothing.
+#[allow(clippy::too_many_arguments)]
+fn begin_bind(node: &mut Node, info: &DeviceInfo, elf: &[u8], driver_name: &[u8], key_producer: u64, power: u64, console_input: u64, device_privilege: u64, children: Option<(&mut Catalogue, &[Publisher])>) -> BindStart {
+	let generation: u64 = node.id.generation;
+	let started = open_bind(node, info, elf, driver_name, key_producer, power, console_input, device_privilege, children);
+	if node.id.generation != generation && node.binding.is_none() {
+		node.ended(true, clock());
+	}
+	started
 }
 
 #[allow(clippy::too_many_arguments)]
-fn begin_bind(node: &mut Node, info: &DeviceInfo, elf: &[u8], driver_name: &[u8], key_producer: u64, power: u64, console_input: u64, device_privilege: u64, children: Option<(&mut Catalogue, &[Publisher])>) -> BindStart {
+fn open_bind(node: &mut Node, info: &DeviceInfo, elf: &[u8], driver_name: &[u8], key_producer: u64, power: u64, console_input: u64, device_privilege: u64, children: Option<(&mut Catalogue, &[Publisher])>) -> BindStart {
 	// A STORED DISABLE IS CONSULTED BEFORE EVERY BIND, not applied once when it was read.
 	//
-	// This is the other half of `load_stored_policy`: the record is a desire that outlives any
-	// one binding, so the question "may this device be bound" has to be asked HERE, where a bind
-	// starts, rather than answered once against whatever state the node happened to be in when
-	// ConfigService first answered. Without it a driver that was online when the policy arrived
-	// stayed online - correctly - and then bound again on its next crash, against a record that
-	// was still on disk.
+	// The record is a desire that outlives any one binding, so the question "may this device be
+	// bound" has to be asked HERE, where a bind starts, rather than answered once against whatever
+	// state the node happened to be in when what is stored was read. A driver whose device is
+	// disabled while it runs would otherwise bind again on its next crash, against a record that was
+	// still on disk.
 	if node.disabled_by_policy {
 		node.record.move_to(BindingState::Disabled, None);
 		print(b"DeviceManager: ");
@@ -4520,7 +4734,7 @@ fn begin_bind(node: &mut Node, info: &DeviceInfo, elf: &[u8], driver_name: &[u8]
 	// failed attempts. Expiry does not mean no incident exists. A successful binding,
 	// an operator request, or the next online failure establishes the next incident.
 	if !node.incident.opened {
-		node.incident = Incident::open(driver_binding::Chain::BringUp);
+		node.open_chain(driver_binding::Chain::BringUp);
 	}
 	// THE TEARDOWN SLICE THIS ATTEMPT'S ROLLBACK GETS, computed once from the window rather than
 	// at each failure point - so every exit from this function gives its rollback the same
@@ -4564,7 +4778,7 @@ fn begin_bind(node: &mut Node, info: &DeviceInfo, elf: &[u8], driver_name: &[u8]
 	// `DriverExited` while sending the initial frames are both classified retryable by the crate -
 	// so ending the node permanently on the first transient shortage was the table's
 	// `Stopping -> Backoff` edge being unreachable from the one place that needed it.
-	let attempts_left: bool = !node.retry_once && may_try_again(&node.incident, node.attempt);
+	let further: Further = node.further(node.failures(clock()).saturating_add(1), clock());
 	// The backoff this attempt was waiting out is spent; nothing should wake for it again - and
 	// this attempt IS the re-read a parked node was waiting to make, so the park is over
 	// whatever this attempt turns out to be. The arm below sets it again if the claim is still
@@ -4628,24 +4842,29 @@ fn begin_bind(node: &mut Node, info: &DeviceInfo, elf: &[u8], driver_name: &[u8]
 			// `Backoff` is the state for an attempt that has not started, and `retry_at` is what
 			// the standing loop's wait is bounded by.
 			node.record.move_to(BindingState::Backoff, None);
-			node.retry_at = clock().saturating_add(BACKOFF_TICKS[0]);
+			node.retry_at = clock().saturating_add(CLAIM_RECHECK_TICKS);
 			// AND THE NODE IS MARKED AS PARKED ON THAT RELEASE, which is the half that was
 			// missing (2026-09-01). `retry_at` alone said WHEN to look again and nothing said
 			// that anything should: the node has no binding and no teardown, so `Node::in_flight`
 			// excludes it, `pump` found an empty wait set and answered "nothing in flight", and
-			// the bring-up loop returned with the re-read never performed. On a boot-critical
+			// the bring-up loop returned with the re-read never performed. On a bootstrap
 			// device that is a manager reporting itself online with a zero system-block handle.
 			// See `Node::waiting_for_claim`.
 			node.waiting_for_claim = true;
 			return BindStart::WaitingForTheClaim;
 		}
-		ClaimReadiness::Terminal(cause) => return bind_start_of(give_up_retryable(&mut node.record, &mut txn, &mut node.offers, &mut node.teardown, teardown_deadline, cause, driver_name, attempts_left)),
+		ClaimReadiness::Terminal(cause) => return bind_start_of(give_up_retryable(&mut node.record, &mut txn, &mut node.offers, &mut node.teardown, teardown_deadline, cause, driver_name, further)),
 	}
-	if !node.admit_bind_attempt(clock()) {
+	let Some(admitted) = node.admit_bind_attempt(clock()) else {
+		// THE TIME ENDS A CHAIN AND THE COUNT ENDS THE DEVICE, as `start_candidate` tells them apart before it.
+		if node.allowance(clock()).is_some() {
+			node.record.move_to(BindingState::Backoff, None);
+			node.carry_over();
+			return BindStart::OutOfTime;
+		}
 		node.record.record_failure(FailureCause::HandshakeTimeout);
 		return BindStart::CandidateFailed;
-	}
-	let attempts_left = !node.retry_once && may_try_again(&node.incident, node.attempt);
+	};
 	// THE ENTRY THIS ATTEMPT IS ON, NAMED TO THE KERNEL. A fallback candidate carries its own name
 	// and therefore its own DMA policy, rather than inheriting the first matching row's; the
 	// kernel checks that the name is one the image declares for this device and refuses a stale
@@ -4653,7 +4872,7 @@ fn begin_bind(node: &mut Node, info: &DeviceInfo, elf: &[u8], driver_name: &[u8]
 	let grant: ClaimGrant = match device_claim(node.index, device_privilege, driver_name) {
 		Ok(grant) => grant,
 		Err(errno) => {
-			node.refund_unclaimed_attempt();
+			node.refund_unclaimed_attempt(admitted);
 			// ATTACH can quarantine the device before the syscall publishes any handles.
 			// Its resulting state outranks the errno, which also represents ordinary refusal
 			// or generation retirement. An empty local ledger cannot establish kernel Free.
@@ -4665,10 +4884,12 @@ fn begin_bind(node: &mut Node, info: &DeviceInfo, elf: &[u8], driver_name: &[u8]
 				_ if errno == abi::ERR_ACCESS_DENIED => FailureCause::IommuRequired,
 				_ => FailureCause::ClaimRefused,
 			};
-			return bind_start_of(give_up_retryable(&mut node.record, &mut txn, &mut node.offers, &mut node.teardown, teardown_deadline, cause, driver_name, attempts_left));
+			return bind_start_of(give_up_retryable(&mut node.record, &mut txn, &mut node.offers, &mut node.teardown, teardown_deadline, cause, driver_name, further));
 		}
 	};
 	node.claim_admitted();
+	// WHAT FOLLOWS IF THIS ONE FAILS IS ASKED AGAIN, with what it was admitted on used up.
+	let further: Further = node.further(node.failures(clock()).saturating_add(1), clock());
 	txn.held = driver_binding::Holdings::claimed(grant.claim, driver_protocol::ResourceKind::Device as u16, grant.memory);
 	txn.key = grant.key;
 	node.record.generation = grant.key.generation;
@@ -4677,7 +4898,7 @@ fn begin_bind(node: &mut Node, info: &DeviceInfo, elf: &[u8], driver_name: &[u8]
 	node.id = node.id.rebound(grant.key.generation);
 	let (dm_side, driver_side): (u64, u64) = match channel() {
 		Some(pair) => pair,
-		None => return bind_start_of(give_up_retryable(&mut node.record, &mut txn, &mut node.offers, &mut node.teardown, teardown_deadline, FailureCause::ResourceExhausted, driver_name, attempts_left)),
+		None => return bind_start_of(give_up_retryable(&mut node.record, &mut txn, &mut node.offers, &mut node.teardown, teardown_deadline, FailureCause::ResourceExhausted, driver_name, further)),
 	};
 	txn.held.channel = dm_side;
 	// HELD BY THE TRANSACTION until the spawn consumes it - see `Attempt::driver_side`.
@@ -4697,18 +4918,20 @@ fn begin_bind(node: &mut Node, info: &DeviceInfo, elf: &[u8], driver_name: &[u8]
 	// reports - and a subtree that can be killed as a unit.
 	let domain: i64 = domain_create(u64::MAX, u64::MAX, u64::MAX);
 	if domain < 0 {
-		return bind_start_of(give_up_retryable(&mut node.record, &mut txn, &mut node.offers, &mut node.teardown, teardown_deadline, FailureCause::ResourceExhausted, driver_name, attempts_left));
+		return bind_start_of(give_up_retryable(&mut node.record, &mut txn, &mut node.offers, &mut node.teardown, teardown_deadline, FailureCause::ResourceExhausted, driver_name, further));
 	}
 	txn.held.domain = domain as u64;
 	let process: i64 = spawn_in(elf, driver_side, domain as u64);
 	if process < 0 {
 		// The spawn did NOT take the bootstrap handle - `spawn_prepared_in` says so - so it is
 		// still the transaction's and the rollback closes it.
-		return bind_start_of(give_up_retryable(&mut node.record, &mut txn, &mut node.offers, &mut node.teardown, teardown_deadline, FailureCause::SpawnFailed, driver_name, attempts_left));
+		return bind_start_of(give_up_retryable(&mut node.record, &mut txn, &mut node.offers, &mut node.teardown, teardown_deadline, FailureCause::SpawnFailed, driver_name, further));
 	}
 	// Taken by the spawn: no longer this transaction's to close.
 	txn.held.driver_side = 0;
 	txn.held.process = process as u64;
+	#[cfg(feature = "development")]
+	faults::bound(driver_name, node.index, process as u64);
 	// ASSEMBLE THE RESOURCE LIST BEFORE ANNOUNCING ITS LENGTH.
 	//
 	// `BIND` states how many `RESOURCE` frames follow, and that number is this service's own
@@ -4751,7 +4974,7 @@ fn begin_bind(node: &mut Node, info: &DeviceInfo, elf: &[u8], driver_name: &[u8]
 		let irq: i64 = device_msix_acquire(grant.claim);
 		if irq < 0 {
 			refused(b"an interrupt vector");
-			return bind_start_of(give_up_retryable(&mut node.record, &mut txn, &mut node.offers, &mut node.teardown, teardown_deadline, FailureCause::ResourceExhausted, driver_name, attempts_left));
+			return bind_start_of(give_up_retryable(&mut node.record, &mut txn, &mut node.offers, &mut node.teardown, teardown_deadline, FailureCause::ResourceExhausted, driver_name, further));
 		}
 		txn.holds(driver_protocol::ResourceKind::Irq as u16, irq as u64);
 	}
@@ -4762,7 +4985,7 @@ fn begin_bind(node: &mut Node, info: &DeviceInfo, elf: &[u8], driver_name: &[u8]
 		let line: i64 = device_resource_acquire(grant.claim, abi::RESOURCE_KIND_LINE, 0);
 		if line < 0 {
 			refused(b"its INTx line - the kernel would not bind the function's interrupt");
-			return bind_start_of(give_up_retryable(&mut node.record, &mut txn, &mut node.offers, &mut node.teardown, teardown_deadline, FailureCause::ResourceExhausted, driver_name, attempts_left));
+			return bind_start_of(give_up_retryable(&mut node.record, &mut txn, &mut node.offers, &mut node.teardown, teardown_deadline, FailureCause::ResourceExhausted, driver_name, further));
 		}
 		txn.holds(driver_protocol::ResourceKind::Line as u16, line as u64);
 	}
@@ -4770,7 +4993,7 @@ fn begin_bind(node: &mut Node, info: &DeviceInfo, elf: &[u8], driver_name: &[u8]
 		let sink: i64 = duplicate(key_producer, RIGHT_SEND | RIGHT_TRANSFER);
 		if sink < 0 {
 			refused(b"a key sink - the raw-key channel could not be duplicated");
-			return bind_start_of(give_up_retryable(&mut node.record, &mut txn, &mut node.offers, &mut node.teardown, teardown_deadline, FailureCause::ResourceExhausted, driver_name, attempts_left));
+			return bind_start_of(give_up_retryable(&mut node.record, &mut txn, &mut node.offers, &mut node.teardown, teardown_deadline, FailureCause::ResourceExhausted, driver_name, further));
 		}
 		txn.holds(driver_protocol::ResourceKind::Keys as u16, sink as u64);
 		// AND THE TRUSTED SINK, to these alone: the physical keyboard drivers this system binds - virtio-input and the
@@ -4781,7 +5004,7 @@ fn begin_bind(node: &mut Node, info: &DeviceInfo, elf: &[u8], driver_name: &[u8]
 			let trusted: i64 = duplicate(trusted_producer, RIGHT_SEND | RIGHT_TRANSFER);
 			if trusted < 0 {
 				refused(b"a trusted key sink - the trusted key channel could not be duplicated");
-				return bind_start_of(give_up_retryable(&mut node.record, &mut txn, &mut node.offers, &mut node.teardown, teardown_deadline, FailureCause::ResourceExhausted, driver_name, attempts_left));
+				return bind_start_of(give_up_retryable(&mut node.record, &mut txn, &mut node.offers, &mut node.teardown, teardown_deadline, FailureCause::ResourceExhausted, driver_name, further));
 			}
 			txn.holds(driver_protocol::ResourceKind::TrustedKeys as u16, trusted as u64);
 		}
@@ -4791,7 +5014,7 @@ fn begin_bind(node: &mut Node, info: &DeviceInfo, elf: &[u8], driver_name: &[u8]
 		// nothing else, on a channel nobody else answers on.
 		let Some(connection) = service_connect(power) else {
 			refused(b"a power connection - the power service minted none");
-			return bind_start_of(give_up_retryable(&mut node.record, &mut txn, &mut node.offers, &mut node.teardown, teardown_deadline, FailureCause::ResourceExhausted, driver_name, attempts_left));
+			return bind_start_of(give_up_retryable(&mut node.record, &mut txn, &mut node.offers, &mut node.teardown, teardown_deadline, FailureCause::ResourceExhausted, driver_name, further));
 		};
 		txn.holds(driver_protocol::ResourceKind::SysPower as u16, connection);
 		// The capability that lets those keystrokes reach the console at all. A duplicate
@@ -4800,7 +5023,7 @@ fn begin_bind(node: &mut Node, info: &DeviceInfo, elf: &[u8], driver_name: &[u8]
 			let feed: i64 = duplicate(console_input, RIGHT_TRANSFER);
 			if feed < 0 {
 				refused(b"a console feed - the console input channel could not be duplicated");
-				return bind_start_of(give_up_retryable(&mut node.record, &mut txn, &mut node.offers, &mut node.teardown, teardown_deadline, FailureCause::ResourceExhausted, driver_name, attempts_left));
+				return bind_start_of(give_up_retryable(&mut node.record, &mut txn, &mut node.offers, &mut node.teardown, teardown_deadline, FailureCause::ResourceExhausted, driver_name, further));
 			}
 			txn.holds(driver_protocol::ResourceKind::Console as u16, feed as u64);
 		}
@@ -4812,14 +5035,14 @@ fn begin_bind(node: &mut Node, info: &DeviceInfo, elf: &[u8], driver_name: &[u8]
 	if driver_name == b"acpi_button" {
 		let Some(connection) = service_connect(power) else {
 			refused(b"a power connection - the power service minted none");
-			return bind_start_of(give_up_retryable(&mut node.record, &mut txn, &mut node.offers, &mut node.teardown, teardown_deadline, FailureCause::ResourceExhausted, driver_name, attempts_left));
+			return bind_start_of(give_up_retryable(&mut node.record, &mut txn, &mut node.offers, &mut node.teardown, teardown_deadline, FailureCause::ResourceExhausted, driver_name, further));
 		};
 		txn.holds(driver_protocol::ResourceKind::SysPower as u16, connection);
 		let granted = SLEEP_DOOR.load(core::sync::atomic::Ordering::Relaxed) != 0 || SLEEP_POOL.load(core::sync::atomic::Ordering::Relaxed) != 0;
 		if granted {
 			let Some(connection) = button_sleep_connection() else {
 				refused(b"a sleep connection - ServiceManager minted none");
-				return bind_start_of(give_up_retryable(&mut node.record, &mut txn, &mut node.offers, &mut node.teardown, teardown_deadline, FailureCause::ResourceExhausted, driver_name, attempts_left));
+				return bind_start_of(give_up_retryable(&mut node.record, &mut txn, &mut node.offers, &mut node.teardown, teardown_deadline, FailureCause::ResourceExhausted, driver_name, further));
 			};
 			txn.holds(driver_protocol::ResourceKind::SysSleep as u16, connection);
 		}
@@ -4830,7 +5053,7 @@ fn begin_bind(node: &mut Node, info: &DeviceInfo, elf: &[u8], driver_name: &[u8]
 	if driver_name == b"acpi_power" && info.platform.match_ids().iter().any(|id| id.text() == b"THERMALZONE") {
 		let Some(connection) = service_connect(power) else {
 			refused(b"a power connection - the power service minted none");
-			return bind_start_of(give_up_retryable(&mut node.record, &mut txn, &mut node.offers, &mut node.teardown, teardown_deadline, FailureCause::ResourceExhausted, driver_name, attempts_left));
+			return bind_start_of(give_up_retryable(&mut node.record, &mut txn, &mut node.offers, &mut node.teardown, teardown_deadline, FailureCause::ResourceExhausted, driver_name, further));
 		};
 		txn.holds(driver_protocol::ResourceKind::SysPower as u16, connection);
 	}
@@ -4842,7 +5065,7 @@ fn begin_bind(node: &mut Node, info: &DeviceInfo, elf: &[u8], driver_name: &[u8]
 			let copy: i64 = duplicate(kept, RIGHT_TRANSFER);
 			if copy < 0 {
 				refused(b"the clock source's privilege - it could not be duplicated");
-				return bind_start_of(give_up_retryable(&mut node.record, &mut txn, &mut node.offers, &mut node.teardown, teardown_deadline, FailureCause::ResourceExhausted, driver_name, attempts_left));
+				return bind_start_of(give_up_retryable(&mut node.record, &mut txn, &mut node.offers, &mut node.teardown, teardown_deadline, FailureCause::ResourceExhausted, driver_name, further));
 			}
 			txn.holds(driver_protocol::ResourceKind::ClockSource as u16, copy as u64);
 		}
@@ -4854,7 +5077,7 @@ fn begin_bind(node: &mut Node, info: &DeviceInfo, elf: &[u8], driver_name: &[u8]
 		let range: i64 = device_resource_acquire(grant.claim, abi::RESOURCE_KIND_PORT_RANGE, which);
 		if range < 0 {
 			refused(b"a port range - the kernel would not mint one the row carries");
-			return bind_start_of(give_up_retryable(&mut node.record, &mut txn, &mut node.offers, &mut node.teardown, teardown_deadline, FailureCause::ResourceExhausted, driver_name, attempts_left));
+			return bind_start_of(give_up_retryable(&mut node.record, &mut txn, &mut node.offers, &mut node.teardown, teardown_deadline, FailureCause::ResourceExhausted, driver_name, further));
 		}
 		txn.holds(driver_protocol::ResourceKind::PortRange as u16, range as u64);
 	}
@@ -4866,7 +5089,7 @@ fn begin_bind(node: &mut Node, info: &DeviceInfo, elf: &[u8], driver_name: &[u8]
 			let memory: i64 = device_resource_acquire(grant.claim, abi::RESOURCE_KIND_MMIO, which);
 			if memory < 0 {
 				refused(b"a register window - the kernel would not mint one the row carries");
-				return bind_start_of(give_up_retryable(&mut node.record, &mut txn, &mut node.offers, &mut node.teardown, teardown_deadline, FailureCause::ResourceExhausted, driver_name, attempts_left));
+				return bind_start_of(give_up_retryable(&mut node.record, &mut txn, &mut node.offers, &mut node.teardown, teardown_deadline, FailureCause::ResourceExhausted, driver_name, further));
 			}
 			txn.holds(driver_protocol::ResourceKind::Mmio as u16, memory as u64);
 		}
@@ -4874,7 +5097,7 @@ fn begin_bind(node: &mut Node, info: &DeviceInfo, elf: &[u8], driver_name: &[u8]
 			let line: i64 = device_resource_acquire(grant.claim, abi::RESOURCE_KIND_LINE, which);
 			if line < 0 {
 				refused(b"a wired line - the kernel would not bind one the row carries");
-				return bind_start_of(give_up_retryable(&mut node.record, &mut txn, &mut node.offers, &mut node.teardown, teardown_deadline, FailureCause::ResourceExhausted, driver_name, attempts_left));
+				return bind_start_of(give_up_retryable(&mut node.record, &mut txn, &mut node.offers, &mut node.teardown, teardown_deadline, FailureCause::ResourceExhausted, driver_name, further));
 			}
 			txn.holds(driver_protocol::ResourceKind::Line as u16, line as u64);
 		}
@@ -4885,7 +5108,7 @@ fn begin_bind(node: &mut Node, info: &DeviceInfo, elf: &[u8], driver_name: &[u8]
 			let tap: i64 = device_resource_acquire(grant.claim, abi::RESOURCE_KIND_CONSOLE_TAP, 0);
 			if tap < 0 {
 				refused(b"the console tap - the kernel would not mint the console UART's");
-				return bind_start_of(give_up_retryable(&mut node.record, &mut txn, &mut node.offers, &mut node.teardown, teardown_deadline, FailureCause::ResourceExhausted, driver_name, attempts_left));
+				return bind_start_of(give_up_retryable(&mut node.record, &mut txn, &mut node.offers, &mut node.teardown, teardown_deadline, FailureCause::ResourceExhausted, driver_name, further));
 			}
 			txn.holds(driver_protocol::ResourceKind::ConsoleTap as u16, tap as u64);
 		}
@@ -4898,14 +5121,14 @@ fn begin_bind(node: &mut Node, info: &DeviceInfo, elf: &[u8], driver_name: &[u8]
 		txn.holds(driver_protocol::ResourceKind::Registers as u16, registers as u64);
 	} else if registers != ERR_INVALID {
 		refused(b"its declared registers - the kernel would not mint them");
-		return bind_start_of(give_up_retryable(&mut node.record, &mut txn, &mut node.offers, &mut node.teardown, teardown_deadline, FailureCause::ResourceExhausted, driver_name, attempts_left));
+		return bind_start_of(give_up_retryable(&mut node.record, &mut txn, &mut node.offers, &mut node.teardown, teardown_deadline, FailureCause::ResourceExhausted, driver_name, further));
 	}
 	// AND THE ROW'S CONNECTIONS, a child binding's: each minted SCOPED on its controller's live publication, in the row's
 	// order - the controller serves that one address or line and nothing beside it.
 	if info.platform.kind == ROW_KIND_PLATFORM && !info.platform.connections().is_empty() {
 		let Some((catalogue, publishers)) = children else {
 			refused(b"its connections - they are minted only where the controllers' bindings are in hand");
-			return bind_start_of(give_up_retryable(&mut node.record, &mut txn, &mut node.offers, &mut node.teardown, teardown_deadline, FailureCause::ResourceExhausted, driver_name, attempts_left));
+			return bind_start_of(give_up_retryable(&mut node.record, &mut txn, &mut node.offers, &mut node.teardown, teardown_deadline, FailureCause::ResourceExhausted, driver_name, further));
 		};
 		for (at, connection) in info.platform.connections().iter().enumerate() {
 			match child_connection(catalogue, publishers, info, connection) {
@@ -4914,7 +5137,7 @@ fn begin_bind(node: &mut Node, info: &DeviceInfo, elf: &[u8], driver_name: &[u8]
 					let mut number = [0u8; 20];
 					let n = decimal(at as u64, &mut number);
 					say_line(&[&driver_text(driver_name), b"'s connection ", &number[..n], b" is refused: ", why]);
-					return bind_start_of(give_up_retryable(&mut node.record, &mut txn, &mut node.offers, &mut node.teardown, teardown_deadline, cause, driver_name, attempts_left));
+					return bind_start_of(give_up_retryable(&mut node.record, &mut txn, &mut node.offers, &mut node.teardown, teardown_deadline, cause, driver_name, further));
 				}
 			}
 		}
@@ -4925,13 +5148,13 @@ fn begin_bind(node: &mut Node, info: &DeviceInfo, elf: &[u8], driver_name: &[u8]
 	// declare several and "virtio_console bound it" does not say which applied - the pinned
 	// development console and the ordinary one are the same artifact under two rules.
 	node.matched_rule = node.candidates.get(node.candidate).and_then(|entry| entry.rules.iter().position(|rule| rule.matches(info))).unwrap_or(0) as u32;
-	node.ready_deadline = node.incident.attempt_deadline(node.attempt);
+	node.ready_deadline = node.incident.attempt_deadline(node.failures(clock()).saturating_add(1));
 	node.bind_at = clock();
 	// `BIND` - the device, and the count of what follows. No capability travels with it.
 	let mut payload = [0u8; driver_protocol::MAX_PAYLOAD];
 	let payload_len = driver_protocol::encode_bind(info, resource_count as u16, &mut payload);
 	if !send_frame(dm_side, driver_protocol::Opcode::Bind, grant.key.generation, &payload[..payload_len], 0, 0) {
-		return bind_start_of(give_up_retryable(&mut node.record, &mut txn, &mut node.offers, &mut node.teardown, teardown_deadline, FailureCause::DriverExited, driver_name, attempts_left));
+		return bind_start_of(give_up_retryable(&mut node.record, &mut txn, &mut node.offers, &mut node.teardown, teardown_deadline, FailureCause::DriverExited, driver_name, further));
 	}
 	for index in 0..resource_count {
 		let (kind, handle) = txn.held.resources()[index];
@@ -4946,13 +5169,13 @@ fn begin_bind(node: &mut Node, info: &DeviceInfo, elf: &[u8], driver_name: &[u8]
 		if !send_frame(dm_side, driver_protocol::Opcode::Resource, grant.key.generation, &kind_payload, handle, mask) {
 			// The send did not transfer it, so it is still the transaction's - and so is every
 			// entry after it, which is exactly what the rollback now closes.
-			return bind_start_of(give_up_retryable(&mut node.record, &mut txn, &mut node.offers, &mut node.teardown, teardown_deadline, FailureCause::DriverExited, driver_name, attempts_left));
+			return bind_start_of(give_up_retryable(&mut node.record, &mut txn, &mut node.offers, &mut node.teardown, teardown_deadline, FailureCause::DriverExited, driver_name, further));
 		}
 		txn.handed_over(handle);
 	}
 	// IN FLIGHT. The transaction's holdings become the node's binding, which is what the
 	// central wait watches and what a rollback gives back.
-	node.binding = Some(Binding { domain: txn.held.domain, process: txn.held.process, channel: txn.held.channel, claim: txn.held.claim, key: txn.key });
+	node.install(Binding { domain: txn.held.domain, process: txn.held.process, channel: txn.held.channel, claim: txn.held.claim, key: txn.key });
 	// AND WHICH CANDIDATE IS RUNNING IT. Latched with the binding, from the cursor as it stands
 	// now, so a later `select` cannot change the answer for a driver already started. See
 	// `Node::running`.
@@ -5004,6 +5227,13 @@ fn advance(node: &mut Node, driver_name: &[u8], catalogue: &mut Catalogue) -> St
 		// A Copy event must leave scope before effects can see the admitted payload.
 		let decision = {
 			let Some(popped) = node.pop() else { break };
+			// THE WATCHDOG'S VERDICT ON A DRIVER THAT HAS SINCE BEEN ASKED TO STOP. The state a `Wedged` is reduced in is what
+			// says which question it answers, and one queued while the node was `Online` can be reduced after a stop began -
+			// where it would force a teardown for a slice that has only just opened. The stop's own expiry is queued with its
+			// outcome settled, and this one is not.
+			if matches!(popped, BindingEvent::Wedged { .. }) && node.record.state == BindingState::Stopping && !node.exchange.settled {
+				continue;
+			}
 			// A TEARDOWN TAKES ITS OWN TWO CONFIRMATIONS, AND THE CLOSURE OF THE CHANNEL IT ENDED, AND
 			// NOTHING ELSE.
 			//
@@ -5045,6 +5275,8 @@ fn advance(node: &mut Node, driver_name: &[u8], catalogue: &mut Catalogue) -> St
 			print(b"DeviceManager: an event outside its binding phase was refused\n");
 			continue;
 		};
+		// Whether its lines are not printed. The incident is kept either way.
+		let quiet: bool = node.ends_quietly(cause);
 		match event {
 			// AN OFFER BEFORE `READY` IS HELD; AN OFFER AFTER IT IS PUBLISHED AT ONCE.
 			//
@@ -5131,10 +5363,10 @@ fn advance(node: &mut Node, driver_name: &[u8], catalogue: &mut Catalogue) -> St
 				// sixty, and the first one is never the one that got rate-limited.
 				//
 				// **AND IT IS EVERY DRIVER, NOT ONLY THE VOLUME'S (2026-09-21).** This was narrowed
-				// to `boot_critical` when it was written, on the reasoning that the volume's own
+				// to the bootstrap drivers when it was written, on the reasoning that the volume's own
 				// provider is the one whose teardown removes the ground the recovery stands on.
 				// That reasoning was right about the volume and wrong about the set: the manifest
-				// marks exactly ONE entry `boot-critical`, `virtio_blk`, so the narrowing protected
+				// pinned exactly ONE driver then, `virtio_blk`, so the narrowing protected
 				// one driver and left every other one on the old path.
 				//
 				// MEASURED ON aarch64, A FULL BOOT: `virtio-gpu` and `xhci` each reported READY -
@@ -5218,9 +5450,9 @@ fn advance(node: &mut Node, driver_name: &[u8], catalogue: &mut Catalogue) -> St
 				print(b"DeviceManager: ");
 				print_driver_name(driver_name);
 				print(b" says its device did not come back from the sleep\n");
-				// ITS REBIND IS THE SLEEP'S, NOT A FAULT'S: the attempt it will spend is given back first, so a device that
-				// loses its state at every S3 is bound again after each of them, however many the boot has.
-				node.attempt = driver_binding::budget_for_a_sleep_rebind(node.retry_once, node.attempt);
+				// ITS REBIND IS THE SLEEP'S, NOT A FAULT'S: one bind that is charged to nobody, so a device that loses its
+				// state at every S3 is bound again after each of them, however many the boot has.
+				node.retries.lost_at = Some(clock());
 			}
 			// A CLAIM SETTLING WHEN NO TEARDOWN IS OUTSTANDING. The teardown arm above consumes
 			// these; one arriving here belongs to a teardown that has already been resolved -
@@ -5254,9 +5486,11 @@ fn advance(node: &mut Node, driver_name: &[u8], catalogue: &mut Catalogue) -> St
 						continue;
 					}
 				}
-				// Success ends the incident window, but automatic spending lasts for the boot.
-				// A later online fault opens a fresh window with only the remaining attempts.
+				// Success ends the incident window and not the run of failures: that is over once the device has been
+				// well for as long as its policy asks. A fault before then opens a fresh window with only the
+				// remaining attempts.
 				node.incident.opened = false;
+				node.retries.streak.up(clock());
 				node.ready_deadline = 0;
 				// AND THE OPERATOR'S ONE ATTEMPT SUCCEEDED, so there is nothing left to spend.
 				// A flag left set here would stop the FIRST later crash from trying the next
@@ -5285,11 +5519,13 @@ fn advance(node: &mut Node, driver_name: &[u8], catalogue: &mut Catalogue) -> St
 				// again here: `device-not-responding` and `out-of-memory` are the two a second
 				// attempt can change, and the other three describe a driver that has read its
 				// device and will not drive it however many times it is asked.
-				print(b"DeviceManager: ");
-				print_driver_name(driver_name);
-				print(if code.retryable() { b" reported a retryable failure - " } else { b" reported a permanent failure - " });
-				print(code.name());
-				print(b"\n");
+				if !quiet {
+					print(b"DeviceManager: ");
+					print_driver_name(driver_name);
+					print(if code.retryable() { b" reported a retryable failure - " } else { b" reported a permanent failure - " });
+					print(code.name());
+					print(b"\n");
+				}
 				// Measured on the q35 chipset, which carries a SATA controller with only an ATAPI
 				// device on it.
 			}
@@ -5304,9 +5540,11 @@ fn advance(node: &mut Node, driver_name: &[u8], catalogue: &mut Catalogue) -> St
 				// A DRIVER THAT IS STILL THERE AND HAS NOT ANSWERED, which is the case the
 				// budget exists for: before it, this wait had no end and one silent driver held
 				// the manager - and therefore the boot - for as long as it liked.
-				print(b"DeviceManager: ");
-				print_driver_name(driver_name);
-				print(b" did not report in inside its share of the boot window\n");
+				if !quiet {
+					print(b"DeviceManager: ");
+					print_driver_name(driver_name);
+					print(b" did not report in inside its share of the boot window\n");
+				}
 			}
 		};
 		let Some(cause) = cause else { continue };
@@ -5319,7 +5557,7 @@ fn advance(node: &mut Node, driver_name: &[u8], catalogue: &mut Catalogue) -> St
 		// This ran unconditionally. Naming the cause `Stopped` rather than `DriverExited` made
 		// the label honest and left every SURFACE saying the same wrong thing: `incident()`
 		// answers `present: true` off `incident_report` being set, `lsdev --incident` renders
-		// "nothing has gone wrong here" only for `present: false`, and `persist_incidents` writes
+		// "nothing has gone wrong here" only for `present: false`, and `StoredPolicy` writes
 		// a `device.policy.incident.` row that outlives this program. So an operator who disabled
 		// a device, or a machine that shut one down cleanly, found a stored report of it for the
 		// rest of the boot and the next one. The arm above says in as many words that a planned
@@ -5333,9 +5571,10 @@ fn advance(node: &mut Node, driver_name: &[u8], catalogue: &mut Catalogue) -> St
 		// is captured in `resolve_teardown`, where that failure becomes known.
 		if !planned_stop {
 			let report = capture(node, cause);
-			report_incident(driver_name, &report);
-			node.incident_report = Some(report);
-			node.incident_stored = false;
+			if !quiet {
+				report_incident(driver_name, &report);
+			}
+			node.keep_incident(report);
 		}
 		// EVERYTHING THIS BINDING PUBLISHED GOES WITH IT, and the count is SAID.
 		//
@@ -5345,7 +5584,7 @@ fn advance(node: &mut Node, driver_name: &[u8], catalogue: &mut Catalogue) -> St
 		// know whether the work in flight on those channels completed - reporting silently
 		// would let a reader assume it did.
 		let published = catalogue.withdraw_binding(node.id);
-		if published > 0 {
+		if published > 0 && !quiet {
 			print(b"DeviceManager: ");
 			print_driver_name(driver_name);
 			print(b" went away holding published providers; they are withdrawn and whatever was in flight on them is NOT confirmed\n");
@@ -5354,6 +5593,10 @@ fn advance(node: &mut Node, driver_name: &[u8], catalogue: &mut Catalogue) -> St
 		// TAKEN out of the node first, so an interrupted rollback cannot be re-entered against
 		// handles it has already given back.
 		let Some(binding) = node.binding.take() else { return Step::Done };
+		// WHAT THIS END IS TO THE RUN OF FAILURES, judged by the policy of the driver that ran: one that was asked for is
+		// no failure, however the driver answered.
+		let planned: bool = node.stop_intent != driver_binding::StopIntent::Fault;
+		node.ended(!planned && !planned_stop, clock());
 		// The binding is over, so there is no running candidate any more and the cursor is the
 		// only answer again. See `Node::running`. WHICH ENTRY IT WAS is kept, because the
 		// answer arrives later than this: the teardown resolves on its own confirmations, and
@@ -5364,6 +5607,11 @@ fn advance(node: &mut Node, driver_name: &[u8], catalogue: &mut Catalogue) -> St
 		// forced `Wedged` above. Whatever ended it, the binding is going and there is no longer
 		// a stop outstanding to bound. See `Node::stop_deadline`.
 		node.stop_deadline = 0;
+		// AND ITS EXCHANGE ENDS WITH IT, all but one thing: a process already seen to have ended is half of what the
+		// teardown below waits for, and nobody waits on it again to find out. An end that is QUEUED reaches the teardown
+		// as an event, behind the outcome that started it.
+		let exchange = core::mem::take(&mut node.exchange);
+		let exit_unqueued: bool = exchange.exited && !exchange.ended;
 		let mut txn = binding.into_attempt();
 		// A RECOVERY IS A NEW CHAIN, AND THIS IS WHERE IT STARTS (added 2026-09-04).
 		//
@@ -5371,8 +5619,8 @@ fn advance(node: &mut Node, driver_name: &[u8], catalogue: &mut Catalogue) -> St
 		// next incident". A binding that was ONLINE and has just ended is the beginning of a
 		// recovery, and until now it was judged against whatever window was last opened - the
 		// bring-up's, or `READY`'s, both long expired for a driver that ran for any length of
-		// time. So `may_try_again` refused the first retryable crash for lack of room to back
-		// off, and a healthy driver's first fault ended the device for the boot.
+		// time. So the first retryable crash was refused for lack of room to back off, and a healthy
+		// driver's first fault ended the device for the boot.
 		//
 		// Gated on `Online` and not on the window being expired, because those are different
 		// questions: a bind attempt that fails after its chain's window ran out MUST end the
@@ -5383,7 +5631,7 @@ fn advance(node: &mut Node, driver_name: &[u8], catalogue: &mut Catalogue) -> St
 		// `driver_binding::Chain`: a suspend to RAM resumed ten seconds before the boot's deadline
 		// failed the rebinds of every driver that did not come back from it.
 		if matches!(node.record.state, BindingState::Online | BindingState::Suspended) {
-			node.incident = Incident::open(driver_binding::Chain::Recovery);
+			node.open_chain(driver_binding::Chain::Recovery);
 			// The time window is fresh; previously admitted automatic attempts remain spent.
 		}
 		if let Some(next) = next_state {
@@ -5394,11 +5642,13 @@ fn advance(node: &mut Node, driver_name: &[u8], catalogue: &mut Catalogue) -> St
 		}
 		// A PLANNED STOP IS NEVER RETRIED, whatever the cause reads as: the whole point of
 		// asking a driver to stop is that it stays stopped.
-		let planned: bool = node.stop_intent != driver_binding::StopIntent::Fault;
-		let retryable: bool = !planned && !node.retry_once && cause.retryable() && may_try_again(&node.incident, node.attempt);
+		//
+		// AND ONLY THE COUNT IS ASKED. Whether the chain has the time for it is asked where the device has been given back and
+		// the next bind is due - see `Node::await_retry` - and what it cannot fit waits for a chain of its own.
+		let further: Further = if !planned && cause.retryable() { node.further(node.failures(clock()), clock()) } else { Further::No };
 		let deadline: u64 = node.incident.teardown_deadline();
-		if retryable {
-			retry_or_quarantine(&mut txn, &mut node.offers, &mut node.teardown, deadline, cause);
+		if further != Further::No {
+			retry_or_quarantine(&mut txn, &mut node.offers, &mut node.teardown, deadline, cause, further == Further::Quietly);
 		} else {
 			give_up_with(&mut node.record, &mut txn, &mut node.offers, &mut node.teardown, deadline, cause, node.stop_intent, driver_name);
 		}
@@ -5406,6 +5656,9 @@ fn advance(node: &mut Node, driver_name: &[u8], catalogue: &mut Catalogue) -> St
 		// about a device being quiet, and at this point nothing has observed it go quiet: the
 		// kill has been sent and the release started, and both confirmations are still to come.
 		if let Some(teardown) = node.teardown.as_mut() {
+			if exit_unqueued {
+				teardown.pending.note(BindingEvent::Exited { generation: node.id.generation });
+			}
 			teardown.planned_stop = planned_stop;
 			if planned_stop {
 				teardown.intent = node.stop_intent;
@@ -5425,11 +5678,20 @@ fn advance(node: &mut Node, driver_name: &[u8], catalogue: &mut Catalogue) -> St
 		return match landed {
 			// A confirmed teardown that intends to try again re-opens the transaction from
 			// `Backoff`, which the table allows.
-			BindingState::Backoff if node.record.state == BindingState::Backoff => {
-				node.retry_at = back_off_until(&node.incident, node.attempt);
+			//
+			// WHAT THE POLICY SAYS IS ASKED AGAIN: it may have changed while the device was being given back.
+			BindingState::Backoff if node.record.state == BindingState::Backoff && node.allowance(now).is_some() => {
+				node.await_retry();
 				Step::Again
 			}
-			BindingState::Quarantined => Step::Done,
+			BindingState::Backoff => {
+				node.call_off();
+				Step::NextCandidate
+			}
+			BindingState::Quarantined => {
+				node.call_off();
+				Step::Done
+			}
 			// A TEARDOWN THAT WAS ASKED FOR DID NOT SPEND A CANDIDATE - see `Step::Resting`.
 			// These two landings are where a PLANNED stop ends, and the entry that ran is the
 			// entry the node comes back on: an enable rebinds it and a returning provider
@@ -5457,116 +5719,6 @@ struct CatalogueView<'a> {
 	// the subset is this program's own record of what it minted, and a caller that could be
 	// believed about its kind could name a different one.
 	scope: Scope,
-}
-
-// The operator's endpoint, served by this program and reached only through the one connection
-// PermissionManager mints for the operator path.
-struct PolicyView<'a> {
-	nodes: &'a mut [Node],
-	// A DISABLE ON A RUNNING BINDING HAS TO WITHDRAW WHAT IT PUBLISHED before it asks the driver to
-	// finish, so the verb needs the catalogue - see `apply_policy`.
-	catalogue: &'a mut Catalogue,
-	// This program's OWN ConfigService connection. The bytes live there; the decision lives here.
-	config: u64,
-}
-
-impl proto::system::device_policy_admin::Service for PolicyView<'_> {
-	fn apply(&mut self, index: u32, verb: proto::system::PolicyVerb, artifact: alloc::string::String) -> Result<proto::system::PolicyOutcome, proto::system::Error> {
-		use proto::system::PolicyOutcome;
-		let Some(at) = self.nodes.iter().position(|node| node.index == index as u64) else {
-			return Ok(PolicyOutcome::NoSuchDevice);
-		};
-		let node = &self.nodes[at];
-		let decision = decide_policy(node, verb, &artifact);
-		if decision.outcome != PolicyOutcome::Accepted {
-			return Ok(decision.outcome);
-		}
-		// THE WRITE IS PART OF ACCEPTING IT. A verb that persists and could not be written down has
-		// not been applied, and reporting otherwise would be a preference an operator believes is
-		// stored and is not.
-		if self.config != 0 {
-			let key = match decision.slot {
-				PolicySlot::Disable => policy_key(node),
-				PolicySlot::Select => select_key(node),
-			};
-			let mut client = proto::system::config::Client::new(ChannelTransport { chan: self.config });
-			// AND THE ANSWER INSIDE THE ANSWER IS READ (2026-09-03). These generated methods return
-			// `Option<Result<(), Error>>`: the outer says whether the call was made at all, and the
-			// inner says whether the service accepted it. Testing only `is_some()` read a refusal -
-			// a denied namespace, a volume that could not be written - as a successful store, so an
-			// operator was told `accepted` for a preference that was never kept and the live effect
-			// was applied on top of it. `not-stored` is the protocol's word for exactly this.
-			let written = if decision.remove {
-				matches!(client.remove(&key), Some(Ok(())))
-			} else if let Some(value) = decision.store.clone() {
-				matches!(client.set(&proto::system::ConfigEntry { key: key.clone(), value }), Some(Ok(())))
-			} else {
-				true
-			};
-			if !written {
-				return Ok(PolicyOutcome::NotStored);
-			}
-		} else if decision.store.is_some() || decision.remove {
-			return Ok(PolicyOutcome::NotStored);
-		}
-		// AND NOW THE EFFECT ON THE NODE, which is the half only this program can perform.
-		apply_policy(self.nodes, at, verb, artifact.as_str(), self.catalogue);
-		Ok(PolicyOutcome::Accepted)
-	}
-
-	fn incident(&mut self, index: u32) -> Result<proto::system::IncidentReport, proto::system::Error> {
-		let Some(node) = self.nodes.iter().find(|node| node.index == index as u64) else {
-			return Err(proto::system::Error::NotFound);
-		};
-		// A BINDING THAT HAS NEVER FAILED ANSWERS `present: false`, not an error. "Nothing has gone
-		// wrong here" is a fact an operator asked for; an error would read as "the question could
-		// not be answered", which is a different thing.
-		let Some(report) = node.incident_report else {
-			return Ok(proto::system::IncidentReport { present: false, bus: 0, dev: 0, func: 0, generation: 0, state: proto::system::BindingState::Unbound, cause: proto::system::FailureCause::None, last_opcode: 0, silent_for: 0, attempts: 0, domain_known: false, memory_used: 0, memory_peak: 0, handles_used: 0, threads_used: 0, dma_used: 0, platform: None });
-		};
-		let domain = report.domain.unwrap_or_default();
-		Ok(proto::system::IncidentReport { present: true, bus: report.binding.bus as u32, dev: report.binding.dev as u32, func: report.binding.func as u32, generation: report.binding.generation, state: binding_state_wire(report.state), cause: failure_cause_wire(Some(report.cause)), last_opcode: report.last_opcode as u32, silent_for: report.silent_for, attempts: report.attempts, domain_known: report.domain.is_some(), memory_used: domain.memory_used, memory_peak: domain.memory_peak, handles_used: domain.handles_used, threads_used: domain.threads_used, dma_used: domain.dma_used, platform: report.binding.platform })
-	}
-
-	fn stored(&mut self, index: u32) -> Result<alloc::string::String, proto::system::Error> {
-		let Some(node) = self.nodes.iter().find(|node| node.index == index as u64) else {
-			return Err(proto::system::Error::NotFound);
-		};
-		if self.config == 0 {
-			return Ok(alloc::string::String::new());
-		}
-		// BOTH RECORDS, BECAUSE THERE ARE TWO (corrected 2026-09-03). Splitting `disable` and
-		// `select` into independent slots left this reading only the disable one, so a stored
-		// SELECTION - the preference an operator most wants to check before a reboot applies it -
-		// reported as nothing stored, and a device carrying both reported only half of what it
-		// would restore. The endpoint's contract is what is stored for this device, not what is
-		// stored under one of its keys.
-		let mut client = proto::system::config::Client::new(ChannelTransport { chan: self.config });
-		// A DEVICE WITH NO RECORD ANSWERS EMPTY, not an error: "nothing is stored" is a fact an
-		// operator asked for, and an error would read as "the question could not be answered".
-		let disabled: Option<alloc::string::String> = match client.get(&policy_key(node)) {
-			Some(Ok(value)) if !value.is_empty() => Some(value),
-			_ => None,
-		};
-		let selected: Option<alloc::string::String> = match client.get(&select_key(node)) {
-			Some(Ok(value)) if !value.is_empty() => Some(value),
-			_ => None,
-		};
-		// TWO RECORDS ARE REPORTED AS THE TWO VALUES THEY ARE, separated by a space and in the order
-		// they are loaded in - the disable first, because it decides whether the selection is
-		// reached at all. One record answers as itself, so an operator reading a single preference
-		// sees exactly what was written.
-		Ok(match (disabled, selected) {
-			(Some(disabled), Some(selected)) => {
-				let mut both = disabled;
-				both.push(' ');
-				both.push_str(&selected);
-				both
-			}
-			(Some(one), None) | (None, Some(one)) => one,
-			(None, None) => alloc::string::String::new(),
-		})
-	}
 }
 
 // START THE TEARDOWN AN OPERATOR ASKED FOR, on a binding that is running.
@@ -5632,10 +5784,9 @@ fn settle_dependencies(nodes: &mut [Node], catalogue: &mut Catalogue) -> usize {
 			// also exactly what the operator's retry does, which is what the comment above always
 			// claimed this shared with it.
 			BindingState::DependencyPending if met => {
-				// A returned dependency preserves automatic spending and any unspent operator
-				// allowance. Waking a parked request grants no new attempt and does not change
-				// its one-shot chain marker. Missing-artifact advances follow the same rule.
-				node.attempt = driver_binding::budget_after_nothing_ran(node.retry_once, node.attempt);
+				// A returned dependency preserves automatic spending, a sleep's free rebind and any unspent
+				// operator allowance. Waking a parked request grants no new attempt and does not change
+				// its one-shot chain marker.
 				node.retry_at = 0;
 				node.restart_requested = true;
 				let why: &[u8] = if entry.requires.is_empty() { b" was waiting for the controllers its firmware connections are on, and they are here now" } else { b" was waiting for a provider it declares in `requires`, and it is here now" };
@@ -5767,7 +5918,7 @@ fn stop_nodes_that_lost_a_dependency(nodes: &mut [Node], catalogue: &mut Catalog
 // sentence - "coordinate safe driver stop before resource removal" - and it is why `Removed` is
 // reachable only from `Stopping`.
 #[allow(clippy::too_many_arguments)]
-unsafe fn serve_bus_events(events: u64, nodes: &mut Vec<Node>, catalogue: &mut Catalogue, power: u64, console_input: u64, device_privilege: u64, recovery: &mut Recovery, buf: &mut [u8]) {
+unsafe fn serve_bus_events(events: u64, nodes: &mut Vec<Node>, catalogue: &mut Catalogue, power: u64, console_input: u64, device_privilege: u64, recovery: &mut Recovery, stored_policy: &mut StoredPolicy, buf: &mut [u8]) {
 	unsafe {
 		// DRAINED AND NOT READ ONCE. Two devices unplugged together are two messages, and a loop that
 		// took one per wake would leave the second sitting behind a channel that is readable - which
@@ -5783,9 +5934,16 @@ unsafe fn serve_bus_events(events: u64, nodes: &mut Vec<Node>, catalogue: &mut C
 			let kind = buf[0];
 			let index = u64::from_le_bytes(buf[1..9].try_into().unwrap_or([0; 8]));
 			match kind {
-				abi::DEVICE_EVENT_ARRIVED => admit_arrival(index, nodes, catalogue, power, console_input, device_privilege, recovery),
-				abi::DEVICE_EVENT_DEPARTED => begin_removal(index, nodes),
-				abi::DEVICE_EVENT_FAULTED => begin_quarantine(index, nodes),
+				abi::DEVICE_EVENT_ARRIVED if stored_policy.admits_arrival(index) => admit_arrival(index, nodes, catalogue, power, console_input, device_privilege, recovery, stored_policy),
+				abi::DEVICE_EVENT_ARRIVED => {}
+				abi::DEVICE_EVENT_DEPARTED => {
+					stored_policy.row_emptied(index);
+					begin_removal(index, nodes, stored_policy);
+				}
+				abi::DEVICE_EVENT_FAULTED if nodes.iter().any(|node| node.index == index) => begin_quarantine(index, nodes),
+				// A DEVICE NOTHING WAS BOUND TO needs no teardown: the kernel has already stopped it mastering the bus, and
+				// there is no binding whose state could say anything more - unless one is about to be made for it.
+				abi::DEVICE_EVENT_FAULTED => stored_policy.note_fault(index),
 				// THE EIGHT BYTES ARE AN INSTANCE'S NUMBER here, not a row: acted on by `acpi_pass` once that instance's
 				// connection is held too.
 				abi::DEVICE_EVENT_NAMESPACE_LOADED => {
@@ -5964,7 +6122,7 @@ fn press_sleep_button(sleep_door: u64) {
 // path for a hot-plugged device would be a device that binds by different rules depending on when it
 // was plugged in - which is exactly the class of difference nobody finds until it matters.
 #[allow(clippy::too_many_arguments)]
-unsafe fn admit_arrival(index: u64, nodes: &mut Vec<Node>, catalogue: &mut Catalogue, power: u64, console_input: u64, device_privilege: u64, recovery: &mut Recovery) {
+unsafe fn admit_arrival(index: u64, nodes: &mut Vec<Node>, catalogue: &mut Catalogue, power: u64, console_input: u64, device_privilege: u64, recovery: &mut Recovery, stored_policy: &mut StoredPolicy) {
 	unsafe {
 		let mut info: DeviceInfo = DeviceInfo::default();
 		if !device_info(index, &mut info) {
@@ -5976,11 +6134,17 @@ unsafe fn admit_arrival(index: u64, nodes: &mut Vec<Node>, catalogue: &mut Catal
 		// and what the new device needs is a new one - so the old node is replaced rather than
 		// revived, and its identity carries the claim generation the kernel just minted.
 		if let Some(at) = nodes.iter().position(|node| node.index == index) {
+			// UNLESS IT IS THE NODE OF THIS VERY DEVICE, which phase two found in the table while the news of it was still on
+			// its way. It has had its one decision and is what it is.
+			if !nodes[at].departed && policy::same_device(&nodes[at].info, &info) {
+				return;
+			}
 			if !matches!(nodes[at].record.state, BindingState::Removed | BindingState::Unbound | BindingState::Failed | BindingState::Disabled) {
 				print(b"DeviceManager: a device arrived at an index whose binding has not finished; it is left alone\n");
 				return;
 			}
-			nodes.swap_remove(at);
+			let mut before = nodes.swap_remove(at);
+			stored_policy.departed(&mut before);
 		}
 		let candidates = registry_candidates(&info);
 		if candidates.is_empty() {
@@ -5992,12 +6156,18 @@ unsafe fn admit_arrival(index: u64, nodes: &mut Vec<Node>, catalogue: &mut Catal
 			return;
 		}
 		let mut node = Node::new(index, &info, candidates);
-		print(b"DeviceManager: a device arrived on the bus and is being bound\n");
+		recovery.rules.govern(core::slice::from_mut(&mut node));
 		if recovery.state.len() <= index as usize {
 			recovery.state.resize(index as usize + 1, STATE_UNKNOWN);
 		}
-		let publishers = publishers_for(nodes, &node);
-		start_candidate(&mut node, recovery.storage, recovery.package(), recovery.key_producer, power, console_input, device_privilege, catalogue, &publishers, &mut recovery.state);
+		// WHAT IS STORED ABOUT IT IS KNOWN BEFORE ITS FIRST BIND, or that bind waits.
+		if stored_policy.admits_bind(&mut node) {
+			print(b"DeviceManager: a device arrived on the bus and is being bound\n");
+			let publishers = publishers_for(nodes, &node);
+			start_candidate(&mut node, recovery.storage, recovery.package(), recovery.key_producer, power, console_input, device_privilege, catalogue, &publishers, &mut recovery.state);
+		} else {
+			print(b"DeviceManager: a device arrived on the bus; what is stored about it decides whether it is bound\n");
+		}
 		nodes.push(node);
 	}
 }
@@ -6008,17 +6178,20 @@ unsafe fn admit_arrival(index: u64, nodes: &mut Vec<Node>, catalogue: &mut Catal
 // the rule rather than an accident of this function: `Removed` says the device is gone and nothing is
 // owed, which is the one thing an unconfirmed teardown cannot say. Nothing here decides that - the
 // teardown resolution does, from the intent recorded now.
-fn begin_removal(index: u64, nodes: &mut [Node]) {
+fn begin_removal(index: u64, nodes: &mut [Node], stored_policy: &mut StoredPolicy) {
 	let Some(at) = nodes.iter().position(|node| node.index == index) else {
 		// A DEVICE NOTHING WAS BOUND TO is not a problem: the inventory row is already off the bus,
 		// and there is no binding to take through a teardown.
 		return;
 	};
+	stored_policy.departed(&mut nodes[at]);
 	print(b"DeviceManager: ");
 	print_driver_name(nodes[at].driver_name());
 	print(b"'s device was removed from the bus; stopping it\n");
 	nodes[at].stop_intent = driver_binding::StopIntent::DeviceRemoved;
 	if nodes[at].binding.is_none() {
+		// AND NOTHING IS STARTED: a bind this node was waiting to make has no device any more.
+		nodes[at].call_off();
 		// NOTHING IS RUNNING, so there is nothing to ask and nothing to confirm. The binding has no
 		// resources outstanding, which is the one case `Removed` may be entered without a stop - and
 		// it is entered through `Stopping` all the same, because that is the only edge into it.
@@ -6038,16 +6211,14 @@ fn begin_removal(index: u64, nodes: &mut [Node]) {
 // still in the machine, still addressable, and no longer described by anything. A retry would bind
 // the same broken function, which is why the intent carries no attempts.
 fn begin_quarantine(index: u64, nodes: &mut [Node]) {
-	let Some(at) = nodes.iter().position(|node| node.index == index) else {
-		// A DEVICE NOTHING WAS BOUND TO needs no teardown: the kernel has already stopped it
-		// mastering the bus, and there is no binding whose state could say anything more.
-		return;
-	};
+	let Some(at) = nodes.iter().position(|node| node.index == index) else { return };
 	print(b"DeviceManager: ");
 	print_driver_name(nodes[at].driver_name());
 	print(b"'s device reported a fatal error; quarantining it\n");
 	nodes[at].stop_intent = driver_binding::StopIntent::DeviceFaulted;
 	if nodes[at].binding.is_none() {
+		// AND NOTHING IS STARTED ON IT AGAIN, whatever this node was waiting to do.
+		nodes[at].call_off();
 		// NOTHING IS RUNNING, so there is nothing to ask and nothing to confirm - and the binding
 		// still passes through `Stopping`, because that is the only edge into `Quarantined`.
 		if nodes[at].record.move_to(BindingState::Stopping, None) && !nodes[at].record.move_to(BindingState::Quarantined, None) {
@@ -6061,13 +6232,14 @@ fn begin_quarantine(index: u64, nodes: &mut [Node]) {
 // The same shape as an operator's disable and a lost dependency: withdraw, enter `Stopping`, ask,
 // and bound the ask.
 fn begin_device_faulted_stop(node: &mut Node) {
-	let Some(binding) = &node.binding else { return };
-	let (channel, generation): (u64, u64) = (binding.channel, node.id.generation);
+	if node.binding.is_none() {
+		return;
+	}
 	if !node.record.move_to(BindingState::Stopping, None) {
 		print(b"DeviceManager: a quarantine could not enter the teardown\n");
 		return;
 	}
-	if !send_frame(channel, driver_protocol::Opcode::Stop, generation, &[], 0, 0) {
+	if !send_stop(node) {
 		// Its channel may already be gone - a driver whose device stopped answering often exits on
 		// its own - so the exit is what will end the binding, and `advance` resolves it against the
 		// intent.
@@ -6081,13 +6253,14 @@ fn begin_device_faulted_stop(node: &mut Node) {
 // The same shape as an operator's disable and a lost dependency: withdraw, enter `Stopping`, ask,
 // and bound the ask.
 fn begin_device_removed_stop(node: &mut Node) {
-	let Some(binding) = &node.binding else { return };
-	let (channel, generation): (u64, u64) = (binding.channel, node.id.generation);
+	if node.binding.is_none() {
+		return;
+	}
 	if !node.record.move_to(BindingState::Stopping, None) {
 		print(b"DeviceManager: a removal could not enter the teardown\n");
 		return;
 	}
-	if !send_frame(channel, driver_protocol::Opcode::Stop, generation, &[], 0, 0) {
+	if !send_stop(node) {
 		// Its channel is already gone - which for a removed device is the likeliest case of all -
 		// so the exit is what will end the binding, and `advance` resolves it against the intent.
 		print(b"DeviceManager: ");
@@ -6098,8 +6271,9 @@ fn begin_device_removed_stop(node: &mut Node) {
 }
 
 fn begin_dependency_stop(node: &mut Node, catalogue: &mut Catalogue) {
-	let Some(binding) = &node.binding else { return };
-	let (channel, generation): (u64, u64) = (binding.channel, node.id.generation);
+	if node.binding.is_none() {
+		return;
+	}
 	// THE PROVIDER IS WITHDRAWN AND NEW CONNECTIONS REFUSED FIRST, so nothing arrives during the
 	// drain. A driver asked to finish while work keeps being handed to it is a driver that
 	// cannot finish - which is why the operator's disable and the shutdown both do this, and why
@@ -6110,7 +6284,7 @@ fn begin_dependency_stop(node: &mut Node, catalogue: &mut Catalogue) {
 		print(b"DeviceManager: a lost dependency could not enter the teardown\n");
 		return;
 	}
-	if !send_frame(channel, driver_protocol::Opcode::Stop, generation, &[], 0, 0) {
+	if !send_stop(node) {
 		// Its channel is already gone, so there is nobody to ask: the exit will arrive on its
 		// own and `advance` resolves it against the intent just recorded.
 		print(b"DeviceManager: ");
@@ -6125,14 +6299,15 @@ fn begin_dependency_stop(node: &mut Node, catalogue: &mut Catalogue) {
 }
 
 fn begin_operator_stop(node: &mut Node, catalogue: &mut Catalogue) {
-	let Some(binding) = &node.binding else { return };
-	let (channel, generation): (u64, u64) = (binding.channel, node.id.generation);
+	if node.binding.is_none() {
+		return;
+	}
 	catalogue.withdraw_binding(node.id);
 	if !node.record.move_to(BindingState::Stopping, None) {
 		print(b"DeviceManager: the operator's disable could not enter the teardown\n");
 		return;
 	}
-	if !send_frame(channel, driver_protocol::Opcode::Stop, generation, &[], 0, 0) {
+	if !send_stop(node) {
 		// Its channel is already gone, so there is nobody to ask: the exit will arrive on its
 		// own and `advance` resolves it against the intent just recorded.
 		print(b"DeviceManager: ");
@@ -6164,12 +6339,15 @@ fn apply_policy(nodes: &mut [Node], at: usize, verb: proto::system::PolicyVerb, 
 		PolicyVerb::Disable => {
 			// THE DESIRE, beside the stop. What follows takes the binding down; this is what
 			// stops the next one starting, and it is what a stored record restores on the next
-			// boot - see `load_stored_policy` and the check in `begin_bind`.
+			// boot - see `StoredPolicy` and the check in `begin_bind`.
 			node.disabled_by_policy = true;
 			// Disabling cancels an unstarted operator request. A claimed operator attempt
 			// keeps its chain marker until teardown, so it still cannot retry automatically.
 			node.retry_pending = false;
 			node.restart_requested = false;
+			// And a sleep's free one with it.
+			node.retries.lost_at = None;
+			node.retries.carried = false;
 			if node.binding.is_none() && node.teardown.is_none() {
 				node.retry_once = false;
 			}
@@ -6222,6 +6400,13 @@ fn apply_policy(nodes: &mut [Node], at: usize, verb: proto::system::PolicyVerb, 
 			// AND ENABLE IS WHAT LIFTS IT. An enable that moved the record and left the desire
 			// would be a node that binds once and is refused for ever after.
 			node.disabled_by_policy = false;
+			// A PLANNED STOP THAT BEGAN WHILE THIS WAS BEING WRITTEN KEEPS ITS REASON AND ITS LANDING. `decide_policy`
+			// refuses an enable on one that was already under way, and the dependency or the device can go in the time
+			// between that and the owner's acknowledgement.
+			if node.record.state == BindingState::Stopping && node.stop_intent != driver_binding::StopIntent::Fault {
+				print(b"DeviceManager: the stored disable is lifted; this device is being stopped for another reason, and that stop goes on\n");
+				return;
+			}
 			node.stop_intent = driver_binding::StopIntent::Fault;
 			// AND SOMETHING HAS TO PERFORM THE BIND IT INVITES - WHEN THERE IS ONE TO PERFORM.
 			//
@@ -6239,7 +6424,7 @@ fn apply_policy(nodes: &mut [Node], at: usize, verb: proto::system::PolicyVerb, 
 			if node.record.move_to(BindingState::Unbound, None) {
 				// Enable lifts the policy; it does not grant more automatic attempts.
 				node.finish_operator_attempt();
-				node.incident = Incident::open(driver_binding::Chain::BringUp);
+				node.open_chain(driver_binding::Chain::BringUp);
 				// AND THE CURSOR IS REWOUND WHEN THERE IS NOTHING LEFT TO TRY, exactly as
 				// `PolicyVerb::Retry` does it and for the same reason: `start_candidate` returns
 				// immediately at an exhausted cursor, so an enable that only lifted the desire
@@ -6258,12 +6443,10 @@ fn apply_policy(nodes: &mut [Node], at: usize, verb: proto::system::PolicyVerb, 
 		//
 		// This did nothing at all, on the reasoning that the record is stored and the stored
 		// record is read at startup - which makes a selection apply at the next BOOT, not the
-		// next bind. `load_stored_policy` runs once, when the ConfigService connection arrives,
-		// and nothing reruns it; an operator who selected a driver and then stopped and started
-		// the device got the registry order again, and the contract this milestone states is
-		// "the next bind".
+		// next bind; an operator who selected a driver and then stopped and started the device
+		// got the registry order again, and the contract this milestone states is "the next bind".
 		//
-		// The cursor IS the preference - `load_stored_policy` expresses a stored `select=` by
+		// The cursor IS the preference - `apply_stored_selection` expresses a stored `select=` by
 		// setting exactly this field - so applying it here and applying it at startup are the
 		// same operation on the same state, which is what keeps the two paths from disagreeing.
 		// The candidate was already validated against this node's list by `decide_policy`, which
@@ -6289,8 +6472,7 @@ fn apply_policy(nodes: &mut [Node], at: usize, verb: proto::system::PolicyVerb, 
 		PolicyVerb::Retry => {
 			// Preserve automatic spending. The pending grant is consumed only after a claim
 			// succeeds; retry_once then keeps failure from opening an automatic chain.
-			let granted = driver_binding::one_more_attempt(node.candidate, node.candidates.len(), node.preferred, MAX_AUTOMATIC_ATTEMPTS);
-			node.incident = Incident::open(driver_binding::Chain::BringUp);
+			node.open_chain(driver_binding::Chain::BringUp);
 			// AND THE CURSOR IS REWOUND WHEN THERE IS NOTHING LEFT TO TRY, which is the case this
 			// granted zero attempts in.
 			//
@@ -6305,13 +6487,13 @@ fn apply_policy(nodes: &mut [Node], at: usize, verb: proto::system::PolicyVerb, 
 			// otherwise (corrected 2026-08-30).
 			//
 			// This rewound to zero unconditionally, and said the stored preference would be
-			// re-applied by `load_stored_policy` "on the next start" - which is the next BOOT.
+			// re-applied "on the next start" - which is the next BOOT.
 			// So an operator who selected a driver, watched it exhaust its candidates and asked
 			// for a retry got the registry order instead of their choice, on the one verb whose
 			// whole purpose is "try again". The preference lives in `node.preferred`, which both
 			// the stored-policy load and the live `select` verb set, so a retry consults the same
 			// field rather than inventing which entry was meant.
-			node.candidate = granted.candidate;
+			node.candidate = driver_binding::cursor_for_a_retry(node.candidate, node.candidates.len(), node.preferred);
 			node.retry_once = true;
 			node.retry_pending = true;
 			// ASKED FOR, AND THE LOOP PERFORMS IT. A state change alone would not do: `advance`
@@ -6332,7 +6514,8 @@ impl proto::system::provider_catalogue::Service for CatalogueView<'_> {
 		self.nodes
 			.iter()
 			.map(|node| (node, node.binding.as_ref().filter(|binding| binding.domain != 0).and_then(|binding| domain_stats(binding.domain))))
-			.map(|(node, domain)| proto::system::BindingRecord {
+			.map(|(node, domain)| (node, domain, node.retries_shown()))
+			.map(|(node, domain, (policy, exemption, spent, due_ms))| proto::system::BindingRecord {
 				index: node.index as u32,
 				bus: node.id.bus as u32,
 				dev: node.id.dev as u32,
@@ -6351,6 +6534,10 @@ impl proto::system::provider_catalogue::Service for CatalogueView<'_> {
 				memory_used: domain.as_ref().map_or(0, |domain| domain.memory_used),
 				memory_peak: domain.as_ref().map_or(0, |domain| domain.memory_peak),
 				dma_used: domain.as_ref().map_or(0, |domain| domain.dma_used),
+				policy,
+				exemption,
+				spent,
+				due_ms,
 			})
 			.collect()
 	}
@@ -6459,10 +6646,8 @@ impl proto::system::provider_catalogue::Service for CatalogueView<'_> {
 //
 // So the four verbs live on one narrow endpoint of this program's, and the key prefix they persist
 // under is writable by this program alone - `ConfigService::remove` refuses anything outside it.
-// Holding `CAP_CONFIG`, or holding the read-only binding snapshot, gets a component no closer.
-
-// The reserved prefix. One path, no ACL, no policy language.
-const DEVICE_POLICY_PREFIX: &[u8] = b"device.policy.";
+// Holding `CAP_CONFIG`, or holding the read-only binding snapshot, gets a component no closer. What
+// becomes of a verb between being asked and being written down is `StoredPolicy`'s.
 
 // What the operator asked, applied to one node.
 struct PolicyDecision {
@@ -6508,13 +6693,12 @@ fn candidate_position(node: &Node, artifact: &[u8]) -> Option<usize> {
 //
 // Separated so the decision can be read on its own: what a verb means is a question about the
 // binding's state, and what it costs is a question about ConfigService.
-fn decide_policy(node: &Node, verb: proto::system::PolicyVerb, artifact: &str) -> PolicyDecision {
+fn decide_policy(node: &Node, verb: proto::system::PolicyVerb, artifact: &str, protected: bool) -> PolicyDecision {
 	use proto::system::{PolicyOutcome, PolicyVerb};
 	let none = |outcome: PolicyOutcome| PolicyDecision { outcome, store: None, remove: false, slot: PolicySlot::Disable };
-	// BOOT-CRITICAL BINDINGS ARE OUT. Their policy would live on a volume that is not mounted when
-	// those bindings are made, which is a dependency the wrong way round.
-	let boot_critical: bool = node.candidates.first().is_some_and(|entry| entry.boot_critical);
-	if boot_critical {
+	// THE DEVICE THE SYSTEM VOLUME IS ON IS OUT. Its policy would live on the volume it may be needed
+	// to mount, which is a dependency the wrong way round.
+	if protected {
 		return none(PolicyOutcome::Refused);
 	}
 	match verb {
@@ -6542,7 +6726,7 @@ fn decide_policy(node: &Node, verb: proto::system::PolicyVerb, artifact: &str) -
 			// `busy` is the answer for the rest - the same "not now, and here is why" the enable path
 			// gives - because the operator's next move is to look at the state rather than to try a
 			// different verb.
-			match driver_binding::decide_retry(node.record.state, boot_critical) {
+			match driver_binding::decide_retry(node.record.state, protected) {
 				// AN ACTION, NOT A STORED PREFERENCE. Nothing is written.
 				driver_binding::RetryVerdict::Grant => none(PolicyOutcome::Accepted),
 				driver_binding::RetryVerdict::Quarantined => none(PolicyOutcome::Quarantined),
@@ -6588,252 +6772,6 @@ fn decide_policy(node: &Node, verb: proto::system::PolicyVerb, artifact: &str) -
 	}
 }
 
-// EVERY NODE'S STORED POLICY, READ BACK AND APPLIED. Called when the ConfigService connection arrives.
-//
-// The policy was WRITE-ONLY: `PolicyView::apply` wrote `device.policy.<bdf>` and nothing ever read it
-// again - not at startup, not at a reconnect, not at candidate selection - so a disable an operator
-// stored did not survive a reboot and a selected artifact was never preferred. The two stored shapes
-// are the two `decide_policy` writes: `disabled`, and `select=<artifact>`.
-//
-// A STALE CHOICE IS SAID, NOT SILENTLY DROPPED. An artifact this image no longer declares for this
-// device cannot be honoured - policy narrows and never widens - and an operator whose stored
-// preference has stopped applying is exactly who needs to be told.
-fn load_stored_policy(nodes: &mut [Node], config: u64) {
-	if config == 0 {
-		return;
-	}
-	for node in nodes.iter_mut() {
-		let mut client = proto::system::config::Client::new(ChannelTransport { chan: config });
-		// TWO RECORDS, READ INDEPENDENTLY, because they are written independently: a device can
-		// be disabled AND have a preferred driver, and reading one key could only ever restore
-		// whichever verb was used last.
-		if let Some(Ok(entry)) = client.get(&select_key(node)) {
-			apply_stored_selection(node, entry.as_bytes());
-		}
-		let key = policy_key(node);
-		let Some(Ok(entry)) = client.get(&key) else { continue };
-		let value = entry.as_bytes();
-		if value == b"disabled" {
-			// THE DESIRE IS RECORDED WHETHER OR NOT IT CAN BE APPLIED NOW. This was the move
-			// alone, with its refusal ignored - and a node already `Online` cannot move to
-			// `Disabled`, so every driver bound before ConfigService answered kept its record
-			// read and forgotten.
-			node.disabled_by_policy = true;
-			// A device that has nothing bound is disabled immediately: `Unbound -> Disabled` is
-			// in the table, which is the edge for a node with nothing to tear down.
-			if node.record.move_to(BindingState::Disabled, None) {
-				print(b"DeviceManager: ");
-				print_driver_name(node.driver_name());
-				print(b" stays unbound - an operator disabled it and that is stored\n");
-			} else {
-				print(b"DeviceManager: ");
-				print_driver_name(node.driver_name());
-				print(b" is disabled in stored policy and is already bound; it stays up and will not bind again\n");
-			}
-			continue;
-		}
-	}
-}
-
-// RESTORE ONE STORED SELECTION, which is the same operation the live verb performs.
-//
-// Its own function because the two paths must not be able to drift: `apply_policy`'s `Select` and
-// this set the same three fields, and the one that was missing here - `selection_pending` - is the
-// one that decides whether the cursor survives the end of whatever is running.
-fn apply_stored_selection(node: &mut Node, value: &[u8]) {
-	let Some(wanted) = value.strip_prefix(b"select=") else { return };
-	match node.candidates.iter().position(|entry| entry.name == wanted) {
-		Some(at) => {
-			node.candidate = at;
-			// AND IT SURVIVES A REWIND. `Retry` after exhaustion resets the cursor, and
-			// without the preference recorded beside it that reset handed the operator the
-			// registry order instead of their stored choice.
-			node.preferred = Some(at);
-			// AND IT IS FLAGGED AS DELIBERATE, exactly as the live verb flags it (2026-09-03).
-			//
-			// `spend_candidate` advances the cursor past the entry that just ended, and this
-			// flag is the only thing that stops it advancing past a cursor an operator had
-			// just placed. Stored policy arrives AFTER driver bring-up, so a stored choice
-			// naming the running candidate - or one before it while a fallback runs - was
-			// advanced past when that binding ended instead of being tried next: the stored
-			// and live paths disagreed about the one thing they are supposed to share.
-			node.selection_pending = true;
-			print(b"DeviceManager: ");
-			print_driver_name(wanted);
-			print(b" is the stored choice for this device and is tried first\n");
-		}
-		None => {
-			print(b"DeviceManager: the stored choice ");
-			print_driver_name(wanted);
-			print(b" is not a candidate this image declares for that device any more; it is STALE and the registry order applies\n");
-		}
-	}
-}
-
-// WRITE EVERY NEW INCIDENT SOMEWHERE THAT OUTLIVES THIS PROGRAM.
-//
-// The report lived only in `Node::incident_report`, and the endpoint that serves it is this program's
-// - so when DeviceManager died, the endpoint and the sole copy went together and the last thing that
-// went wrong before it died was exactly what nobody could read. M5 asks for the snapshot to remain
-// visible after both the driver AND the manager have died.
-//
-// ConfigService is where it goes, because it is the one component that already outlives this one and
-// already holds this program's per-device records. The value is a compact text row rather than the
-// wire struct: whoever reads it after this program is gone is reading it through an ordinary
-// configuration `get`, not through a typed endpoint that no longer exists.
-fn persist_incidents(nodes: &mut [Node], config: u64) {
-	{
-		if config == 0 {
-			return;
-		}
-		for node in nodes.iter_mut() {
-			if node.incident_stored {
-				continue;
-			}
-			let Some(report) = node.incident_report else { continue };
-			let mut value = alloc::string::String::new();
-			let mut number = [0u8; 20];
-			let mut push_number = |value: &mut alloc::string::String, n: u64| {
-				let written = decimal(n, &mut number);
-				value.push_str(core::str::from_utf8(&number[..written]).unwrap_or("0"));
-			};
-			value.push_str("cause=");
-			value.push_str(core::str::from_utf8(report.cause.name()).unwrap_or("?"));
-			value.push_str(" state=");
-			value.push_str(core::str::from_utf8(report.state.name()).unwrap_or("?"));
-			value.push_str(" gen=");
-			push_number(&mut value, report.binding.generation);
-			value.push_str(" attempts=");
-			push_number(&mut value, report.attempts as u64);
-			value.push_str(" last-opcode=");
-			push_number(&mut value, report.last_opcode as u64);
-			value.push_str(" silent-for=");
-			push_number(&mut value, report.silent_for);
-			// AND THE WHOLE TYPED RECORD, not the half of it that fitted a summary line.
-			//
-			// This wrote cause, state, generation, attempts, opcode and silence and dropped the
-			// device's address and every Domain counter - so the persisted copy could not answer
-			// what the live endpoint answers, and "the snapshot outlives the manager" was true of a
-			// summary rather than of the report. A reader that finds fewer fields than the schema
-			// has cannot tell a record written before this from one whose driver had no Domain.
-			// THE ROW NUMBER IS NOT RECORDED, AND WAS (corrected 2026-08-30).
-			//
-			// It was added so `lsdev --incident N` could find one record rather than list them all,
-			// and it made the record wrong in a way listing never was. The key is the device's
-			// ADDRESS because that is what identifies it across boots; `node.index` is this boot's
-			// position in an inventory whose order and membership can change. A record written when
-			// device 3 was the NIC, read in a boot where row 3 is the audio controller, matched -
-			// and several old records could match one row. A field that is only correct until the
-			// next boot is worse in a record whose whole purpose is to outlive the manager.
-			//
-			// The address below is what a reader matches on now, and `lsdev` asks by address on the
-			// path where the manager is gone. Where the manager is alive it answers by index itself,
-			// from the live inventory that gives the number meaning.
-			value.push_str(" at=");
-			if report.binding.platform.is_some() {
-				value.push_str(&alloc::string::String::from_utf8_lossy(node.info.platform.identity()));
-			} else {
-				push_number(&mut value, report.binding.bus as u64);
-				value.push(':');
-				push_number(&mut value, report.binding.dev as u64);
-				value.push('.');
-				push_number(&mut value, report.binding.func as u64);
-			}
-			// `domain=` is absent when the Domain was already gone or never made, which is itself
-			// worth recording rather than reporting zeros - the same distinction the live report
-			// carries as `domain_known`.
-			if let Some(domain) = report.domain {
-				value.push_str(" domain=1 memory=");
-				push_number(&mut value, domain.memory_used);
-				value.push_str(" peak=");
-				push_number(&mut value, domain.memory_peak);
-				value.push_str(" handles=");
-				push_number(&mut value, domain.handles_used);
-				value.push_str(" threads=");
-				push_number(&mut value, domain.threads_used);
-				value.push_str(" dma=");
-				push_number(&mut value, domain.dma_used);
-			} else {
-				value.push_str(" domain=0");
-			}
-			let key = incident_key(node);
-			let mut client = proto::system::config::Client::new(ChannelTransport { chan: config });
-			// A REFUSED WRITE IS NOT A WRITE, AND THIS COUNTED IT AS ONE (corrected 2026-09-04).
-			// The generated client answers `Option<Result<(), Error>>`: the outer `None` is "the call
-			// did not happen", and `Some(Err(_))` is ConfigService saying it would not or could not
-			// store this. Only the first was retried; the second fell through to the flag below, so
-			// a report that exists in neither the service's memory nor its storage was marked
-			// durable and never attempted again. If this manager then dies, M5's post-mortem
-			// snapshot is gone - which is the one thing persisting it is for.
-			if !matches!(client.set(&proto::system::ConfigEntry { key, value }), Some(Ok(()))) {
-				continue;
-			}
-			// AND NOTHING WRITES A ROW MAP ANY MORE (removed 2026-08-31).
-			//
-			// A second record used to be written here, mapping row number to
-			// `<mmio-len>.<bus>.<dev>.<func>`, so `lsdev --incident N` could turn a row into an
-			// address with this program gone. It was validated by comparing the stored MMIO length
-			// against what the kernel reports for that row - and a window length is not an identity:
-			// two devices of one model share it, so equal-sized devices reordering between
-			// inventories resolved a row to another device's incident while passing the check.
-			//
-			// `device-entry` now carries the address from the kernel's own table, so the reader asks
-			// the machine instead. This record's only purpose was to answer a question the kernel can
-			// answer, and a persisted copy of a fact the authority still holds is one more thing that
-			// can be wrong.
-			node.incident_stored = true;
-		}
-	}
-}
-
-// EVERY STORED INCIDENT FOR A DEVICE THIS MACHINE NO LONGER HAS, REMOVED.
-//
-// The records outlive this program deliberately, and nothing ever took one away - so a machine that
-// lost a card kept its last incident for ever, and `lsdev`'s fallback listed it beside the live ones
-// with nothing to say which was which. M4 makes this program the owner of the reserved prefix, and
-// owning a set of records includes deciding when one stops describing anything.
-//
-// Run when the ConfigService connection arrives, beside `load_stored_policy`, which is the one moment
-// this program has both the inventory and somewhere to write. THE POLICY RECORDS ARE NOT SWEPT: a
-// disable stored for a device that is unplugged today is a preference for when it comes back, which
-// is exactly what persisting it is for. An incident is a description of something that happened to a
-// device that was here.
-fn forget_absent_incidents(nodes: &[Node], config: u64) {
-	if config == 0 {
-		return;
-	}
-	let mut client = proto::system::config::Client::new(ChannelTransport { chan: config });
-	let Some(Ok(entries)) = client.list() else { return };
-	let mut stale: Vec<alloc::string::String> = Vec::new();
-	for entry in entries.iter() {
-		// A ROW MAP FROM A BOOT THAT STILL WROTE THEM. Nothing writes these any longer - the
-		// address comes from the kernel's device table now, see `persist_incidents` - so every
-		// one of them is a leftover and all of them go, rather than the ones whose row number
-		// happens not to exist. Keeping a row map alive because its NUMBER still exists is what
-		// let a stale one outlive the device it described.
-		if entry.key.starts_with("device.policy.incident-at.") {
-			stale.push(entry.key.clone());
-			continue;
-		}
-		let Some(rest) = entry.key.strip_prefix("device.policy.incident.") else { continue };
-		if !nodes.iter().any(|node| incident_key(node).strip_prefix("device.policy.incident.") == Some(rest)) {
-			stale.push(entry.key.clone());
-		}
-	}
-	for key in stale {
-		print(b"DeviceManager: a stored incident names a device this machine no longer has; it is removed rather than listed beside the live ones\n");
-		let _ = client.remove(&key);
-	}
-}
-
-// Where one device's last incident is kept, under the same reserved prefix as its policy so both are
-// the records this program owns.
-fn incident_key(node: &Node) -> alloc::string::String {
-	let mut key = alloc::string::String::from("device.policy.incident.");
-	key.push_str(&device_name(node));
-	key
-}
-
 // WHAT A DEVICE'S RECORDS ARE KEPT UNDER, which is its identity across boots: a PCI function's BDF, and a platform
 // device's stable identity name (`platform.dt:/soc/serial@10000000`) - never its platform number, which is the
 // row this boot's table happened to give it.
@@ -6853,22 +6791,6 @@ fn device_name(node: &Node) -> alloc::string::String {
 		name.push_str(core::str::from_utf8(&number[..n]).unwrap_or("0"));
 	}
 	name
-}
-
-// The config key one device's policy lives under. Its identity, because a row number would name whatever the
-// table happened to hold this boot.
-// The device's stored SELECTION, which is a different preference from its disable and outlives it.
-// Under the same reserved prefix, so the same authority rule covers both.
-fn select_key(node: &Node) -> alloc::string::String {
-	let mut key = policy_key(node);
-	key.push_str(".select");
-	key
-}
-
-fn policy_key(node: &Node) -> alloc::string::String {
-	let mut key = alloc::string::String::from_utf8_lossy(DEVICE_POLICY_PREFIX).into_owned();
-	key.push_str(&device_name(node));
-	key
 }
 
 // The typed state a binding state is. One mapping, in the one place the two vocabularies meet, so a
@@ -7007,7 +6929,10 @@ fn provider_kind_wire(kind: proto::system::ProviderKind) -> u16 {
 // Answers false when the peer has gone, which is what lets the standing loop give the slot back -
 // see `CatalogueClients::retire`. It returned nothing, so a policy client that exited was waited on
 // for the rest of the boot exactly as a catalogue client was.
-fn serve_policy_once(service: u64, is_root: bool, clients: &mut CatalogueClients, nodes: &mut [Node], catalogue: &mut Catalogue, config: u64, buf: &mut [u8]) -> bool {
+//
+// AN ANSWER THAT NEEDS WHAT IS STORED IS NOT GIVEN HERE. The request is kept with the connection it came on and the
+// correlation it carried, and its reply is sent on the pass that learns it - see `StoredPolicy::ask`.
+fn serve_policy_once(service: u64, is_root: bool, clients: &mut CatalogueClients, nodes: &[Node], stored_policy: &mut StoredPolicy, buf: &mut [u8]) -> bool {
 	// THE SAME SHAPE AS THE CATALOGUE'S, AND THE SAME FIX - see `serve_catalogue_once`. This one has
 	// not been caught parking, which is not a reason to leave it able to.
 	let (len, handles) = match try_recv_caps(service, buf) {
@@ -7043,12 +6968,18 @@ fn serve_policy_once(service: u64, is_root: bool, clients: &mut CatalogueClients
 			return true;
 		}
 	}
-	let mut view = PolicyView { nodes, catalogue, config };
+	let mut view = PolicyView { nodes, asked: None };
 	let mut reply = [0u8; 1024];
 	let mut request_handles = wire::Handles::new();
 	let mut reply_handles = wire::Handles::new();
 	let request: Vec<u8> = buf[..len].to_vec();
 	if let Some(written) = proto::system::device_policy_admin::dispatch(&mut view, &request, &mut request_handles, &mut reply, &mut reply_handles) {
+		if let Some(asked) = view.asked {
+			// The correlation is the four bytes after the operation, which the dispatcher has just read.
+			let correlation = request.get(2..6).and_then(|bytes| bytes.try_into().ok()).map_or(0, u32::from_le_bytes);
+			stored_policy.ask(service_logic::device_policy::Caller { channel: service, correlation }, asked);
+			return true;
+		}
 		if !reply_or_retire(service, &reply[..written], 0) {
 			return false;
 		}
@@ -7215,9 +7146,18 @@ fn serve_catalogue_once(channel: u64, is_root: bool, scope: Scope, clients: &mut
 		return true;
 	}
 	let mut view = CatalogueView { catalogue, nodes, scope };
-	let mut reply = [0u8; 4096];
+	// THE WHOLE TABLE FITS, with every row at its longest: a snapshot that did not would be answered by nothing at all,
+	// and its reader would wait. On the heap - the other two operations need a fraction of a page.
+	let snapshot = len >= 2 && u16::from_le_bytes([buf[0], buf[1]]) == proto::system::provider_catalogue::OP_BINDINGS;
+	let mut reply: Vec<u8> = alloc::vec![0u8; if snapshot { restarts::SNAPSHOT_BYTES } else { 4096 }];
 	let mut reply_handles = wire::Handles::new();
-	if let Some(written) = proto::system::provider_catalogue::dispatch(&mut view, &request, &mut request_handles, &mut reply, &mut reply_handles) {
+	let written = proto::system::provider_catalogue::dispatch(&mut view, &request, &mut request_handles, &mut reply, &mut reply_handles);
+	if snapshot && written.is_none() {
+		// NO ANSWER IS COMING, so the connection goes: its reader sees it close instead of waiting for ever.
+		print(b"DeviceManager: a binding snapshot could not be answered, so its reader's connection is closed\n");
+		return false;
+	}
+	if let Some(written) = written {
 		// WITH WHATEVER THE REPLY CARRIES, and that is not a refinement (2026-08-31).
 		//
 		// `open` answers with a CONNECTION - a discriminant, the handle's index, and the handle
@@ -7603,10 +7543,8 @@ fn stop_all(nodes: &mut [Node], catalogue: &mut Catalogue, intent: driver_bindin
 				print(b"DeviceManager: refused the transition for a shutdown stop\n");
 			}
 			node.stop_deadline = clock().saturating_add(driver_protocol::MAX_HEARTBEAT_DEADLINE as u64).min(deadline);
-			if let Some(binding) = &node.binding {
-				if !send_frame(binding.channel, driver_protocol::Opcode::Stop, node.id.generation, &[], 0, 0) {
-					node.push(BindingEvent::Closed { generation: node.id.generation });
-				}
+			if node.binding.is_some() && !send_stop(node) {
+				node.push(BindingEvent::Closed { generation: node.id.generation });
 			}
 		}
 		settle_shutdown_node(node, catalogue, buf, deadline);
@@ -7618,8 +7556,11 @@ fn stop_all(nodes: &mut [Node], catalogue: &mut Catalogue, intent: driver_bindin
 // teardown that was already in flight. A ready index of zero is the first handle, not timeout.
 fn settle_shutdown_node(node: &mut Node, catalogue: &mut Catalogue, buf: &mut [u8], deadline: u64) {
 	let name = node.driver_name();
-	if node.stop_deadline != 0 {
-		node.stop_deadline = node.stop_deadline.min(deadline);
+	// THE EARLIER OF THE TWO BOUNDS, BEFORE THE FIRST FRAME IS READ, so one that came between them is judged by the bound
+	// this shutdown has and not by the longer one the stop was opened with. A binding with no bound of its own has the
+	// shutdown's.
+	if node.binding.is_some() {
+		node.stop_deadline = if node.stop_deadline == 0 { deadline } else { node.stop_deadline.min(deadline) };
 	}
 	loop {
 		let now = clock();
@@ -7661,16 +7602,18 @@ fn settle_shutdown_node(node: &mut Node, catalogue: &mut Catalogue, buf: &mut [u
 			}
 			continue;
 		}
-		let stop_deadline = if node.stop_deadline == 0 { deadline } else { node.stop_deadline.min(deadline) };
-		if clock() >= stop_deadline {
-			node.stop_deadline = stop_deadline;
-			expire_planned_stop(node, clock());
-			// The next pass begins its teardown and subsequently classifies its confirmations.
+		// WHAT IS LEFT ON THE CHANNEL FIRST. A pass that stopped short proved nothing, and the slice is judged by what the
+		// next one finds.
+		if node.exchange.unfinished {
 			continue;
 		}
+		// THE BOUND ENDS THE WAIT AND NOT THE STOP: whether the driver was silent until then is for the pass above to say.
 		if let Some(binding) = &node.binding {
-			let handles = [binding.channel, binding.process];
-			wait_any(&handles, stop_deadline);
+			let handles = [binding.channel, node.awaited_process()];
+			let count: usize = if handles[1] == 0 { 1 } else { 2 };
+			if wait_any(&handles[..count], node.stop_deadline) == 1 {
+				node_woke(node, WAIT_EXIT, handles[1], buf);
+			}
 		}
 	}
 }
@@ -7737,8 +7680,13 @@ fn tick_heartbeats(nodes: &mut [Node], buf: &mut [u8]) -> u64 {
 				// nobody asked" for each of them every second, for as long as the one stayed parked. A full
 				// queue is that driver's silence and not a reason to wait: the ping counts as asked, its deadline
 				// runs, and it is marked exactly as it would be for a ping it read and did not answer.
+				//
+				// ASKED ALL THE SAME, AND NOT DELIVERED, WHICH IS KEPT APART: nothing that driver says can be the answer to
+				// a ping it was never sent, so a stalled one leaves no tick for a `PONG` to be measured from.
+				let sent: u64 = clock();
 				match offer_frame(channel, driver_protocol::Opcode::Ping, generation, &payload) {
-					SendOutcome::Delivered | SendOutcome::Stalled => node.beat.asked(now),
+					SendOutcome::Delivered => node.beat.asked(now, Some(sent)),
+					SendOutcome::Stalled => node.beat.asked(now, None),
 					// The channel is gone, which is a driver that ended rather than one that is
 					// slow. The exit event will arrive on its own; this only stops asking.
 					SendOutcome::Failed => node.beat.unsendable(now),
@@ -7804,6 +7752,32 @@ fn report_catalogue(catalogue: &Catalogue, phase: &[u8]) {
 	print(b"\n");
 }
 
+// Say where the system volume is, so a log answers which device refuses policy and why.
+fn report_system_root(root: driver_binding::SystemRoot) {
+	match root {
+		driver_binding::SystemRoot::Unknown => print(b"DeviceManager: the message naming the system volume's disk names none; every device that may hold it stays protected\n"),
+		driver_binding::SystemRoot::Memory => print(b"DeviceManager: the system volume is in memory; no disk is protected\n"),
+		driver_binding::SystemRoot::Disk(id) => {
+			let mut number = [0u8; 20];
+			print(b"DeviceManager: the system volume is on ");
+			if let Some(platform) = id.platform {
+				print(b"platform device ");
+				let n = decimal(platform as u64, &mut number);
+				print(&number[..n]);
+			} else {
+				for (at, part) in [id.bus, id.dev, id.func].into_iter().enumerate() {
+					if at > 0 {
+						print(b".");
+					}
+					let n = decimal(part as u64, &mut number);
+					print(&number[..n]);
+				}
+			}
+			print(b"; that device refuses policy\n");
+		}
+	}
+}
+
 // Print a one-line summary of how many devices are online (their driver bound and
 // reported in) out of those with a driver to bind - the device-state DeviceManager
 // tracks. Devices with no userspace driver yet stay unknown and are not counted.
@@ -7864,8 +7838,7 @@ fn print_count(n: u32) {
 // than declared, so adding a driver meant editing this file, and nothing could check that the
 // image's drivers and the code's list agreed. `system-manifest` refuses a duplicate identity, an
 // ambiguous equal-priority match, an empty rule set, a rule naming something discovery cannot
-// answer, and a boot-critical driver staged on the volume it exists to mount, all before this table
-// is emitted.
+// answer, and a driver pinned into `init.pkg` that provides no disk, all before this table is emitted.
 
 // ONE RULE IS A CONJUNCTION: every predicate that is present must hold, and `None` means "do not
 // ask" rather than "must be absent". A driver's rule list is the disjunction.
@@ -7931,10 +7904,10 @@ struct Entry {
 	// The staged file, which is what the loader asks for - not derived from the name, because the
 	// two differ for a pinned driver and deriving it is how they drift.
 	artifact: &'static [u8],
-	// WHETHER THE VOLUME CANNOT BE MOUNTED WITHOUT IT, which is the only thing selection asks of
-	// the manifest's four lifecycle classes: a boot-critical driver is staged in `init.pkg` and
-	// bound in phase one, and everything else waits for a volume.
-	boot_critical: bool,
+	// WHETHER IT IS IN `init.pkg`: such a driver binds in phase one, because the system volume may be on
+	// a disk it provides, and everything else waits for that volume. A fact about the driver - what an
+	// operator may do to one device is `SystemRoot`'s.
+	bootstrap: bool,
 	// How specific the match is, as a rank: generic 0, exact 1, quirk 2. Only compared, never
 	// named - the names are the manifest's and `system-manifest` is what checks them.
 	priority: u8,

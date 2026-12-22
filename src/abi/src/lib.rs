@@ -64,6 +64,7 @@ pub const CONNECT_OP: u16 = 0xffff;
 
 // The canonical structured-log record type and its representations (text, JSON,
 // CBOR), shared by emitters, LogService, and the kernel.
+pub mod boot_report;
 pub mod log;
 
 // Syscall numbers (the stable ABI index). Handlers live in the kernel's
@@ -263,7 +264,11 @@ pub const SYS_PROCESS_LOAD_MODULE: u64 = 63;
 // bytes written, or 0 on an ordinary boot that named none. The kernel already reads it to
 // decide what to print; userspace needs the same answer to decide what a build is allowed
 // to do, and a development-only facility cannot gate itself on anything softer.
+// With a2 = `BOOT_PROFILE_DRILL` a DEVELOPMENT BUILD'S KERNEL answers the words the harness named for this boot's drill
+// instead - the faults a gate wants from its first service on - and only on a boot that named a profile. Any other
+// build's kernel has no such answer and says ERR_INVALID.
 pub const SYS_BOOT_PROFILE: u64 = 64;
+pub const BOOT_PROFILE_DRILL: u64 = 1;
 
 // Create a ProcessGroup over a set of Process handles, and signal one. A group is how a
 // pipeline is one job: `a | b | c` is interrupted as a whole, not one stage at a time.
@@ -318,6 +323,10 @@ pub const SYS_DEVICE_QUIESCED: u64 = 74;
 // The most capabilities one message may carry: stdin, stdout, stderr and one spare. Bounded
 // like everything else here, so a sender cannot make the receiver allocate by asking.
 pub const MAX_MESSAGE_CAPS: usize = 4;
+
+// Where `SYS_CHANNEL_RECV_CAPS_STAMPED` puts the arrival tick: the word after the count and every handle slot, whatever
+// the message carried.
+pub const RECV_CAPS_STAMP_WORD: usize = MAX_MESSAGE_CAPS + 1;
 
 // The most bytes one message may carry. There was no limit at all: `sys_channel_send` sized a
 // kernel `Vec` straight off the caller's length and built the payload BEFORE the message was
@@ -1796,6 +1805,18 @@ pub const SYS_MEMORY_PLUG_REGION: u64 = 133;
 pub const SYS_MEMORY_PLUG_ONLINE: u64 = 134;
 pub const SYS_MEMORY_PLUG_OFFLINE: u64 = 135;
 pub const SYS_MEMORY_PLUG_STATE: u64 = 136;
+
+// `SYS_CHANNEL_RECV_CAPS` that also says WHEN THE MESSAGE ARRIVED: the same four arguments, the same count and handle
+// slots, and the tick the message was queued at - `SYS_CLOCK_GET`'s clock - as one `u64` at word `RECV_CAPS_STAMP_WORD`
+// of the output. The output is therefore `RECV_CAPS_STAMP_WORD + 1` words, and all of them have to be there.
+//
+// For a receiver that holds an answer to a deadline and does not always read at once: read time says when the receiver
+// got round to it, and this says when the peer answered. The kernel writes it as it queues the message, so the sender
+// has no say in it, and along one endpoint it never goes down.
+//
+// The word means nothing unless the call succeeded. A buffer that takes the payload or the stamp only in part leaves the
+// message at the head of the queue with the stamp it had.
+pub const SYS_CHANNEL_RECV_CAPS_STAMPED: u64 = 137;
 
 pub const MAX_INJECT_PERMILLE: u64 = 500;
 

@@ -80,6 +80,7 @@ pub const SYNOPSES: &[(&str, &str)] = &[
 	("lsusb", "lsusb [json] - print the USB bus inventory"),
 	("gamepad", "gamepad [--lines] - show which button is pressed on which gamepad"),
 	("lssvc", "lssvc [json] [prefix] - list the services and their state"),
+	("restartctl", "restartctl [show [NAME] | set --services|--drivers|--service NAME|--driver NAME PARAMETER VALUE... | reset [NAME]] [--json] - how often a service or a driver is started again, and what happens when that is over"),
 	// system / status tools
 	("ps", "ps [json] - list the running processes"),
 	("free", "free [-h] - print the memory totals"),

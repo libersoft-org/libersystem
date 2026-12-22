@@ -1,4 +1,7 @@
 use super::*;
+use driver_binding::Admission;
+use service_logic::driver_settings::DriverSettings;
+use service_logic::restart_policy::{Attempts, Kind, Policy};
 
 // Development boot exercises the real catalogue and the real kernel handle table. The provider
 // has no consumer, so its offered endpoint remains the catalogue's responsibility at withdrawal.
@@ -48,7 +51,7 @@ pub fn unopened_provider_withdrawal() {
 // endpoint is found closed, each entry holding no handle and counting no consumer - and the catalogue's `open`
 // refuses both, since a bus is only ever reached through a connection scoped to one address or one line.
 pub fn scoped_bus_publication() {
-	static BUS: Entry = Entry { name: b"bus-publication-fixture", artifact: b"", boot_critical: false, priority: 0, requires: &[], provides: &[(driver_protocol::provider::I2C_BUS, 1, 8), (driver_protocol::provider::GPIO_LINES, 1, 16)], heartbeat_deadline: None, suspend_deadline: None, rules: &[] };
+	static BUS: Entry = Entry { name: b"bus-publication-fixture", artifact: b"", bootstrap: false, priority: 0, requires: &[], provides: &[(driver_protocol::provider::I2C_BUS, 1, 8), (driver_protocol::provider::GPIO_LINES, 1, 16)], heartbeat_deadline: None, suspend_deadline: None, rules: &[] };
 	let binding = BindingId::new(0, 0, 0, 1);
 	let mut catalogue = Catalogue::new();
 	let mut offers = Offers::new();
@@ -97,7 +100,7 @@ pub fn pending_shutdown_outcomes() {
 		node.record.move_to(BindingState::Binding, None);
 		node.record.move_to(BindingState::Stopping, None);
 		let deadline = clock().saturating_add(1);
-		node.teardown = Some(Teardown { pending: driver_binding::Pending { process: event, claim: 0, domain: 0, exited: false, state: Some(driver_binding::CLAIM_FREE) }, deadline, landed: None, cause: FailureCause::Stopped, retrying: false, planned_stop: true, intent: driver_binding::StopIntent::Shutdown, began_at: 0 });
+		node.teardown = Some(Teardown { pending: driver_binding::Pending { process: event, claim: 0, domain: 0, exited: false, state: Some(driver_binding::CLAIM_FREE) }, deadline, landed: None, cause: FailureCause::Stopped, retrying: false, planned_stop: true, intent: driver_binding::StopIntent::Shutdown, began_at: 0, quiet: false });
 		let mut catalogue = Catalogue::new();
 		let mut bytes = [0; 128];
 		settle_shutdown_node(&mut node, &mut catalogue, &mut bytes, deadline);
@@ -116,138 +119,398 @@ pub fn pending_shutdown_outcomes() {
 // STOPPED and exits, so one drain reads the frame and then the closed channel. That closure is the
 // teardown's consequence, not a second outcome - read as one, it captured every clean stop as a
 // `driver-exited` incident and overwrote a forced stop's `hung` with the same.
+//
+// EVERY CASE IS A CONVERSATION THAT HAPPENED: the `STOP` goes out through the helper every planned stop uses and is taken
+// off the driver's end before that end answers, because an answer to a question that was never delivered certifies
+// nothing. And no case is forced by a clock of its own making - the supervision paths run as they do in the loops, and
+// what they find on the channel is what decides.
+//
+// A TIMELY ANSWER IS LEFT UNREAD UNTIL ITS DEADLINE HAS PASSED, which is the case this exists for: a manager busy elsewhere
+// reads late, and the driver answered in time. The waiting is done here, outside the paths under test.
 fn planned_stop_deadlines() {
-	for shutdown in [false, true] {
+	// WHOSE BOUND ENDS THE STOP. Ordinary supervision has the node's own deadline; a shutdown has the earlier of that and
+	// its overall one, so both orders are here - and in each the later of the two is still ahead when the answer is queued.
+	const FAR: u64 = 6000;
+	#[derive(Clone, Copy, PartialEq, Eq)]
+	enum Bound {
+		Supervision,
+		ShutdownNodeFirst,
+		ShutdownOverallFirst,
+	}
+	for bound in [Bound::Supervision, Bound::ShutdownNodeFirst, Bound::ShutdownOverallFirst] {
 		for (timely, exits) in [(true, false), (true, true), (false, false), (false, true)] {
-			let (control, driver) = channel().expect("stop deadline fixture channel");
-			let mut node = Node::new(0, &DeviceInfo::default(), Vec::new());
-			node.id = node.id.rebound(1);
-			assert!(node.record.move_to(BindingState::Binding, None));
-			assert!(node.record.move_to(BindingState::Stopping, None));
-			node.stop_intent = driver_binding::StopIntent::OperatorDisable;
-			node.binding = Some(Binding { domain: 0, process: 0, channel: control, claim: 0, key: ClaimKey::default() });
-			// Shutdown must apply its earlier overall bound before reading this reply.
-			node.stop_deadline = if timely || shutdown { u64::MAX } else { clock().max(1) };
-			assert!(send_frame(driver, driver_protocol::Opcode::Stopped, node.id.generation, &[], 0, 0));
-			if exits {
-				close(driver);
+			let mut confirmed = false;
+			// A TIMELY SETUP THE CLOCK RAN PAST IS NOT A TIMELY CASE, so it is thrown away and set up again - a slow machine
+			// can lose a tick anywhere - and a machine that loses every one of these has not shown the case at all.
+			for _ in 0..32 {
+				let (control, driver) = channel().expect("stop deadline fixture channel");
+				let mut node = Node::new(0, &DeviceInfo::default(), Vec::new());
+				node.id = node.id.rebound(1);
+				assert!(node.record.move_to(BindingState::Binding, None));
+				node.binding = Some(Binding { domain: 0, process: 0, channel: control, claim: 0, key: ClaimKey::default() });
+				node.stop_intent = driver_binding::StopIntent::OperatorDisable;
+				assert!(node.record.move_to(BindingState::Stopping, None));
+				let mut bytes = [0; 128];
+				assert!(send_stop(&mut node), "the synthetic driver's queue has room for its STOP");
+				let Polled::Message { len, .. } = try_recv(driver, &mut bytes) else { panic!("the STOP reached the driver's end") };
+				assert!(driver_protocol::Header::decode(&bytes[..len]).is_ok_and(|header| header.opcode == driver_protocol::Opcode::Stop), "and it is a STOP");
+
+				// The deadlines, before the answer.
+				let deadline = clock().saturating_add(if timely { 3 } else { 1 });
+				let later = deadline.saturating_add(FAR);
+				let overall = match bound {
+					Bound::Supervision => 0,
+					Bound::ShutdownNodeFirst => later,
+					Bound::ShutdownOverallFirst => deadline,
+				};
+				node.stop_deadline = if bound == Bound::ShutdownOverallFirst { later } else { deadline };
+				if !timely {
+					sleep_until(deadline);
+					assert!(clock() >= deadline, "a late answer is sent after the deadline and not near it");
+				}
+				assert!(send_frame(driver, driver_protocol::Opcode::Stopped, node.id.generation, &[], 0, 0));
+				let sent_by = clock();
+				if exits {
+					close(driver);
+				}
+				assert!(sent_by < later, "the later bound was still ahead when the answer was queued");
+				if timely {
+					if sent_by >= deadline {
+						close(control);
+						if !exits {
+							close(driver);
+						}
+						continue;
+					}
+					sleep_until(deadline.saturating_add(1));
+					assert!(clock() > deadline, "the answer is read after the deadline it met");
+				}
+				confirmed = true;
+
+				let mut catalogue = Catalogue::new();
+				if bound == Bound::Supervision {
+					// The loops' own order: the channels are read, then the events reduced. Bounded, because every case here is
+					// decided by what is already on the channel.
+					for _ in 0..4 {
+						tick_heartbeats(core::slice::from_mut(&mut node), &mut bytes);
+						let _ = advance(&mut node, b"stop-deadline-fixture", &mut catalogue);
+					}
+				} else {
+					settle_shutdown_node(&mut node, &mut catalogue, &mut bytes, overall);
+				}
+				let closure_recorded = node.incident_report.as_ref().is_some_and(|report| report.cause == FailureCause::DriverExited);
+				if closure_recorded {
+					debug_write(b"DeviceManager: a driver's channel closing after its stop was recorded as an incident\n");
+				}
+				assert!(!closure_recorded, "the channel of a binding its teardown has taken closing is not a second outcome");
+				assert!(node.binding.is_none() && node.teardown.is_none());
+				assert!(node.record.state == BindingState::Disabled);
+				assert_eq!(node.stop_deadline, 0);
+				let forced = node.incident_report.as_ref().is_some_and(|report| report.cause == FailureCause::Hung);
+				if forced == timely {
+					debug_write(b"DeviceManager: STOPPED deadline ordering misclassified a planned stop\n");
+				}
+				assert_eq!(forced, !timely, "a STOPPED that arrived in time certifies a clean stop however late it is read, and a late one never does");
+				assert_eq!(node.incident_report.is_none(), timely);
+				if !exits {
+					assert!(matches!(try_recv(driver, &mut bytes), Polled::Closed));
+					close(driver);
+				}
+				break;
 			}
-			let mut catalogue = Catalogue::new();
-			let mut bytes = [0; 128];
-			if shutdown {
-				let deadline = if timely { clock().saturating_add(100) } else { clock().max(1) };
-				settle_shutdown_node(&mut node, &mut catalogue, &mut bytes, deadline);
-			} else {
-				tick_heartbeats(core::slice::from_mut(&mut node), &mut bytes);
-				// A timely frame may be queued before the outer loop gets to its timer.
-				expire_planned_stop(&mut node, u64::MAX);
-				let _ = advance(&mut node, b"stop-deadline-fixture", &mut catalogue);
-				let _ = advance(&mut node, b"stop-deadline-fixture", &mut catalogue);
+			if !confirmed {
+				debug_write(b"DeviceManager: the clock ran past every timely STOPPED this fixture set up\n");
 			}
-			let closure_recorded = node.incident_report.as_ref().is_some_and(|report| report.cause == FailureCause::DriverExited);
-			if closure_recorded {
-				debug_write(b"DeviceManager: a driver's channel closing after its stop was recorded as an incident\n");
-			}
-			assert!(!closure_recorded, "the channel of a binding its teardown has taken closing is not a second outcome");
-			assert!(node.binding.is_none() && node.teardown.is_none());
-			assert!(node.record.state == BindingState::Disabled);
-			assert_eq!(node.stop_deadline, 0);
-			let forced = node.incident_report.as_ref().is_some_and(|report| report.cause == FailureCause::Hung);
-			if forced == timely {
-				debug_write(b"DeviceManager: STOPPED deadline ordering misclassified a planned stop\n");
-			}
-			assert_eq!(forced, !timely, "only a STOPPED read before expiry can certify a clean stop");
-			assert_eq!(node.incident_report.is_none(), timely);
-			if !exits {
-				assert!(matches!(try_recv(driver, &mut bytes), Polled::Closed));
-				close(driver);
-			}
+			assert!(confirmed, "each case has to have been seen, the timely ones above all");
 		}
 	}
 }
 
-// Exercise the production Node admission, READY/fault reducer and live policy actions. Empty
-// holdings keep the fixture away from real devices while still traversing the manager's paths.
+// ONE BIND OF A FIXTURE'S NODE AS FAR AS ITS CLAIM: what it was admitted on, or None for one that was refused. Its holdings
+// are empty, which keeps the fixture away from real devices while still taking the manager's own paths.
+fn claim_next(node: &mut Node) -> Option<Admission> {
+	let admitted = node.admit_bind_attempt(clock())?;
+	node.claim_admitted();
+	node.retry_at = 0;
+	node.id = node.id.rebound(node.id.generation + 1);
+	node.running = (node.candidate < node.candidates.len()).then_some(node.candidate);
+	node.binding = Some(Binding { domain: 0, process: 0, channel: 0, claim: 0, key: ClaimKey::default() });
+	assert!(node.record.move_to(BindingState::Binding, None));
+	Some(admitted)
+}
+
+// Its driver came up.
+fn come_up(node: &mut Node, catalogue: &mut Catalogue) {
+	assert!(node.push(BindingEvent::Ready { generation: node.id.generation }));
+	let _ = advance(node, b"restart-fixture", catalogue);
+	assert!(node.record.state == BindingState::Online);
+}
+
+// Its driver ended: the fault, and then the teardown that has nothing to wait for.
+fn fall_over(node: &mut Node, catalogue: &mut Catalogue) -> Step {
+	assert!(node.push(BindingEvent::Exited { generation: node.id.generation }));
+	let _ = advance(node, b"restart-fixture", catalogue);
+	let step = advance(node, b"restart-fixture", catalogue);
+	assert!(node.teardown.is_none() && node.binding.is_none());
+	step
+}
+
+// Its device did not come back from a sleep, said the way a driver says it.
+fn lose_to_a_sleep(node: &mut Node, catalogue: &mut Catalogue) -> Step {
+	assert!(node.record.move_to(BindingState::Suspended, None));
+	assert!(node.push(BindingEvent::Resumed { generation: node.id.generation, back: false }));
+	let _ = advance(node, b"restart-fixture", catalogue);
+	let step = advance(node, b"restart-fixture", catalogue);
+	assert!(node.teardown.is_none() && node.binding.is_none());
+	step
+}
+
+// Exercise the production Node admission, READY/fault reducer and live policy actions.
 pub fn boot_attempt_budget() {
+	let shipped = Kind::Driver.shipped();
+	let Attempts::Finite(most) = shipped.attempts else { panic!("the shipped policy of a driver has a limit") };
 	let mut node = Node::new(0, &DeviceInfo::default(), Vec::new());
 	let mut catalogue = Catalogue::new();
-	for spent in 1..=MAX_AUTOMATIC_ATTEMPTS {
+	for spent in 1..=most {
 		node.incident = Incident { opened: true, deadline: 0, teardown_reserve: 0 };
-		assert!(node.admit_bind_attempt(clock()));
-		node.claim_admitted();
-		node.id = node.id.rebound(spent as u64);
-		node.binding = Some(Binding { domain: 0, process: 0, channel: 0, claim: 0, key: ClaimKey::default() });
-		assert!(node.record.move_to(BindingState::Binding, None));
-		assert!(node.push(BindingEvent::Ready { generation: node.id.generation }));
-		let _ = advance(&mut node, b"budget-fixture", &mut catalogue);
-		assert!(node.record.state == BindingState::Online);
-		if node.attempt != spent {
-			debug_write(b"DeviceManager: READY refunded the boot automatic-attempt budget\n");
+		assert!(claim_next(&mut node) == Some(Admission::Automatic));
+		come_up(&mut node, &mut catalogue);
+		if node.spent(clock()) != spent {
+			debug_write(b"DeviceManager: READY refunded the automatic-attempt budget\n");
 		}
-		assert_eq!(node.attempt, spent, "READY cannot refund this boot's automatic attempts");
+		assert_eq!(node.spent(clock()), spent, "READY alone does not end a run of failures");
 		assert!(!node.incident.opened);
 		// The online fault must replace an expired deadline, without replacing the count.
 		node.incident = Incident { opened: true, deadline: 1, teardown_reserve: 0 };
 		assert!(node.push(BindingEvent::Exited { generation: node.id.generation }));
 		let _ = advance(&mut node, b"budget-fixture", &mut catalogue);
-		assert_eq!(node.attempt, spent, "an online fault opens time, not automatic attempts");
+		assert_eq!(node.spent(clock()), spent, "an online fault opens time, not automatic attempts");
 		assert!(node.incident.opened && (node.incident.deadline == 0 || node.incident.deadline > 1));
 		let _ = advance(&mut node, b"budget-fixture", &mut catalogue);
 		assert!(node.teardown.is_none());
-		assert!(node.record.state == if spent < MAX_AUTOMATIC_ATTEMPTS { BindingState::Backoff } else { BindingState::Failed });
+		assert!(node.record.state == if spent < most { BindingState::Backoff } else { BindingState::Failed });
+		if spent < most {
+			assert_eq!(node.retry_at, node.retries.streak.failed_at().expect("a failure is counted") + shipped.wait_ticks(spent), "each wait is the policy's, from the failure on");
+		}
 	}
-	assert_eq!(node.record.attempts, MAX_AUTOMATIC_ATTEMPTS);
-	assert!(!node.has_bind_allowance());
-	assert!(!node.admit_bind_attempt(clock()));
+	assert_eq!(node.record.attempts, most);
+	assert!(node.allowance(clock()).is_none());
+	assert!(node.admit_bind_attempt(clock()).is_none());
 	apply_policy(core::slice::from_mut(&mut node), 0, proto::system::PolicyVerb::Disable, "", &mut catalogue);
 	apply_policy(core::slice::from_mut(&mut node), 0, proto::system::PolicyVerb::Enable, "", &mut catalogue);
-	assert_eq!(node.attempt, MAX_AUTOMATIC_ATTEMPTS, "disable/enable cannot replenish the boot budget");
-	assert!(!node.has_bind_allowance());
+	assert_eq!(node.spent(clock()), most, "disable/enable cannot replenish the budget");
+	assert!(node.allowance(clock()).is_none());
 
-	for already_spent in [0, 1, MAX_AUTOMATIC_ATTEMPTS] {
+	for already_spent in [0, 1, most] {
 		let mut node = Node::new(0, &DeviceInfo::default(), Vec::new());
-		node.attempt = already_spent;
+		for _ in 0..already_spent {
+			node.retries.streak.charge();
+		}
 		assert!(node.record.record_failure(FailureCause::DriverMissing));
 		apply_policy(core::slice::from_mut(&mut node), 0, proto::system::PolicyVerb::Retry, "", &mut catalogue);
 		apply_policy(core::slice::from_mut(&mut node), 0, proto::system::PolicyVerb::Disable, "", &mut catalogue);
 		assert!(!node.retry_pending && !node.retry_once && !node.restart_requested, "disable cancels a pending operator request");
 		apply_policy(core::slice::from_mut(&mut node), 0, proto::system::PolicyVerb::Enable, "", &mut catalogue);
-		assert_eq!(node.attempt, already_spent);
+		assert_eq!(node.spent(clock()), already_spent);
 		assert!(!node.retry_once && !node.retry_pending, "enable cannot revive a cancelled allowance");
-		assert_eq!(node.has_bind_allowance(), already_spent < MAX_AUTOMATIC_ATTEMPTS);
+		assert_eq!(node.allowance(clock()).is_some(), already_spent < most);
 		assert!(node.record.record_failure(FailureCause::DriverMissing));
 		apply_policy(core::slice::from_mut(&mut node), 0, proto::system::PolicyVerb::Retry, "", &mut catalogue);
-		assert_eq!(node.attempt, already_spent, "an operator grant must preserve automatic spending");
-		assert!(node.retry_once && node.retry_pending && node.has_bind_allowance());
+		assert_eq!(node.spent(clock()), already_spent, "an operator grant must preserve automatic spending");
+		assert!(node.retry_once && node.retry_pending && node.allowance(clock()) == Some(Admission::Operator));
 		node.incident = Incident { opened: true, deadline: 300, teardown_reserve: 50 };
-		assert!(!node.admit_bind_attempt(250), "an operator cannot spend the teardown reserve");
+		assert!(node.admit_bind_attempt(250).is_none(), "an operator cannot spend the teardown reserve");
 		assert!(node.retry_pending);
-		assert!(node.admit_bind_attempt(20));
-		node.refund_unclaimed_attempt();
+		let admitted = node.admit_bind_attempt(20).expect("an operator's attempt is admitted whatever the count says");
+		assert!(admitted == Admission::Operator);
+		node.refund_unclaimed_attempt(admitted);
 		assert!(node.retry_pending && !node.finish_operator_attempt(), "a refused claim cannot spend the operator grant");
-		assert_eq!(node.attempt, already_spent);
+		assert_eq!(node.spent(clock()), already_spent);
 		spend_candidate(&mut node);
-		assert!(node.has_bind_allowance(), "an unstarted candidate cannot spend the operator grant");
-		assert!(node.admit_bind_attempt(30));
+		assert!(node.allowance(clock()).is_some(), "an unstarted candidate cannot spend the operator grant");
+		assert!(node.admit_bind_attempt(30) == Some(Admission::Operator));
 		node.claim_admitted();
-		assert_eq!(node.attempt, already_spent);
+		assert_eq!(node.spent(clock()), already_spent);
 		assert_eq!(node.record.attempts, 1);
 		assert!(!node.retry_pending && node.retry_once);
-		assert!(!node.has_bind_allowance() && !node.admit_bind_attempt(40), "the operator grant cannot admit a second attempt");
+		assert!(node.allowance(clock()).is_none() && node.admit_bind_attempt(40).is_none(), "the operator grant cannot admit a second attempt");
 		// A retryable failure before READY must stop even when automatic spending is still 0/1.
 		node.incident = Incident { opened: true, deadline: 0, teardown_reserve: 0 };
 		node.id = node.id.rebound(1);
 		node.binding = Some(Binding { domain: 0, process: 0, channel: 0, claim: 0, key: ClaimKey::default() });
 		assert!(node.record.move_to(BindingState::Binding, None));
-		assert!(node.push(BindingEvent::Exited { generation: node.id.generation }));
-		let _ = advance(&mut node, b"operator-budget-fixture", &mut catalogue);
-		assert!(matches!(advance(&mut node, b"operator-budget-fixture", &mut catalogue), Step::NextCandidate));
+		assert!(matches!(fall_over(&mut node, &mut catalogue), Step::NextCandidate));
 		assert!(node.record.state == BindingState::Failed, "a failed operator attempt cannot enter automatic Backoff");
 		assert!(node.finish_operator_attempt(), "the completed operator attempt stops automatic fallback");
 		assert!(!node.finish_operator_attempt());
-		assert_eq!(node.attempt, already_spent);
+		assert_eq!(node.spent(clock()), already_spent);
 	}
 	debug_write(b"DeviceManager: boot attempt budget and one-shot operator retry verified\n");
+}
+
+// A DEVICE THAT DOES NOT COME BACK FROM A SLEEP IS BOUND AGAIN ON THE SLEEP'S ACCOUNT, through the suspend, the driver's
+// answer, the teardown and the admission a real one goes through - and what comes after that one bind is on the policy's.
+pub fn sleep_rebinds() {
+	let entry = policed_entry();
+	let mut catalogue = Catalogue::new();
+
+	// EVERY SLEEP OF A LONG BOOT, with the count at its limit: the bind that follows is admitted and charged nothing.
+	let mut rules = Rules::new();
+	let mut node = governed(&mut rules, entry, Policy { attempts: Attempts::Finite(1), ..Kind::Driver.shipped() });
+	assert!(claim_next(&mut node) == Some(Admission::Automatic));
+	for _ in 0..5 {
+		come_up(&mut node, &mut catalogue);
+		assert!(matches!(lose_to_a_sleep(&mut node, &mut catalogue), Step::Again), "the bind after a sleep is not the count's to refuse");
+		assert!(node.record.state == BindingState::Backoff && node.retry_at != 0);
+		// A CLAIM THAT IS REFUSED LEAVES THE GRANT where it was, and takes nothing from the count.
+		let admitted = node.admit_bind_attempt(clock()).expect("the grant admits");
+		assert!(admitted == Admission::FreeRebind);
+		node.refund_unclaimed_attempt(admitted);
+		assert_eq!(node.spent(clock()), 1);
+		assert!(claim_next(&mut node) == Some(Admission::FreeRebind));
+		assert_eq!(node.spent(clock()), 1, "it is charged to nobody");
+		assert!(node.allowance(clock()).is_none(), "and there is one of it");
+	}
+	// IT FAILS BEFORE IT IS UP, and what is asked then is what the policy has left: nothing.
+	assert!(matches!(fall_over(&mut node, &mut catalogue), Step::NextCandidate));
+	assert!(node.record.state == BindingState::Failed);
+
+	// WITH A LIMIT OF ONE, WELL FOR LONG ENOUGH: the free bind leaves the count at nothing spent, so the failure of that
+	// bind has exactly one more after it.
+	let mut rules = Rules::new();
+	let mut node = governed(&mut rules, entry, Kind::Driver.shipped());
+	// No interval an operator can ask for is this short, and none can be waited for here.
+	node.retries.policies = alloc::vec![Policy { attempts: Attempts::Finite(1), reset_after: 0, ..Kind::Driver.shipped() }];
+	assert!(claim_next(&mut node) == Some(Admission::Automatic));
+	come_up(&mut node, &mut catalogue);
+	assert_eq!(node.spent(clock()), 0, "it has been well for as long as its policy asks");
+	assert!(matches!(lose_to_a_sleep(&mut node, &mut catalogue), Step::Again));
+	assert_eq!(node.spent(clock()), 0);
+	assert!(claim_next(&mut node) == Some(Admission::FreeRebind));
+	assert_eq!(node.spent(clock()), 0);
+	assert!(matches!(fall_over(&mut node, &mut catalogue), Step::Again), "the policy's one attempt is still there");
+	assert!(claim_next(&mut node) == Some(Admission::Automatic));
+	assert_eq!(node.spent(clock()), 1);
+	assert!(matches!(fall_over(&mut node, &mut catalogue), Step::NextCandidate));
+	assert!(node.record.state == BindingState::Failed);
+
+	// THREE SPENT, AND THE LIMIT LOWERED TO ONE WHILE IT RUNS: the sleep's bind is admitted above the limit, the count
+	// stays where it was, and nothing follows a failure of it.
+	let mut rules = Rules::new();
+	let mut node = governed(&mut rules, entry, Policy { attempts: Attempts::Finite(3), ..Kind::Driver.shipped() });
+	for _ in 0..2 {
+		assert!(claim_next(&mut node) == Some(Admission::Automatic));
+		assert!(matches!(fall_over(&mut node, &mut catalogue), Step::Again));
+	}
+	assert!(claim_next(&mut node) == Some(Admission::Automatic));
+	come_up(&mut node, &mut catalogue);
+	assert!(send_policy(&mut rules, core::slice::from_mut(&mut node), 2, entry, Policy { attempts: Attempts::Finite(1), ..Kind::Driver.shipped() }));
+	assert!(node.record.state == BindingState::Online, "a driver that is up is not what the new limit is about");
+	assert!(matches!(lose_to_a_sleep(&mut node, &mut catalogue), Step::Again));
+	assert!(send_policy(&mut rules, core::slice::from_mut(&mut node), 3, entry, Policy { attempts: Attempts::Finite(1), delay: 5000, max_delay: 5000, ..Kind::Driver.shipped() }));
+	assert!(node.record.state == BindingState::Backoff, "a sleep's bind is not the policy's to take");
+	assert!(claim_next(&mut node) == Some(Admission::FreeRebind));
+	assert_eq!(node.spent(clock()), 3);
+	assert!(matches!(fall_over(&mut node, &mut catalogue), Step::NextCandidate));
+	assert!(node.record.state == BindingState::Failed && node.allowance(clock()).is_none());
+
+	// A DISABLE TAKES THE GRANT AWAY, and so does a teardown that does not confirm.
+	let mut rules = Rules::new();
+	let mut node = governed(&mut rules, entry, Policy { attempts: Attempts::Finite(1), ..Kind::Driver.shipped() });
+	assert!(claim_next(&mut node) == Some(Admission::Automatic));
+	come_up(&mut node, &mut catalogue);
+	assert!(matches!(lose_to_a_sleep(&mut node, &mut catalogue), Step::Again));
+	apply_policy(core::slice::from_mut(&mut node), 0, proto::system::PolicyVerb::Disable, "", &mut catalogue);
+	assert!(node.record.state == BindingState::Disabled && node.allowance(clock()).is_none());
+
+	let mut node = governed(&mut rules, entry, Policy { attempts: Attempts::Finite(1), ..Kind::Driver.shipped() });
+	assert!(claim_next(&mut node) == Some(Admission::Automatic));
+	come_up(&mut node, &mut catalogue);
+	assert!(node.record.move_to(BindingState::Suspended, None));
+	assert!(node.push(BindingEvent::Resumed { generation: node.id.generation, back: false }));
+	let _ = advance(&mut node, b"restart-fixture", &mut catalogue);
+	let (silent, peer) = channel().expect("a process that does not end");
+	if let Some(teardown) = node.teardown.as_mut() {
+		teardown.pending.process = silent;
+		teardown.pending.exited = false;
+		teardown.deadline = 1;
+	}
+	assert!(matches!(advance(&mut node, b"restart-fixture", &mut catalogue), Step::Done));
+	close(peer);
+	assert!(node.record.state == BindingState::Quarantined && node.allowance(clock()).is_none() && node.retry_due() == 0, "a device that may still be live is not bound again");
+	debug_write(b"DeviceManager: a sleep's rebind is free once, whatever the count is\n");
+}
+
+// WHAT A CHANGED SETTING DOES TO A DEVICE THAT IS WAITING, sent the way the supervisor sends it.
+pub fn restart_settings() {
+	let entry = policed_entry();
+	let mut catalogue = Catalogue::new();
+	let slow = Policy { attempts: Attempts::Finite(3), delay: 1000, backoff: 1, max_delay: 1000, ..Kind::Driver.shipped() };
+	let mut rules = Rules::new();
+	let mut node = governed(&mut rules, entry, slow);
+	for _ in 0..2 {
+		assert!(claim_next(&mut node) == Some(Admission::Automatic));
+		assert!(matches!(fall_over(&mut node, &mut catalogue), Step::Again));
+	}
+	let failed_at = node.retries.streak.failed_at().expect("two failures are counted");
+	assert_eq!(node.retry_at, failed_at + slow.wait_ticks(2));
+
+	// THE WAIT MOVES, counted from the failure and not from the change.
+	assert!(send_policy(&mut rules, core::slice::from_mut(&mut node), 2, entry, Policy { delay: 3000, max_delay: 3000, ..slow }));
+	assert_eq!(node.retry_at, failed_at + 3 * TICKS_PER_SECOND);
+	// THE SAME REVISION AGAIN IS ANSWERED AND CHANGES NOTHING, an older one is not answered, and neither is one cut short.
+	assert!(send_policy(&mut rules, core::slice::from_mut(&mut node), 2, entry, slow));
+	assert!(!send_policy(&mut rules, core::slice::from_mut(&mut node), 1, entry, slow));
+	let whole = DriverSettings { revision: 9, default: slow, named: Vec::new() }.encode();
+	assert!(rules.install(&whole[..whole.len() - 1], core::slice::from_mut(&mut node)).is_none());
+	assert_eq!(node.retry_at, failed_at + 3 * TICKS_PER_SECOND);
+
+	// A CHAIN WITHOUT THE TIME FOR THE WAIT ENDS AND THE WAIT DOES NOT: the tick and the count are kept, and the standing
+	// loop opens a chain of its own for the bind.
+	node.incident = Incident { opened: true, deadline: clock() + 1, teardown_reserve: 0 };
+	assert!(send_policy(&mut rules, core::slice::from_mut(&mut node), 3, entry, slow));
+	assert!(!node.incident.opened && node.record.state == BindingState::Backoff);
+	assert_eq!(node.retry_due(), failed_at + slow.wait_ticks(2));
+	assert_eq!(node.retry_due_in_this_pass(), 0, "no bring-up pass is held open for it");
+	assert_eq!(node.spent(clock()), 2);
+	node.open_for_a_retry();
+	assert!(node.incident.opened && node.incident.allows_backoff(0) && node.retry_due_in_this_pass() != 0);
+
+	// THE LIMIT GOES BELOW WHAT IS SPENT, and the wait is over: the device has failed, once.
+	assert!(send_policy(&mut rules, core::slice::from_mut(&mut node), 4, entry, Policy { attempts: Attempts::Finite(2), ..slow }));
+	assert!(node.record.state == BindingState::Failed && node.retry_due() == 0 && !node.restart_requested);
+	// AND RAISING IT AGAIN BRINGS NOTHING BACK BY ITSELF.
+	assert!(send_policy(&mut rules, core::slice::from_mut(&mut node), 5, entry, slow));
+	assert!(node.record.state == BindingState::Failed && node.retry_due() == 0);
+
+	// A DEVICE THE SYSTEM VOLUME MAY BE ON HAS THE SHIPPED RULES until it is known not to be.
+	let disk = DRIVER_REGISTRY.iter().find(|entry| entry.bootstrap).expect("a driver binds before the volume");
+	let mut rules = Rules::new();
+	let mut node = governed(&mut rules, disk, slow);
+	assert!(node.policy() == Kind::Driver.shipped() && !node.retries.exemption.is_empty());
+	rules.resolve_root(&driver_binding::SystemRoot::memory_message()[driver_binding::SystemRoot::TAG.len()..], &[], core::slice::from_mut(&mut node));
+	assert!(node.policy() == slow && node.retries.exemption.is_empty());
+	debug_write(b"DeviceManager: changed restart settings move, end and leave a wait as they say\n");
+}
+
+// A driver of this build whose devices take the settings whatever disk the system volume is on.
+fn policed_entry() -> &'static Entry {
+	DRIVER_REGISTRY.iter().find(|entry| !entry.bootstrap && entry.requires.is_empty()).expect("a driver that binds after the volume")
+}
+
+// A new node of `entry` under `policy`, which reaches it as the first set of settings.
+fn governed(rules: &mut Rules, entry: &'static Entry, policy: Policy) -> Node {
+	let mut node = Node::new(0, &DeviceInfo::default(), alloc::vec![entry]);
+	assert!(send_policy(rules, core::slice::from_mut(&mut node), 1, entry, policy));
+	node
+}
+
+// Whether a set of settings that gives `entry` this policy was answered.
+fn send_policy(rules: &mut Rules, nodes: &mut [Node], revision: u64, entry: &Entry, policy: Policy) -> bool {
+	let named = alloc::vec![(alloc::string::String::from(core::str::from_utf8(entry.name).expect("a driver's name")), policy)];
+	let answer = rules.install(&DriverSettings { revision, default: Kind::Driver.shipped(), named }.encode(), nodes);
+	rules.govern(nodes);
+	answer.is_some_and(|answer| service_logic::driver_settings::applied_revision(&answer) == Some(revision))
 }
 
 // THE KIND SUBSET IS ENFORCED BY THE SERVER AND NOT BY THE CALLER'S RESTRAINT.
@@ -291,6 +554,32 @@ pub fn catalogue_scope_denial() {
 		assert_eq!(view.bindings().len(), 0, "and the snapshot it exists for is still answered");
 	}
 	debug_write(b"DeviceManager: a catalogue connection is refused every kind it was not minted for\n");
+}
+
+// THE LARGEST BINDING SNAPSHOT THERE IS, asked for and answered over a real connection: a full table of the driver with the
+// longest name, each device with a policy of its own.
+pub fn full_binding_snapshot() {
+	let longest = DRIVER_REGISTRY.iter().max_by_key(|entry| entry.name.len()).expect("this build has drivers");
+	let mut rules = Rules::new();
+	let mut nodes: Vec<Node> = Vec::new();
+	for at in 0..MAX_NODES_IN_FLIGHT {
+		nodes.push(Node::new(at as u64, &DeviceInfo::default(), alloc::vec![longest]));
+	}
+	assert!(send_policy(&mut rules, &mut nodes, 1, longest, Policy { attempts: Attempts::Finite(u32::MAX), delay: 86_399_990, backoff: 100, max_delay: 86_399_990, reset_after: 86_399_999, ..Kind::Driver.shipped() }));
+	let mut catalogue = Catalogue::new();
+	let mut clients = CatalogueClients::new();
+	let (server, client) = channel().expect("binding snapshot channel");
+	let request = [&proto::system::provider_catalogue::OP_BINDINGS.to_le_bytes()[..], &7u32.to_le_bytes()].concat();
+	assert!(try_send(client, &request, 0));
+	let mut bytes = [0; 128];
+	assert!(serve_catalogue_once(server, false, Scope::inventory(), &mut clients, &mut catalogue, &nodes, &mut bytes), "the largest snapshot is answered");
+	let mut answer = alloc::vec![0u8; restarts::SNAPSHOT_BYTES];
+	let Polled::Message { len, .. } = try_recv(client, &mut answer) else { panic!("the snapshot reached its reader") };
+	assert!(len > 4096 && len <= restarts::SNAPSHOT_BYTES);
+	assert_eq!(answer[4..6], (MAX_NODES_IN_FLIGHT as u16).to_le_bytes(), "every device is in it");
+	close(server);
+	close(client);
+	debug_write(b"DeviceManager: the binding snapshot of a full table is answered whole\n");
 }
 
 // THE TABLE THE WHOLE MANIFEST SHARES, AT ITS BOUND. `system-manifest` checks that every row minting

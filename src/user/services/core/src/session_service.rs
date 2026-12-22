@@ -265,12 +265,7 @@ impl Sessions {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn __user_main(bootstrap: u64) -> ! {
-	// 1. report in to the supervisor that started us.
-	{
-		send_blocking(bootstrap, b"SessionService: online", 0);
-	}
-
-	// 2. take the roles the plan says this service is handed - here one, the channel clients
+	// 1. take the roles the plan says this service is handed - here one, the channel clients
 	//    reach us on. Checked against the GENERATED list rather than read by hand: the tag,
 	//    the kernel object type and the rights are all things a receiver can check, and a
 	//    bootstrap that is wrong is better refused by name than served with the wrong
@@ -278,9 +273,13 @@ pub extern "C" fn __user_main(bootstrap: u64) -> ! {
 	//    reports as a missing role, and there is nothing left to serve either way.
 	let mut roles: [u64; BOOTSTRAP_ROLES.len()] = [0; BOOTSTRAP_ROLES.len()];
 	if let Err(error) = receive_roles(bootstrap, &BOOTSTRAP_ROLES, &mut roles) {
-		fail_bootstrap(bootstrap, error.tag(), error.reason());
+		refuse_role(bootstrap, error);
 	}
 	let service: u64 = roles[0];
+
+	// 2. report in to the supervisor that started us, once there is something to serve: a report
+	//    before the roles are checked is one this program may take back.
+	send_blocking(bootstrap, b"SessionService: online", 0);
 
 	// 3. serve generated session requests, one session per connected channel, until the
 	//    root channel closes.

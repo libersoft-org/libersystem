@@ -16,8 +16,8 @@
 # what `mkpackages` PRODUCED rather than what the linker emitted, because the linker having been
 # asked nicely is not evidence about what shipped.
 #
-# TWO PLACES, BECAUSE THE DRIVERS LIVE IN TWO PLACES. The boot-critical one is staged as a real file
-# under `bootstrap-<arch>/libexec`, so it is checked by name. The rest are inside the system volume
+# TWO PLACES, BECAUSE THE DRIVERS LIVE IN TWO PLACES. The bootstrap ones are staged as real files
+# under `bootstrap-<arch>/libexec`, so they are checked by name. The rest are inside the system volume
 # archive, where file boundaries are not visible to a byte scan - so those are COUNTED, against a
 # floor, and the count is reported rather than assumed.
 #

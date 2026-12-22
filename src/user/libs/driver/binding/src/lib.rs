@@ -387,32 +387,64 @@ pub fn cursor_after_an_attempt(ran: usize, cursor: usize, selection_pending: boo
 	if cursor <= ran { ran + 1 } else { cursor }
 }
 
-// A missing artifact or a dependency wait preserves earlier attempts, including a one-shot grant.
-pub fn budget_after_nothing_ran(_retry_once: bool, attempt: u32) -> u32 {
-	attempt
+// WHOSE ACCOUNT ONE BIND IS ON, which is what decides whether anything is charged for it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Admission {
+	// The restart policy's: counted when it is admitted and given back when nothing was claimed.
+	Automatic,
+	// A SLEEP'S. A device that lost its state with the machine's power is not a fault, and a driver that sets one up
+	// again only by a bind answers so after EVERY such sleep - charged to the policy, the third S3 of a boot left the
+	// device failed for the rest of it. One rebind and no more: what comes after it is counted as any attempt.
+	FreeRebind,
+	// The one an operator asked for.
+	Operator,
 }
 
-// A BINDING WHOSE DEVICE DID NOT COME BACK FROM A SLEEP is bound again with the attempt its rebind will spend given back:
-// a device that lost its state with the machine's power is not a fault, and a driver that sets one up again only by a
-// bind answers so after EVERY such sleep - charged to the automatic budget, the third S3 of a boot left the device failed
-// for the rest of it. Only the rebind is free: an attempt that then fails spends as any other. An operator's one attempt
-// is not the automatic budget and is left as it is.
-pub fn budget_for_a_sleep_rebind(retry_once: bool, attempt: u32) -> u32 {
-	if retry_once { attempt } else { attempt.saturating_sub(1) }
-}
-
-// Count automatic attempts when admitted, across this node's candidates and incidents in the boot.
-// Missing artifacts and parked dependencies spend nothing; a fresh deadline does not reset spent.
-pub fn admit_attempt(spent: &mut u32, maximum: u32, now: u64, deadline: u64, reserve: u64) -> bool {
-	if *spent >= maximum || (deadline != 0 && now >= deadline.saturating_sub(reserve)) {
-		return false;
+// WHOSE ACCOUNT THE NEXT BIND OF A NODE IS ON, or None where none of the three has one left.
+//
+// `operator` is None outside an operator's attempt, and then whether that attempt is still unclaimed: its chain is that
+// one bind and nothing automatic follows it. `free_rebind` is a sleep's, still unclaimed, and is not asked about the
+// count at all. `within_limit` is what the policy says about the attempts it has spent.
+pub fn admission(operator: Option<bool>, free_rebind: bool, within_limit: bool) -> Option<Admission> {
+	match operator {
+		Some(unclaimed) => unclaimed.then_some(Admission::Operator),
+		None if free_rebind => Some(Admission::FreeRebind),
+		None => within_limit.then_some(Admission::Automatic),
 	}
-	*spent += 1;
-	true
 }
 
-pub fn handshake_expired(state: BindingState, deadline: u64, now: u64) -> bool {
-	state == BindingState::Binding && deadline != 0 && now >= deadline
+// WHETHER THAT BIND STARTS NOW. The count is one question and the time is another, and a bind needs both: `deadline` ends
+// the chain this one would be in (0 for none) and `reserve` is what is kept of it for giving the device back.
+pub fn admit_attempt(admission: Option<Admission>, now: u64, deadline: u64, reserve: u64) -> Option<Admission> {
+	admission.filter(|_| deadline == 0 || now < deadline.saturating_sub(reserve))
+}
+
+// WHETHER A WINDOW HAS CLOSED, on the EVIDENCE a supervisor has that nothing came inside it. A deadline of 0 is no window.
+//
+// A DEADLINE IS ABOUT SILENCE, and a clock past it proves none: the answer may be waiting unread while its reader was
+// busy elsewhere. Two things do prove it, and each has a tick that can be compared with the deadline.
+//
+//   - A POLL THAT FOUND NOTHING, by the clock read BEFORE it: everything queued up to that tick would have been found.
+//   - THE FIRST FRAME STAMPED AT OR PAST THE DEADLINE, by its stamp: a channel is read in the order it was written, so
+//     nothing earlier is left behind it - whatever that frame says.
+//
+// `evidence` is one of those two and never the time it happens to be. The boundary itself is late, for every window.
+pub fn window_closed(deadline: u64, evidence: u64) -> bool {
+	deadline != 0 && evidence >= deadline
+}
+
+// WHETHER AN ANSWER THAT ARRIVED AT `arrived` ANSWERS A QUESTION PUT AT `asked`, inside the window that closes at
+// `deadline`.
+//
+// `asked` is the tick read just before the send that was DELIVERED, and None where none was: a frame already on its way
+// when the question went, or one with no question in front of it at all, answers nothing however well it reads. The tick
+// of the question itself is inside - a driver can answer in the tick it was asked in.
+pub fn answers_in_time(asked: Option<u64>, deadline: u64, arrived: u64) -> bool {
+	asked.is_some_and(|asked| asked <= arrived) && arrived < deadline
+}
+
+pub fn handshake_expired(state: BindingState, deadline: u64, evidence: u64) -> bool {
+	state == BindingState::Binding && window_closed(deadline, evidence)
 }
 
 // WHY A BINDING IS NOT UP.
@@ -739,6 +771,12 @@ impl BindingQueue {
 		self.count == 0
 	}
 
+	// How many more events fit. Read BEFORE a frame is taken off its channel: a frame whose event the queue then refuses
+	// is an answer nobody has any more.
+	pub fn room(&self) -> usize {
+		MAX_NODE_EVENTS - self.count
+	}
+
 	// Append one event. A full queue REFUSES the new one rather than dropping the oldest: the oldest
 	// is the one whose ordering matters - an exit before a `READY` is a different story from an exit
 	// after it - and a queue that silently forgets its front is a queue that reorders.
@@ -832,6 +870,77 @@ impl BindingId {
 	// The same function, one binding later.
 	pub fn rebound(self, generation: u64) -> Self {
 		Self { generation, ..self }
+	}
+}
+
+// ------------------------------------------------------- which device holds the system volume
+
+// WHERE THE SYSTEM VOLUME IS, which is a fact about ONE DEVICE and not about its driver.
+//
+// Every driver that can host the system volume binds before there is a volume, and only one of the
+// devices they bind holds it. That one refuses every policy verb, because the record of the policy
+// would live on the disk it takes away; the others are ordinary devices. The process that serves the
+// volume is the one that knows which disk it is, and it says so once.
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub enum SystemRoot {
+	// Nobody has said, or what was said names nothing. Every device that could hold the volume is
+	// treated as if it did: a refusal costs an operator one verb, and the wrong answer costs the disk.
+	#[default]
+	Unknown,
+	// The device behind the probe the volume is served from. The generation is the binding's that was
+	// handed over, and it plays no part in the comparison - see `protects`.
+	Disk(BindingId),
+	// The volume was built in memory, so no disk holds it.
+	Memory,
+}
+
+const SYSTEM_ROOT_DISK: u8 = 1;
+const SYSTEM_ROOT_MEMORY: u8 = 2;
+
+impl SystemRoot {
+	// The tag the message goes under on the manager's control channel.
+	pub const TAG: &'static [u8] = b"SYSVOL";
+
+	// The message that names the probe the volume is served from, by its position in the hand-off.
+	pub fn disk_message(probe: u32) -> [u8; 11] {
+		let mut message = [b'S', b'Y', b'S', b'V', b'O', b'L', SYSTEM_ROOT_DISK, 0, 0, 0, 0];
+		message[7..].copy_from_slice(&probe.to_le_bytes());
+		message
+	}
+
+	// The message that says the volume is in memory.
+	pub fn memory_message() -> [u8; 7] {
+		[b'S', b'Y', b'S', b'V', b'O', b'L', SYSTEM_ROOT_MEMORY]
+	}
+
+	// READ ONE MESSAGE'S BODY, against the identities recorded when the probes were handed over.
+	//
+	// ONCE. An answer already held stays: which device holds the volume does not change while the
+	// volume is mounted, so a second message is a mistake or an attempt to unprotect the first. A body
+	// of the wrong length, an unknown variant and an index past the hand-off leave the root unknown.
+	pub fn resolve(&mut self, body: &[u8], probes: &[BindingId]) {
+		if *self != Self::Unknown {
+			return;
+		}
+		*self = match body {
+			[SYSTEM_ROOT_MEMORY] => Self::Memory,
+			[SYSTEM_ROOT_DISK, index @ ..] => match <[u8; 4]>::try_from(index).ok().and_then(|index| probes.get(u32::from_le_bytes(index) as usize)) {
+				Some(&id) => Self::Disk(id),
+				None => Self::Unknown,
+			},
+			_ => Self::Unknown,
+		};
+	}
+
+	// WHETHER THE DEVICE `id` REFUSES POLICY. `bootstrap` says its driver binds before the volume.
+	//
+	// By FUNCTION: a rebind mints a new generation and is still the disk the volume is on.
+	pub fn protects(self, bootstrap: bool, id: BindingId) -> bool {
+		match self {
+			Self::Unknown => bootstrap,
+			Self::Disk(holder) => holder.same_function(id),
+			Self::Memory => false,
+		}
 	}
 }
 
@@ -1010,13 +1119,13 @@ pub enum RetryVerdict {
 	// There is a binding in flight, running, stopping, waiting or deliberately off. "Not now, and
 	// here is why" - the operator's next move is to look at the state, not to try another verb.
 	Busy,
-	// A boot-critical binding takes no stored policy at all: it would live on a volume that is not
-	// mounted when those bindings are made.
+	// The device holds or may hold the system volume, and such a device takes no policy at all - see
+	// `SystemRoot::protects`.
 	Refused,
 }
 
-pub fn decide_retry(state: BindingState, boot_critical: bool) -> RetryVerdict {
-	if boot_critical {
+pub fn decide_retry(state: BindingState, protected: bool) -> RetryVerdict {
+	if protected {
 		return RetryVerdict::Refused;
 	}
 	match state {
@@ -1026,22 +1135,13 @@ pub fn decide_retry(state: BindingState, boot_critical: bool) -> RetryVerdict {
 	}
 }
 
-// Where a granted retry leaves the attempt counter and the candidate cursor.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Retry {
-	// ONE BELOW THE BOUND, SET RATHER THAN DECREMENTED. `may_try_again` allows another attempt while
-	// `attempt + 1 < max`, so leaving exactly one means starting from one below the bound whatever
-	// the counter happened to hold - and on the case this verb exists for it holds ZERO, because
-	// advancing past the final candidate resets it.
-	pub attempt: u32,
-	// REWOUND ONLY WHEN THERE IS NOTHING LEFT TO TRY, and then to the operator's own choice where
-	// there is one. A cursor past the end is how a node records "every candidate has been tried",
-	// and a retry that left it there would ask the loop to start nothing at all.
-	pub candidate: usize,
-}
-
-pub fn one_more_attempt(candidate: usize, candidates: usize, preferred: Option<usize>, max_attempts: u32) -> Retry {
-	Retry { attempt: max_attempts.saturating_sub(1), candidate: if candidate >= candidates { preferred.unwrap_or(0) } else { candidate } }
+// Where a granted retry leaves the candidate cursor.
+//
+// REWOUND ONLY WHEN THERE IS NOTHING LEFT TO TRY, and then to the operator's own choice where there is one. A cursor past
+// the end is how a node records "every candidate has been tried", and a retry that left it there would ask the loop to
+// start nothing at all.
+pub fn cursor_for_a_retry(candidate: usize, candidates: usize, preferred: Option<usize>) -> usize {
+	if candidate >= candidates { preferred.unwrap_or(0) } else { candidate }
 }
 
 // WHICH CANDIDATE AN OPERATOR'S `select` NAMES, or none.
@@ -1418,6 +1518,9 @@ pub struct Heartbeat {
 	// The sequence the outstanding `PING` was sent with, and whether one is outstanding.
 	sequence: u32,
 	awaiting: bool,
+	// THE TICK THE OUTSTANDING `PING` WAS DELIVERED AT, or None while none was: a driver whose queue had no room was never
+	// asked, so nothing it says answers - its silence runs all the same, and only the deadline settles that beat.
+	sent: Option<u64>,
 	// When the next `PING` is due, and when an outstanding one stops being answerable.
 	due: u64,
 	expires: u64,
@@ -1448,7 +1551,7 @@ impl Heartbeat {
 	// number: a driver always gets one whole period to answer inside the deadline it declared.
 	pub fn arm(&mut self, deadline: Option<u32>, now: u64, period: u32) {
 		match deadline {
-			Some(deadline) if deadline != 0 => *self = Heartbeat { deadline, sequence: 0, awaiting: false, due: now.saturating_add(period as u64), expires: 0, spent: false, expiry_pending: false, missed: 0 },
+			Some(deadline) if deadline != 0 => *self = Heartbeat { deadline, sequence: 0, awaiting: false, sent: None, due: now.saturating_add(period as u64), expires: 0, spent: false, expiry_pending: false, missed: 0 },
 			_ => *self = Heartbeat::default(),
 		}
 	}
@@ -1472,6 +1575,7 @@ impl Heartbeat {
 		}
 		self.spent = false;
 		self.awaiting = false;
+		self.sent = None;
 		self.expiry_pending = false;
 		self.due = now.saturating_add(period as u64);
 		self.missed
@@ -1486,6 +1590,7 @@ impl Heartbeat {
 		}
 		self.spent = false;
 		self.awaiting = false;
+		self.sent = None;
 		self.expiry_pending = false;
 		self.expires = 0;
 		self.due = now.saturating_add(period as u64);
@@ -1523,25 +1628,31 @@ impl Heartbeat {
 		if self.awaiting { self.expires } else { self.due }
 	}
 
-	// AN ANSWER THAT ECHOES THE NUMBER IT WAS ASKED WITH, AND NOTHING ELSE COUNTS.
+	// AN ANSWER THAT ECHOES THE NUMBER IT WAS ASKED WITH, AFTER IT WAS ASKED, AND NOTHING ELSE COUNTS.
 	//
 	// A pong with a sequence nobody is waiting for - a duplicate, one from an earlier round, one
 	// invented - does NOT reset the watchdog. Answers whether it counted, so a caller can say so.
-	pub fn answered(&mut self, sequence: u32, now: u64, period: u32) -> bool {
-		self.expire(now);
-		if self.spent || !self.awaiting || sequence != self.sequence {
+	//
+	// `arrived` IS WHEN THE ANSWER CAME and not when it was read, and it is held to both ends of the question: a pong
+	// already queued when the ping went out carries a number somebody guessed, and one behind a ping that was never
+	// delivered answers nothing at all.
+	pub fn answered(&mut self, sequence: u32, arrived: u64, period: u32) -> bool {
+		self.expire(arrived);
+		if self.spent || !self.awaiting || sequence != self.sequence || !answers_in_time(self.sent, self.expires, arrived) {
 			return false;
 		}
 		self.awaiting = false;
-		self.due = now.saturating_add(period as u64);
+		self.sent = None;
+		self.due = arrived.saturating_add(period as u64);
 		true
 	}
 
-	// Receipt and timer intake share this transition. Unlike `tick`, checking expiry cannot
-	// consume a new sequence or schedule a PING the caller has not actually sent.
-	pub fn expire(&mut self, now: u64) -> bool {
-		if self.awaiting && now >= self.expires {
+	// Close the outstanding question on the evidence in hand - see `window_closed` for what counts as any. Answers whether
+	// an expiry is waiting to be queued, this one or an earlier one the node's queue had no room for.
+	pub fn expire(&mut self, evidence: u64) -> bool {
+		if self.awaiting && window_closed(self.expires, evidence) {
 			self.awaiting = false;
+			self.sent = None;
 			self.spent = true;
 			self.expiry_pending = true;
 		}
@@ -1551,8 +1662,11 @@ impl Heartbeat {
 	// What to do at `now`. `Ask` hands out the next sequence and starts the deadline; the caller
 	// reports whether the send happened, because a channel that has gone is a driver that ended
 	// rather than one that is slow.
+	//
+	// IT SCHEDULES AND DOES NOT JUDGE. `now` past the deadline is no evidence that nothing came (see `window_closed`), so
+	// the only `Wedged` from here is an expiry `expire` has already established and nobody has queued yet.
 	pub fn tick(&mut self, now: u64) -> Beat {
-		if self.expire(now) {
+		if self.expiry_pending {
 			return Beat::Wedged;
 		}
 		if !self.supervised() || self.spent {
@@ -1573,9 +1687,11 @@ impl Heartbeat {
 		self.expiry_pending = false;
 	}
 
-	// The `PING` went out: the deadline for answering it starts now.
-	pub fn asked(&mut self, now: u64) {
+	// The `PING` went out, or the driver's queue had no room for it: the deadline for answering starts now either way.
+	// `sent` is the tick read just before the send that was delivered, and None for the one that was not.
+	pub fn asked(&mut self, now: u64, sent: Option<u64>) {
 		self.awaiting = true;
+		self.sent = sent;
 		self.expires = now.saturating_add(self.deadline as u64);
 	}
 

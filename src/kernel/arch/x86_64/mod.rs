@@ -304,6 +304,12 @@ pub fn absent_named(_word: &[u8]) -> bool {
 	false
 }
 
+// ONE FW-CFG FILE, read into `out`: None with no fw-cfg device, or no such file.
+#[cfg(liber_development)]
+pub fn fwcfg_read(name: &[u8], out: &mut [u8]) -> Option<usize> {
+	fwcfg::read_file(name, out)
+}
+
 // Name the boot profile the host selected, or `None` for an ordinary boot. The profile
 // is advisory: it only tells the guest which host-side workflow started it, so an
 // unrecognised name reads as no profile rather than as a boot failure. `development`

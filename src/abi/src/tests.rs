@@ -233,6 +233,8 @@ const SYSCALLS: &[(u64, u64, &str)] = named![
 	(SYS_MEMORY_PLUG_ONLINE, 134),
 	(SYS_MEMORY_PLUG_OFFLINE, 135),
 	(SYS_MEMORY_PLUG_STATE, 136),
+	// The multi-capability receive with the arrival tick after the handle slots.
+	(SYS_CHANNEL_RECV_CAPS_STAMPED, 137),
 ];
 
 // Every `pub const SYS_*` the crate declares, read out of its own source at compile time.

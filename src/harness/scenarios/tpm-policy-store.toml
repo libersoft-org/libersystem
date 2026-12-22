@@ -1,0 +1,50 @@
+# A DISABLE STORED FOR A DEVICE NO BUS ADDRESSES, the first of two boots of one disk: `check-tpm-tool.sh` runs this and
+# then `tpm-policy-cold.toml` on the same system disk, behind the same `swtpm`, and writes into both copies the identity
+# the verbs name the TPM's row by (@IDENTITY@). Run bare, there is no TPM.
+#
+# IT ENDS WITH THE MACHINE OFF, by the orderly power-off: what the next boot finds is what this one stored.
+version = 1
+name = "tpm policy stored"
+ends = "powered-off"
+description = "The TPM serves, an operator disables its device, the preference is held by ConfigService under the device's identity, and the machine powers off in order."
+timeout = 600
+
+[[step]]
+do = "prompt"
+timeout = 180
+
+[[step]]
+do = "key"
+text = "tpm random 8"
+
+[[step]]
+do = "expect"
+contains = "tpm: random "
+timeout = 60
+
+[[step]]
+do = "key"
+text = "lsdev --disable @IDENTITY@"
+
+[[step]]
+do = "expect"
+contains = "accepted"
+timeout = 30
+
+[[step]]
+do = "key"
+text = "config device.policy.platform.@IDENTITY@"
+
+[[step]]
+do = "expect"
+contains = "disabled"
+timeout = 30
+
+[[step]]
+do = "key"
+text = "poweroff"
+
+[[step]]
+do = "expect"
+contains = "service_manager: power verb - shutting down"
+timeout = 120

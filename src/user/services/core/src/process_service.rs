@@ -41,6 +41,7 @@ use proto::system::process::{self, Service};
 use proto::system::volume;
 use proto::system::{Budget, Error, OpenOpts, ProcessInfo, ResourceLimits, ResourceType, ResourceUsage, StartResult};
 use rt::*;
+use service_logic::start_failure::{refusal_of, weightier};
 use services::REGISTRY_ANNOUNCEMENT;
 use services::executable;
 use services::graph_limits;
@@ -65,28 +66,22 @@ struct MappedFile {
 }
 
 impl MappedFile {
-	unsafe fn open(storage: u64, path: String) -> Option<MappedFile> {
+	unsafe fn open(storage: u64, path: String) -> Result<MappedFile, Error> {
 		unsafe {
 			let mut client = volume::Client::new(ChannelTransport { chan: storage });
-			let result = match client.open(&OpenOpts { path, write: false, create: false })? {
-				Ok(result) if result.file != 0 && result.size != 0 => result,
-				_ => return None,
+			// An answer that cannot be read says nothing about the file.
+			let result = client.open(&OpenOpts { path, write: false, create: false }).ok_or(Error::Closed)??;
+			if result.file == 0 {
+				return Err(Error::Invalid);
+			}
+			let mapped = match usize::try_from(result.size) {
+				Ok(len) if len != 0 => map_object(result.file).map(|address| MappedFile { handle: result.file, address, len }).ok_or(Error::Again),
+				_ => Err(Error::Invalid),
 			};
-			let len = match usize::try_from(result.size) {
-				Ok(len) => len,
-				Err(_) => {
-					close(result.file);
-					return None;
-				}
-			};
-			let address = match map_object(result.file) {
-				Some(address) => address,
-				None => {
-					close(result.file);
-					return None;
-				}
-			};
-			Some(MappedFile { handle: result.file, address, len })
+			if mapped.is_err() {
+				close(result.file);
+			}
+			mapped
 		}
 	}
 
@@ -316,10 +311,10 @@ struct Resolver {
 }
 
 impl Resolver {
-	fn collect(&mut self, name: &str, depth: usize) -> bool {
+	fn collect(&mut self, name: &str, depth: usize) -> Result<(), Error> {
 		unsafe {
 			if self.modules.iter().any(|module| module.name == name) {
-				return true;
+				return Ok(());
 			}
 			if !graph_limits::can_visit(depth, self.modules.len(), self.visiting.iter().any(|visiting| visiting == name)) || !valid_library_name(name) {
 				// AND THIS ONE IS NAMED TOO, for the reason the closure below it is: a cycle, a
@@ -329,7 +324,7 @@ impl Resolver {
 				print(b"loader: ");
 				print(name.as_bytes());
 				print(b": is not a library name, or the closure is cyclic or larger than a launch admits\n");
-				return false;
+				return Err(Error::Invalid);
 			}
 			self.visiting.push(String::from(name));
 			let module = (|| {
@@ -349,7 +344,7 @@ impl Resolver {
 				};
 				let Some(stem) = name.strip_suffix(".lslib") else {
 					say(b"is not a provider name");
-					return None;
+					return Err(Error::Invalid);
 				};
 				// Name the provider that is missing. Everything below unwinds through `?` into a
 				// bare "could not start", which tells a caller nothing about WHICH library the
@@ -359,26 +354,29 @@ impl Resolver {
 					print(b"loader: ");
 					print(name.as_bytes());
 					print(b": no install path is declared for this provider\n");
-					return None;
+					return Err(Error::NotFound);
 				};
-				let Some(installed) = MappedFile::open(self.storage, String::from(path)) else {
-					print(b"loader: ");
-					print(name.as_bytes());
-					print(b": provider not found at ");
-					print(path.as_bytes());
-					print(b"\n");
-					return None;
+				let installed = match MappedFile::open(self.storage, String::from(path)) {
+					Ok(installed) => installed,
+					Err(error) => {
+						print(b"loader: ");
+						print(name.as_bytes());
+						print(if error == Error::NotFound { b": provider not found at " } else { b": provider not readable at " });
+						print(path.as_bytes());
+						print(b"\n");
+						return Err(error);
+					}
 				};
 				// The installed image is read first even when a generation will replace it, and
 				// that order is the whole of the rule: the digest a consumer's record names is
 				// this one, and compatibility is a statement about these two images.
 				let Some(installed_elf) = bootproto::elf::Elf::parse(installed.bytes()) else {
 					say(b"is not an ELF this loader can parse");
-					return None;
+					return Err(Error::Invalid);
 				};
 				let Some(installed_identity) = verify_identity(&installed_elf, "library", stem) else {
 					say(b"carries no identity record this loader accepts");
-					return None;
+					return Err(Error::Invalid);
 				};
 				let baseline = installed_identity.digest;
 				drop(installed_elf);
@@ -396,7 +394,7 @@ impl Resolver {
 						drop(installed);
 						if !compatible {
 							say(b"has a published generation that cannot stand in for the installed provider");
-							return None;
+							return Err(Error::Invalid);
 						}
 						Image::Registry(shadow)
 					}
@@ -405,28 +403,26 @@ impl Resolver {
 				let bytes = image.bytes();
 				let Some(elf) = bootproto::elf::Elf::parse(bytes) else {
 					say(b"is not an ELF this loader can parse");
-					return None;
+					return Err(Error::Invalid);
 				};
 				if elf.image_type != bootproto::elf::ET_DYN {
 					say(b"is not a shared object");
-					return None;
+					return Err(Error::Invalid);
 				}
 				let Some(identity) = verify_identity(&elf, "library", stem) else {
 					say(b"carries no identity record this loader accepts");
-					return None;
+					return Err(Error::Invalid);
 				};
 				let Some(Some(dynamic)) = elf.dynamic_info() else {
 					say(b"has no dynamic section");
-					return None;
+					return Err(Error::Invalid);
 				};
 				let Some(mut dependencies) = dependencies(&elf, &dynamic) else {
 					say(b"has a dependency list this loader refuses");
-					return None;
+					return Err(Error::Invalid);
 				};
 				for dependency in &dependencies {
-					if !self.collect(dependency, depth + 1) {
-						return None;
-					}
+					self.collect(dependency, depth + 1)?;
 				}
 				// RESOLUTION HAPPENS BEFORE THE EQUALITY CHECK, which is the whole of the new
 				// mechanism. A digest occupying a slot enters none of the ordinary dependency
@@ -437,10 +433,7 @@ impl Resolver {
 				//
 				// THE CONSUMER NEEDS NO `DT_NEEDED` ENTRY FOR IT, which is the point: it was built
 				// against a SET of candidates and not against one of them.
-				let Some(bound) = self.bind_slots(&identity, &mut dependencies, depth + 1) else {
-					say(b"declares a selection slot no staged candidate fills");
-					return None;
-				};
+				let bound = self.bind_slots(&identity, &mut dependencies, depth + 1).inspect_err(|_| say(b"declares a selection slot no staged candidate fills"))?;
 				if !identity_matches_dependencies(&identity, &dependencies, &self.modules, &bound) {
 					// NAMED, LIKE THE TWO ABOVE IT AND FOR THE SAME REASON. A provider whose own
 					// record does not match what is installed beside it is the second most likely
@@ -449,17 +442,13 @@ impl Resolver {
 					print(b"loader: ");
 					print(name.as_bytes());
 					print(b": this provider was built against providers that are not the ones installed\n");
-					return None;
+					return Err(Error::Invalid);
 				}
-				Some(Module { name: String::from(name), image, dependencies, baseline })
+				Ok(Module { name: String::from(name), image, dependencies, baseline })
 			})();
 			self.visiting.pop();
-			if let Some(module) = module {
-				self.modules.push(module);
-				true
-			} else {
-				false
-			}
+			self.modules.push(module?);
+			Ok(())
 		}
 	}
 
@@ -470,7 +459,10 @@ impl Resolver {
 	/// consumer made at build time and an operator may later narrow, never widen. A candidate that is
 	/// staged under an admitted name but is NOT the admitted bytes is refused rather than skipped:
 	/// silently moving on would let a replaced provider hide behind the next name in the list.
-	fn bind_slots(&mut self, identity: &Identity, dependencies: &mut Vec<String>, depth: usize) -> Option<Vec<(String, usize)>> {
+	///
+	/// A slot nothing filled is refused with what kept its candidates out, so one that could not be read for a moment
+	/// is not reported as one that is not there.
+	fn bind_slots(&mut self, identity: &Identity, dependencies: &mut Vec<String>, depth: usize) -> Result<Vec<(String, usize)>, Error> {
 		let mut bound: Vec<(String, usize)> = Vec::new();
 		for (index, slot) in identity.slots.iter().enumerate() {
 			// STAGE IN THE CONSUMER'S OWN ORDER AND STOP AT THE FIRST CANDIDATE THAT IS PRESENT. The
@@ -478,23 +470,27 @@ impl Resolver {
 			// image, which is whether a name is staged and with what bytes. Staging past the point the
 			// decision is made would pull provider images into the closure the launch has no use for.
 			let mut staged: Vec<(String, [u8; 32])> = Vec::new();
+			let mut refused = Error::NotFound;
 			for (name, _) in &slot.admitted {
 				if dependencies.iter().any(|held| held.as_str() == name.as_str()) {
 					break;
 				}
-				if !self.collect(name, depth) {
+				if let Err(error) = self.collect(name, depth) {
+					refused = weightier(refused, error);
 					continue;
 				}
-				let module = self.modules.iter().find(|module| module.name.as_str() == name.as_str())?;
+				let module = self.modules.iter().find(|module| module.name.as_str() == name.as_str()).ok_or(Error::Invalid)?;
 				staged.push((name.clone(), module.baseline));
 				break;
 			}
 			let decision = service_logic::selection::bind(slot, dependencies, |name| staged.iter().find(|(held, _)| held.as_str() == name).map(|(_, digest)| *digest));
-			let service_logic::selection::Binding::Bind(name) = decision else { return None };
+			let service_logic::selection::Binding::Bind(name) = decision else {
+				return Err(if staged.is_empty() { refused } else { Error::Invalid });
+			};
 			dependencies.push(name.clone());
 			bound.push((name, index));
 		}
-		Some(bound)
+		Ok(bound)
 	}
 
 	fn order(&self) -> Option<Vec<String>> {
@@ -506,16 +502,17 @@ impl Resolver {
 		Some(order)
 	}
 
-	unsafe fn load(self, process: u64, order: &[String]) -> bool {
+	unsafe fn load(self, process: u64, order: &[String]) -> Result<(), Error> {
 		unsafe {
 			for (index, name) in order.iter().enumerate() {
-				let Some(module) = self.modules.iter().find(|module| &module.name == name) else { return false };
-				let Some(bias) = LIBRARY_BASE.checked_add((index as u64).checked_mul(LIBRARY_SLOT_SIZE).unwrap_or(u64::MAX)) else { return false };
-				if process_load_module(process, module.image.bytes(), bias) < 0 {
-					return false;
+				let module = self.modules.iter().find(|module| &module.name == name).ok_or(Error::Invalid)?;
+				let bias = LIBRARY_BASE.checked_add((index as u64).checked_mul(LIBRARY_SLOT_SIZE).unwrap_or(u64::MAX)).ok_or(Error::Invalid)?;
+				let loaded = process_load_module(process, module.image.bytes(), bias);
+				if loaded < 0 {
+					return Err(refusal_of(loaded));
 				}
 			}
-			true
+			Ok(())
 		}
 	}
 }
@@ -756,11 +753,6 @@ impl<'a> Processes<'a> {
 		Ok(domain)
 	}
 
-	// Load program `name` and create a process from it, handing the child `bootstrap` as
-	// its bootstrap capability. With a storage client wired, the binary is read from the
-	// system volume's manifest-declared path; with none, it comes from the built-in package. Returns the
-	// new process handle plus its canonical physical basename, or None if the command
-	// is malformed, absent or cannot be spawned.
 	// Whether the development agent has announced itself on the registry channel. Checked
 	// without blocking, and only until it has: after that the channel is known live.
 	fn registry_ready(&mut self) -> bool {
@@ -788,39 +780,61 @@ impl<'a> Processes<'a> {
 		if domain != 0 || self.supervised { domain } else { self.apps }
 	}
 
-	fn spawn_program(&mut self, name: &str, bootstrap: u64, domain: u64) -> Option<(Spawned, String)> {
+	// Load program `name` and create a process from it, handing the child `bootstrap` as
+	// its bootstrap capability. With a storage client wired, the binary is read from the
+	// system volume's manifest-declared path; with none, it comes from the built-in package. Returns the
+	// new process handle plus its canonical physical basename, or why nothing came of it: of
+	// several candidates' refusals the one that says most about the next try.
+	fn spawn_program(&mut self, name: &str, bootstrap: u64, domain: u64) -> Result<(Spawned, String), Error> {
 		let domain = self.home(domain);
 		if let Some((path, basename)) = executable::explicit_path(name) {
 			if self.storage == 0 {
-				return None;
+				return Err(Error::NotFound);
 			}
 			let registry: u64 = if self.registry_ready() { self.registry } else { 0 };
 			let spawned = spawn_from_path(self.storage, registry, path, basename, bootstrap, domain)?;
 			name_process(spawned.process, basename);
-			return Some((spawned, String::from(basename)));
+			return Ok((spawned, String::from(basename)));
 		}
 		let registry: u64 = if self.registry_ready() { self.registry } else { 0 };
-		for artifact in executable::launch_candidates(name)? {
+		let mut refused = Error::NotFound;
+		for artifact in executable::launch_candidates(name).ok_or(Error::Invalid)? {
 			let spawned = if self.storage != 0 {
-				let logical_name = executable::logical_name(&artifact)?;
-				let path = program_path(logical_name)?;
-				match spawn_from_path(self.storage, registry, path, &artifact, bootstrap, domain) {
-					Some(spawned) => spawned,
-					None => continue,
-				}
+				let logical_name = executable::logical_name(&artifact).ok_or(Error::Invalid)?;
+				let path = program_path(logical_name).ok_or(Error::NotFound)?;
+				spawn_from_path(self.storage, registry, path, &artifact, bootstrap, domain)
 			} else {
-				match self.package.lookup(artifact.as_bytes()) {
-					Some(elf) => match spawn_program_bytes(self.storage, 0, elf, None, bootstrap, domain) {
-						Some(spawned) => spawned,
-						None => continue,
-					},
-					None => continue,
-				}
+				self.package.lookup(artifact.as_bytes()).ok_or(Error::NotFound).and_then(|elf| spawn_program_bytes(self.storage, 0, elf, None, bootstrap, domain))
 			};
-			name_process(spawned.process, &artifact);
-			return Some((spawned, artifact));
+			match spawned {
+				Ok(spawned) => {
+					name_process(spawned.process, &artifact);
+					return Ok((spawned, artifact));
+				}
+				Err(error) => refused = weightier(refused, error),
+			}
 		}
-		None
+		Err(refused)
+	}
+
+	// THE SUPERVISOR IS TOLD WHY, because it decides from that whether to try again. Every other client is told what it
+	// always was: a program that did not start is not there.
+	fn told(&self, error: Error) -> Error {
+		if self.supervised { error } else { Error::NotFound }
+	}
+
+	// Load a program for a launch that is to be released later. THE BOOTSTRAP IS THIS SERVICE'S UNTIL THE CHILD HAS IT:
+	// closed here on every failure, so that whoever holds the other end sees it end, and never afterwards - the number
+	// may by then name something else.
+	fn spawn_held(&mut self, name: &str, bootstrap: u64, domain: u64) -> Result<(Spawned, String), Error> {
+		self.spawn_program(name, bootstrap, domain).map_err(|error| {
+			for handle in [bootstrap, domain] {
+				if handle != 0 {
+					close(handle);
+				}
+			}
+			self.told(error)
+		})
 	}
 }
 
@@ -836,11 +850,10 @@ fn name_process(handle: u64, artifact: &str) {
 
 // Read one exact `.lsexe` path through the storage client, map its shared buffer,
 // create a process from the mapped ELF image, then release the mapping. Returns the new
-// process handle. None means the named artifact was absent; a present but invalid
-// artifact returns a negative handle so resolution never falls through to another name.
-fn spawn_from_path(storage: u64, mut registry: u64, path: &str, artifact: &str, bootstrap: u64, domain: u64) -> Option<Spawned> {
+// process handle. `NotFound` means the artifact is not there, `Invalid` that it was refused.
+fn spawn_from_path(storage: u64, mut registry: u64, path: &str, artifact: &str, bootstrap: u64, domain: u64) -> Result<Spawned, Error> {
 	unsafe {
-		let logical_name = executable::logical_name(artifact)?;
+		let logical_name = executable::logical_name(artifact).ok_or(Error::Invalid)?;
 		// Ask the development registry first. It answers with a generation of exactly this
 		// artifact or with nothing, and the name it is asked for is the manifest-resolved one -
 		// so a registry generation can shadow a declared artifact and can shadow nothing else.
@@ -854,23 +867,18 @@ fn spawn_from_path(storage: u64, mut registry: u64, path: &str, artifact: &str, 
 		if let Some(shadow) = registry_generation(&mut registry, logical_name) {
 			return spawn_program_bytes(storage, registry, &shadow, Some(logical_name), bootstrap, domain);
 		}
-		// TWO REFUSALS THAT LOOKED THE SAME FROM OUTSIDE. `launch` answers `NotFound` whether the
-		// artifact was absent or the image was refused, and the supervisor turns that into "FAILED
-		// to start" with no reason - so a service that does not come up costs a reader the whole
-		// boot chain behind it and says nothing about which of the two happened.
-		let Some(main) = MappedFile::open(storage, String::from(path)) else {
-			print(b"ProcessService: no artifact at ");
+		// SAID HERE AS WELL AS ANSWERED: an artifact that is absent and one that was refused are two different things to
+		// do something about, and every client but the supervisor is answered the same for both.
+		let main = MappedFile::open(storage, String::from(path)).inspect_err(|error| {
+			print(if *error == Error::NotFound { b"ProcessService: no artifact at " } else { b"ProcessService: could not read the artifact at " });
 			print(path.as_bytes());
 			print(b"\n");
-			return None;
-		};
-		let spawned = spawn_program_bytes(storage, registry, main.bytes(), Some(logical_name), bootstrap, domain);
-		if spawned.is_none() {
+		})?;
+		spawn_program_bytes(storage, registry, main.bytes(), Some(logical_name), bootstrap, domain).inspect_err(|_| {
 			print(b"ProcessService: the image at ");
 			print(path.as_bytes());
 			print(b" was refused\n");
-		}
-		spawned
+		})
 	}
 }
 
@@ -948,10 +956,10 @@ fn registry_generation(registry: &mut u64, artifact: &str) -> Option<Vec<u8>> {
 	}
 }
 
-fn spawn_program_bytes(storage: u64, registry: u64, bytes: &[u8], expected_identity: Option<&str>, bootstrap: u64, domain: u64) -> Option<Spawned> {
+fn spawn_program_bytes(storage: u64, registry: u64, bytes: &[u8], expected_identity: Option<&str>, bootstrap: u64, domain: u64) -> Result<Spawned, Error> {
 	unsafe {
-		let Some(elf) = bootproto::elf::Elf::parse(bytes) else { return None };
-		let Some(dynamic) = elf.dynamic_info() else { return None };
+		let Some(elf) = bootproto::elf::Elf::parse(bytes) else { return Err(Error::Invalid) };
+		let Some(dynamic) = elf.dynamic_info() else { return Err(Error::Invalid) };
 		let Some(dynamic) = dynamic else {
 			// A STATIC EXECUTABLE HAS NO PROVIDERS TO RESOLVE AND STILL HAS AN IDENTITY.
 			//
@@ -974,25 +982,25 @@ fn spawn_program_bytes(storage: u64, registry: u64, bytes: &[u8], expected_ident
 			// BY CONSTRUCTION. What stands in its place is the volume package: the bytes come from
 			// a staged, audited artifact, and there is no dependency closure for a note to bind
 			// them to.
-			let (process, thread) = spawn_prepared_in(bytes, bootstrap, domain)?;
-			return Some(Spawned { process, thread });
+			let (process, thread) = spawn_prepared_in(bytes, bootstrap, domain).map_err(refusal_of)?;
+			return Ok(Spawned { process, thread });
 		};
-		let Some(artifact) = expected_identity else { return None };
-		let Some(identity) = verify_identity(&elf, "executable", artifact) else { return None };
-		let Some(mut dependencies) = dependencies(&elf, &dynamic) else { return None };
+		let Some(artifact) = expected_identity else { return Err(Error::Invalid) };
+		let Some(identity) = verify_identity(&elf, "executable", artifact) else { return Err(Error::Invalid) };
+		let Some(mut dependencies) = dependencies(&elf, &dynamic) else { return Err(Error::Invalid) };
 		// A CONSUMER WITH NO `DT_NEEDED` EDGES MAY STILL DECLARE A SLOT, and that is the whole shape
 		// of this mechanism: it was built against a SET of candidates rather than against one of
 		// them, so it names none of them. Taking the static fast path for it would start it with an
 		// empty closure and no provider at all.
 		if dependencies.is_empty() && identity.slots.is_empty() {
 			if !identity_matches_dependencies(&identity, &dependencies, &[], &[]) {
-				return None;
+				return Err(Error::Invalid);
 			}
-			let (process, thread) = spawn_prepared_in(bytes, bootstrap, 0)?;
-			return Some(Spawned { process, thread });
+			let (process, thread) = spawn_prepared_in(bytes, bootstrap, domain).map_err(refusal_of)?;
+			return Ok(Spawned { process, thread });
 		}
 		if storage == 0 {
-			return None;
+			return Err(Error::Invalid);
 		}
 		// WHICH REFUSAL IT WAS, SAID.
 		//
@@ -1009,39 +1017,33 @@ fn spawn_program_bytes(storage: u64, registry: u64, bytes: &[u8], expected_ident
 		};
 		let mut resolver = Resolver { storage, registry, modules: Vec::new(), visiting: Vec::new() };
 		for dependency in &dependencies {
-			if !resolver.collect(dependency, 0) {
-				refused(b"a library this program needs is not on the volume, or its own closure does not resolve");
-				return None;
-			}
+			resolver.collect(dependency, 0).inspect_err(|_| refused(b"a library this program needs is not on the volume, or its own closure does not resolve"))?;
 		}
-		let Some(bound) = resolver.bind_slots(&identity, &mut dependencies, 0) else {
-			refused(b"a selection slot this program declared has no candidate the volume can satisfy");
-			return None;
-		};
+		let bound = resolver.bind_slots(&identity, &mut dependencies, 0).inspect_err(|_| refused(b"a selection slot this program declared has no candidate the volume can satisfy"))?;
 		if !identity_matches_dependencies(&identity, &dependencies, &resolver.modules, &bound) {
 			refused(b"this program was built against providers that are not the ones on the volume");
-			return None;
+			return Err(Error::Invalid);
 		}
 		let Some(order) = resolver.order() else {
 			refused(b"the dependency closure has no load order - a cycle, or deeper than the loader admits");
-			return None;
+			return Err(Error::Invalid);
 		};
 		let process = process_create(domain);
 		if process < 0 {
 			refused(b"the kernel would not create a process for it");
-			return None;
+			return Err(refusal_of(process));
 		}
 		let process = process as u64;
-		if !resolver.load(process, &order) {
+		if let Err(error) = resolver.load(process, &order) {
 			refused(b"a library in its closure could not be mapped into it");
 			close(process);
-			return None;
+			return Err(error);
 		}
 		let entry = process_load_main(process, bytes);
 		if entry < 0 {
 			refused(b"the kernel refused its main image");
 			close(process);
-			return None;
+			return Err(refusal_of(entry));
 		}
 		// Prepare rather than start. The decision to run belongs to the caller, because a
 		// pipeline must have every stage loaded and wired before ANY of them executes - an
@@ -1051,9 +1053,9 @@ fn spawn_program_bytes(storage: u64, registry: u64, bytes: &[u8], expected_ident
 		let thread = process_prepare(process, entry as u64, bootstrap);
 		if thread < 0 {
 			close(process);
-			return None;
+			return Err(refusal_of(thread));
 		}
-		Some(Spawned { process, thread: thread as u64 })
+		Ok(Spawned { process, thread: thread as u64 })
 	}
 }
 
@@ -1125,6 +1127,14 @@ impl Processes<'_> {
 		};
 		let info = ProcessInfo { koid, name: artifact };
 		let observer: i64 = duplicate(spawned.process, RIGHT_READ);
+		if observer <= 0 && self.supervised {
+			// A record nothing can be asked through outlives every reap, and the supervisor starts the same program again.
+			spawned.abandon();
+			if domain != 0 {
+				close(domain);
+			}
+			return Err(Error::Again);
+		}
 		self.record(info.clone(), if observer > 0 { observer as u64 } else { 0 }, domain);
 		let task = spawned.process;
 		let mut held = spawned;
@@ -1163,7 +1173,7 @@ impl<'a> Service for Processes<'a> {
 		// spawn with no bootstrap capability (phase 1: started processes run
 		// unattended), then read back the new process's koid and record it. Unlike `launch`
 		// nothing else wants this handle, so it is recorded directly rather than duplicated.
-		let (spawned, artifact) = self.spawn_program(&name, 0, 0).ok_or(Error::NotFound)?;
+		let (spawned, artifact) = self.spawn_program(&name, 0, 0).map_err(|_| Error::NotFound)?;
 		let process = spawned.process;
 		spawned.release();
 		let koid: u64 = object_info(process).map(|i| i.koid).ok_or(Error::Again)?;
@@ -1213,7 +1223,7 @@ impl<'a> Service for Processes<'a> {
 		// the new process's bootstrap), then read back the new process's koid. The live
 		// process handle is handed back to the caller for job control - so unlike `start`
 		// we do not close it here; it is transferred out as the reply's handle.
-		let (spawned, artifact) = self.spawn_program(&name, bootstrap, 0).ok_or(Error::NotFound)?;
+		let (spawned, artifact) = self.spawn_program(&name, bootstrap, 0).map_err(|_| Error::NotFound)?;
 		let process = spawned.process;
 		spawned.release();
 		let koid: u64 = object_info(process).map(|i| i.koid).ok_or(Error::Again)?;
@@ -1227,7 +1237,7 @@ impl<'a> Service for Processes<'a> {
 	// not begun: the start token stays here and `release` queues it. This is what lets a
 	// pipeline exist whole before it runs - `a | b` needs b's reader installed before a writes.
 	fn launch_prepared(&mut self, name: String, bootstrap: u64) -> Result<StartResult, Error> {
-		let (spawned, artifact) = self.spawn_program(&name, bootstrap, 0).ok_or(Error::NotFound)?;
+		let (spawned, artifact) = self.spawn_held(&name, bootstrap, 0)?;
 		self.hold_prepared(spawned, artifact, 0)
 	}
 
@@ -1236,11 +1246,12 @@ impl<'a> Service for Processes<'a> {
 	// started the program first and granted afterwards, which is the one launch shape that could
 	// not be rolled back to "it never ran".
 	fn launch_prepared_bounded(&mut self, name: String, memory_limit: u64, bootstrap: u64) -> Result<StartResult, Error> {
-		let domain = self.bounded_domain(memory_limit)?;
-		let Some((spawned, artifact)) = self.spawn_program(&name, bootstrap, domain) else {
-			close(domain);
-			return Err(Error::NotFound);
-		};
+		let domain = self.bounded_domain(memory_limit).inspect_err(|_| {
+			if bootstrap != 0 {
+				close(bootstrap);
+			}
+		})?;
+		let (spawned, artifact) = self.spawn_held(&name, bootstrap, domain)?;
 		self.hold_prepared(spawned, artifact, domain)
 	}
 
@@ -1258,11 +1269,12 @@ impl<'a> Service for Processes<'a> {
 	// one is a service whose stated footprint describes nothing. There is no fallback to an
 	// unbounded launch for the same reason: the fallback would be the case nobody notices.
 	fn launch_prepared_limited(&mut self, name: String, limits: ResourceLimits, bootstrap: u64) -> Result<StartResult, Error> {
-		let domain = self.limited_domain(&limits)?;
-		let Some((spawned, artifact)) = self.spawn_program(&name, bootstrap, domain) else {
-			close(domain);
-			return Err(Error::NotFound);
-		};
+		let domain = self.limited_domain(&limits).inspect_err(|_| {
+			if bootstrap != 0 {
+				close(bootstrap);
+			}
+		})?;
+		let (spawned, artifact) = self.spawn_held(&name, bootstrap, domain)?;
 		self.hold_prepared(spawned, artifact, domain)
 	}
 
@@ -1379,7 +1391,7 @@ impl<'a> Service for Processes<'a> {
 		// frees it when the process ends whatever this service does; what the handle changes
 		// is that the freeing waits for the next reap, which is the same bargain the process
 		// handle already makes. A launch that never started keeps nothing.
-		let Some((spawned, artifact)) = started else {
+		let Ok((spawned, artifact)) = started else {
 			close(domain);
 			return Err(Error::NotFound);
 		};
@@ -1398,8 +1410,8 @@ pub extern "C" fn __user_main(bootstrap: u64) -> ! {
 	let mut buf: [u8; 256] = [0u8; 256];
 
 	// 1. receive the init package shared buffer (the bring-up fallback source) and map it.
-	let (_pkg_handle, archive): (u64, &[u8]) = unsafe { recv_package(bootstrap, &mut buf) }.unwrap_or_else(|| fail_bootstrap(bootstrap, b"package", b"init package not delivered"));
-	let package: Package = Package::parse(archive).unwrap_or_else(|| fail_bootstrap(bootstrap, b"package", b"init package malformed"));
+	let (_pkg_handle, archive): (u64, &[u8]) = unsafe { recv_package(bootstrap, &mut buf) }.unwrap_or_else(|(class, why)| fail_bootstrap(bootstrap, class, b"package", why));
+	let package: Package = Package::parse(archive).unwrap_or_else(|| fail_bootstrap(bootstrap, FailureClass::Permanent, b"package", b"init package malformed"));
 
 	// 2. receive the StorageService client the on-disk binaries are loaded through. A 0
 	//    handle (no client wired, e.g. an isolated bring-up) leaves us loading from the
@@ -1412,13 +1424,13 @@ pub extern "C" fn __user_main(bootstrap: u64) -> ! {
 	let registry: u64 = recv_tagged(bootstrap, &mut buf, b"REGISTRY").unwrap_or(0);
 
 	// 3. wait for the serve channel clients reach us on, and the supervisor's beside it.
-	let service: u64 = recv_tagged(bootstrap, &mut buf, b"SERVE").unwrap_or_else(|| fail_bootstrap(bootstrap, b"serve", b"missing serve channel"));
-	let supervise: u64 = recv_tagged(bootstrap, &mut buf, b"SUPERVISE").unwrap_or_else(|| fail_bootstrap(bootstrap, b"supervise", b"missing supervisor root"));
+	let service: u64 = require_tagged(bootstrap, &mut buf, b"SERVE");
+	let supervise: u64 = require_tagged(bootstrap, &mut buf, b"SUPERVISE");
 	// THE APPLICATIONS DOMAIN, a child of this service's own: unlimited, since each launch that is bounded is bounded by a
 	// Domain of its own beneath it.
 	let apps: i64 = domain_create(u64::MAX, u64::MAX, u64::MAX);
 	if apps < 0 {
-		fail_bootstrap(bootstrap, b"applications", b"the applications Domain could not be created");
+		fail_bootstrap(bootstrap, FailureClass::Transient, b"applications", b"the applications Domain could not be created");
 	}
 
 	// 4. report in to the supervisor that started us.

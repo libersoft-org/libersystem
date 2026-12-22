@@ -244,6 +244,12 @@ declare -A GATES=(
 	# state under `-action watchdog=pause` - once ServiceManager stops answering `alive`; the i6300esb also through a
 	# service kill, a driver kill, an orderly reboot whose notice is answered first, and a real reset it alone reports.
 	["watchdog"]="tools/check-watchdog.sh"
+	# WHAT BECOMES OF A SERVICE, A DRIVER AND THE MACHINE WHEN ONE OF THEM FAILS: each boot fails a start, a crash, a
+	# question or a write on command, and the delays, the number of launches and how late the supervisor ever answered are
+	# read off the guest's own clock - from its first service to a restart its policy asks for and the one it refuses.
+	["service-restarts"]="python3 tools/check-service-restarts.py"
+	["service-restarts-aarch64"]="python3 tools/check-service-restarts.py --arch aarch64"
+	["service-restarts-riscv64"]="python3 tools/check-service-restarts.py --arch riscv64"
 	# THE FIRMWARE'S NAMESPACE, on development instances of its own: the ACPI service over QEMU's DSDT and the fixture
 	# SSDT, the kernel's publication and policy, DeviceManager's node channels and grants, the fixture driver's probes,
 	# the CPU hot-plug GPE, a restart reconciled by identity, and `_OSC` granting and refusing native hot-plug.
@@ -505,11 +511,21 @@ declare -A GATES=(
 	# comment said so and the next round still wrote a rollback that unmapped a page and called
 	# `deallocate` - a rule in a comment is a rule the next diff does not read.
 	["frame-retirement"]="tools/check-frame-retirement.sh"
-	# The hand-written bootstrap ladder and the generated role plan describe the same wiring while
-	# the tree migrates from one to the other, and two descriptions of one fact is what that
-	# migration exists to remove. Until the ladder is empty they are compared, tag by tag and in
-	# order - a role in the wrong position has already displaced every read after it.
+	# What ServiceManager fills a role with is written by the role's NAME, and the manifest is what
+	# names them. A name the manifest does not have is wiring for a role nobody is asked for, and a
+	# service that is given something once and is not on the list of those has its one connection
+	# spent by the first restart.
 	["bootstrap-plan"]="tools/check-bootstrap-plan.py"
+	# ServiceManager whole, on the host, against services that fail in every way it has to survive.
+	# Its starts, stops, sleeps and power verbs share one wait, and a guest shows none of the orders
+	# they can meet in on demand.
+	["service-supervision"]="python3 tools/check-service-supervision.py"
+	# WHAT A FAILED LAUNCH SAYS AND LEAVES BEHIND: ServiceManager decides from the first whether to try
+	# again, and the second adds up with every try. Every step of a launch is failed here once.
+	["process-launches"]="python3 tools/check-process-launches.py"
+	# The tool an operator runs while services are down, launched by PermissionManager's own code and
+	# run as it is: a missing service must take neither the launch nor the next grant with it.
+	["restartctl"]="python3 tools/check-restartctl.py"
 	# A hand-written `extern` declaration and the generated function it is forwarded to are joined
 	# by a bare jump, so a signature that disagrees is a silent argument-register mismatch rather
 	# than a link error. One such pair made every transactional write in the system return "no

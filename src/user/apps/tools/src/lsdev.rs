@@ -166,8 +166,10 @@ fn apply_verb(policy: u64, config: u64, devsvc: u64, request: VerbRequest) {
 			print(b"\n");
 		}
 		// The same distinction as above: a transport ending is the endpoint not answering, and
-		// only a decoded schema error is the endpoint refusing.
-		Some(Err(proto::system::Error::Again)) | Some(Err(proto::system::Error::CommitUncertain)) | None => eprint(b"lsdev: the device policy endpoint did not answer\n"),
+		// only a decoded schema error is the endpoint refusing. NOT KNOWING WHETHER A PREFERENCE IS STORED is said as
+		// that, whichever of the two did not hear back: an operator told "not stored" would find it applied at a reboot.
+		Some(Err(proto::system::Error::CommitUncertain)) => eprint(b"lsdev: it is not known whether the preference was stored; the running device was not changed\n"),
+		Some(Err(proto::system::Error::Again)) | None => eprint(b"lsdev: the device policy endpoint did not answer\n"),
 		Some(Err(_)) => eprint(b"lsdev: the device policy endpoint refused the request\n"),
 	}
 }
@@ -181,7 +183,7 @@ fn outcome_text(outcome: PolicyOutcome) -> &'static [u8] {
 		PolicyOutcome::NotACandidate => b"the registry never declared that driver for this device - policy narrows and never widens",
 		PolicyOutcome::Quarantined => b"this device is quarantined: nothing confirmed it went quiet, and saying so does not make it so. disable, enable and select are still accepted; they apply at the next bind",
 		PolicyOutcome::Busy => b"a disable is still tearing this binding down; try again once it reads as disabled",
-		PolicyOutcome::Refused => b"this binding is boot-critical, and its policy would live on a volume that is not mounted when it is made",
+		PolicyOutcome::Refused => b"this device holds or may hold the system volume, so it takes no policy",
 		PolicyOutcome::NotStored => b"the preference could not be written down, so nothing was changed",
 	}
 }

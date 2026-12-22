@@ -24,6 +24,9 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 FILE="user/services/core/src/device_manager.rs"
+# THE PARTS OF THE SAME PROGRAM THAT ARE FILES OF THEIR OWN. They hold nothing but what the loop calls, so there is no
+# anchor in them to look for and every line of each is the loop's.
+MODULES=(user/services/core/src/device_manager/policy.rs user/services/core/src/device_manager/restarts.rs user/services/core/src/device_manager/sleep.rs)
 
 # What a wait with no end looks like. `send_blocking` is here for the same reason the receives are:
 # it waits for ROOM with no deadline, and a peer that stopped reading never makes any.
@@ -45,6 +48,12 @@ check_file() {
 		echo "supervisor-waits: cannot find the supervisor loop in $path - its anchor comment moved, and this gate is measuring nothing" >&2
 		return 2
 	fi
+	check_from "$path" "$start"
+}
+
+# The rule, over every line of `path` after `start`.
+check_from() {
+	local path="$1" start="$2"
 	local offenders=0
 	while IFS=: read -r line text; do
 		[[ -n "$line" ]] || continue
@@ -87,7 +96,19 @@ if [[ "${SUPERVISOR_WAITS_SELF_TEST:-}" != "1" ]]; then
 		echo "supervisor-waits: SELF-TEST FAILED - a planted blocking receive inside the loop was accepted, so this gate is guarding nothing" >&2
 		exit 1
 	fi
+	for module in "${MODULES[@]}"; do
+		printf 'fn planted() {\n\tlet _ = recv_blocking(channel, &mut buf);\n}\n' | cat "$module" - >"$planted"
+		if check_from "$planted" 0 >/dev/null 2>&1; then
+			echo "supervisor-waits: SELF-TEST FAILED - a planted blocking receive in $module was accepted, so this gate is guarding nothing there" >&2
+			exit 1
+		fi
+	done
 fi
+
+refused=0
+for module in "${MODULES[@]}"; do
+	check_from "$module" 0 || refused=1
+done
 
 if ! check_file "$FILE"; then
 	status=$?
@@ -99,5 +120,6 @@ if ! check_file "$FILE"; then
 	echo "supervisor-waits: a call that genuinely must wait carries \`SUPERVISOR-WAIT-OK:\` and a reason on the line above it." >&2
 	exit 1
 fi
+((refused == 0)) || exit 1
 
 echo "supervisor-waits: the supervisor loop holds one wait and no other"

@@ -151,7 +151,7 @@ impl system_graph::Service for GraphService {
 		//
 		// MATCHED BY POSITION, AND THE TWO VECTORS ARE NOT POSITIONALLY EQUIVALENT. DeviceService
 		// returns every row of the kernel device table in table-index order; this list contains only
-		// DeviceManager's `Node`s - boot-critical ones appended in phase one, other candidate-bearing
+		// DeviceManager's `Node`s - bootstrap ones appended in phase one, other candidate-bearing
 		// ones in phase two, and rows with no candidate omitted entirely. So a supported non-boot
 		// device at a lower table index than a boot disk is enough to swap two records, and an
 		// omitted row shifts every later one: the graph then reports another device's state, cause

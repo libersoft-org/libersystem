@@ -12,8 +12,14 @@ record core-idle(cpu:u32,idle-ns:u64,halts:u64,wakes-timer:u64,wakes-ipi:u64,wak
 record graph(components:list<component>,spans:list<trace-span>,cores:list<core-idle>:bound=64)
 interface system-graph
 method system-graph.snapshot op=1 () -> result<graph, liber:base@1::error>
-record supervisor-stat(name:string,state:string,desired:string,epoch:u64,last-reason:string,restarts:u32,watchdog-trips:u32,last-failure:string)
+record supervisor-stat(name:string,state:string,desired:string,epoch:u64,last-reason:string,restarts:u32,watchdog-trips:u32,last-failure:string,policy:string,spent:u32,due-ms:option<u64>)
 interface supervisor
 method supervisor.status op=1 () -> result<list<supervisor-stat>, liber:base@1::error>
+record restart-parameter(name:string,value:string)
+enum restart-outcome(refused=0,again=1,uncertain=2,pending=3,applied=4)
+record restart-change(target:string,outcome:restart-outcome,why:string)
+interface restart-policy
+method restart-policy.set op=1 (target:string:rights=,parameters:list<restart-parameter>:rights=) -> result<list<restart-change>, liber:base@1::error>
+method restart-policy.reset op=2 (target:string:rights=) -> result<list<restart-change>, liber:base@1::error>
 interface supervisor-liveness
 method supervisor-liveness.alive op=1 (sequence:u64:rights=) -> result<u64, liber:base@1::error>

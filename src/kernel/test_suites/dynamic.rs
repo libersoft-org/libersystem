@@ -523,6 +523,7 @@ fn dynamic_process_service_loads_programs_from_system_bin() {
 		b"lsdev" as &[u8],
 		b"lsvol" as &[u8],
 		b"lssvc" as &[u8],
+		b"restartctl" as &[u8],
 		b"lsblk" as &[u8],
 		b"lsusb" as &[u8],
 		b"usage" as &[u8],

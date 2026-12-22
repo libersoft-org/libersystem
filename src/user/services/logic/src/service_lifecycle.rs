@@ -7,6 +7,35 @@ pub fn next_startable<'a>(from: usize, count: usize, mut pending: impl FnMut(usi
 use alloc::vec;
 use alloc::vec::Vec;
 
+/// One service as its next start is decided. What its dependencies are is [`next_startable`]'s question.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Candidate {
+	/// It has not been started, or is to be started again.
+	pub pending: bool,
+	/// The operator has not stopped it.
+	pub wanted: bool,
+	/// The image component needs it before it can give its verdict.
+	pub before_verdict: bool,
+	/// Something it is handed exactly once has been handed over and is gone.
+	pub spent_inputs: bool,
+}
+
+/// What holds every start back.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct Barrier {
+	/// An image found at mount may still replace memory, and only what decides that may run.
+	pub verdict_owed: bool,
+	/// A sleep's transaction is running: the volume the programs are read from may be suspended.
+	pub sleeping: bool,
+	/// The machine is being shut down.
+	pub shutting_down: bool,
+}
+
+/// Whether a start may begin now, its dependencies aside.
+pub fn may_start(candidate: Candidate, barrier: Barrier) -> bool {
+	candidate.pending && candidate.wanted && !candidate.spent_inputs && !barrier.sleeping && !barrier.shutting_down && (!barrier.verdict_owed || candidate.before_verdict)
+}
+
 pub fn depends_on_any(node: usize, node_count: usize, mut selected: impl FnMut(usize) -> bool, mut depends_on: impl FnMut(usize, usize) -> bool) -> bool {
 	(0..node_count).any(|dependency| selected(dependency) && depends_on(node, dependency))
 }
