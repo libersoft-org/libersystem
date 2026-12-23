@@ -1,7 +1,7 @@
 IMPLEMENTER'S INITIAL IMPLEMENTATION ON P02M0208 (2026-12-22T06:28:18Z):
 
-Status of this record: IN PROGRESS - items 1 to 4 are implemented and verified on x86_64 and on the host; the ports'
-kernel cases, the development boot marker and the suspend gate wait for the end of the job.
+Status of this record: FINAL (2026-12-23) - every item is implemented and verified, item 5 in QEMU on the targets it
+names. No blocker and nothing left to do.
 
 **Implemented**
 
@@ -48,5 +48,25 @@ kernel cases, the development boot marker and the suspend gate wait for the end 
 - PASSED: `check-provider-routing.py`, `check-provider-catalogue.py`, `check-one-wait.sh`,
   `check-no-fixed-provider-slots.sh`, `check-supervisor-waits.sh`.
 - PASSED: the x86_64 shipping build.
-- NOT YET RUN: the kernel cases on aarch64 and riscv64, the development boot marker, `system-suspend-riscv64`, the audit
-  relink and the dynamic report. All wait for the end of the job.
+- PASSED on 2026-12-23: item 1's four kernel cases on aarch64 (964 s) and riscv64 (967 s), in a selection of ten tests by
+  name (`TEST_SELECTION=... ./test.sh --arch ...`), shipping profile. The rest of the kernel suite was not run there.
+- PASSED: the shipping builds of all three targets, `foreign-audit-link` after the relink the runtime's change asks for,
+  `./check.sh --refresh dynamic-report` and `--gate dynamic-report`.
+- PASSED: `development-lifecycle` (291 s), whose `dev-gpu-restart.py` requires the marker `DeviceManager: pending shutdown
+  confirmations and timeout classified`.
+- PASSED: `system-suspend-riscv64` (1159 s). Its fixture boot's log has 29 `bind window` lines and no refusal. After the
+  refused system suspend `virtio_net` answered 12 ticks after its `BIND` and was read 420 ticks after that; `virtio_console`,
+  9 and 345. At the boot the longest wait was 976 ticks. These are the answers the old code timed by the reading.
+- PASSED, the gates that read DeviceManager's lines, on x86_64: `acpi`, `serial-handoff`, `virtio-multiport`,
+  `qemu-pcie-hotplug`, `qemu-pcie-aer`, `i2c-hid`, `brightness-acpi`, `power-service`, `processor-power`, `typec-ucsi`, `sleep`,
+  `watchdog`, `hibernate`, `qemu-ipmi-admin`, `boot-volume-controllers`, `qemu-virtio-iommu-x86_64`; on the ports `tickless-idle`,
+  `iommu-aarch64-uefi-gicv2-display`, `iommu-riscv64-uefi-aia-display`, `boot-volume-controllers-aarch64` and `-riscv64`,
+  `service-restarts-aarch64` and `-riscv64`, `check-serial-handoff.sh --arch aarch64` (282 s) and `--arch riscv64` (408 s).
+  THE LAST TWO FAILED FIRST, with their scenario passed: since the harness gives each cold run a state directory of its own
+  the script read `.build/boot/cold-ARCH.log`, a run of October 19. It names the directory itself now, removes the log an
+  earlier run left, and reads this run's.
+- FOUND AND LEFT ALONE, older than this work: on the emulated ports a driver's heartbeat often comes in after its
+  deadline: 20 to 37 lines `stopped answering its control path` in a boot of `boot-volume-controllers-aarch64`, and 15 to 24 in the
+  shorter boots of the two IOMMU display gates in every sealed run since October. The driver is marked suspect and left
+  running, as before.
+- NOT PERFORMED: a sealed release run over this revision.

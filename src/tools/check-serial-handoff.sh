@@ -56,15 +56,18 @@ port_gate() {
 	esac
 	local work log kept
 	work="$(mktemp -d "${TMPDIR:-/tmp}/liber-handoff.XXXXXX")"
-	log="$(pwd)/.build/boot/cold-$arch.log"
 	kept="$(pwd)/.build/logs/serial-handoff-$arch"
+	# THE COLD RUN'S STATE IS THIS GATE'S, its serial log with it - and what is read below is that run's log or none:
+	# an earlier run's goes first.
+	log="$kept/serial.log"
+	mkdir -p "$kept" "$work/cold"
+	rm -f -- "$log"
 	sed -e "s|@ARCH@|$arch|g" -e "s|@UART@|$uart|g" -e "s|@LINE@|$line|g" -e "s|@ONLINE@|$online|g" -e "s|@ROW@|$row|g" src/harness/scenarios/serial-handoff-port.toml >"$work/serial-handoff.toml"
 	local status=0
-	./lab.sh scenario-cold --serial-broker "$arch" "$work/serial-handoff.toml" || status=$?
-	mkdir -p "$kept"
-	cp -f "$log" "$kept/serial.log" 2>/dev/null || true
+	LIBER_DEV_STATE="$work/cold" ./lab.sh scenario-cold --serial-broker "$arch" "$work/serial-handoff.toml" || status=$?
+	cp -f "$work/cold/cold-$arch.log" "$log" || true
 	rm -rf -- "$work"
-	((status == 0)) || fail "the $arch scenario failed (serial log: $kept/serial.log)"
+	((status == 0)) || fail "the $arch scenario failed (serial log: $log)"
 	[[ -f "$log" ]] || fail "the $arch scenario left no serial log at $log"
 	# THE BOOT'S OWN HANDOFF, before the scenario's first step: the kernel's line naming the UART and the receive line
 	# it let go, the driver online over it, and ConsoleService attached to it.

@@ -2,7 +2,8 @@
 # check-service-restarts.py - what becomes of a service, a driver and the machine when one of them fails, on a booted
 # system: the restart policies end to end, each boot a cold one from this gate's own system disk. On x86_64 every way of
 # failing there is below; on an emulated port, where one boot takes minutes, one machine goes through what the machine itself
-# has a part in: a start and a driver that fail as it comes up, a crash loop and a restart its policy asks for.
+# has a part in: a start and a driver that fail as it comes up, a crash loop and a restart its policy asks for. And a second
+# is given back a device that was turned off, with another ConfigService than the one that was told so.
 #
 # THE FAULTS ARE WORDS a development build carries out (`service_manager/faults.rs`, `device_manager/faults.rs`): those the
 # harness names for the boot over fw_cfg, which hold from the first service on, and those `stop '!drill ...'` brings to a
@@ -53,9 +54,14 @@ scale = 1
 # The guest's clock runs at a hundred ticks a second. How far past the tick it is due a start may begin: the pass it is made
 # in may be loading a program first, which for one that comes with the boot takes up to a fifth of a second, twice.
 SLACK = 40
-# How late `alive` may be answered: far inside the two seconds the hardware's service allows.
+# How late `alive` may be answered: far inside the two seconds these boots have the hardware's service allow.
 LATE = 60
-PORT_LATE = 190
+# AND ON AN EMULATED PORT inside the fifteen seconds between two questions of that service as it ships. ServiceManager is
+# held up by nothing it waits for there: its answer waits for the core. A woken thread runs where it was woken, which keeps
+# every program on one core, and the kernel of these boots - built without optimisation, and emulated - maps a module in one
+# call of up to two seconds that nothing interrupts. Five and ten seconds late were measured as the machine comes up. A
+# question answered too late costs that service one of the four its timer lasts for, so the restarted boot has it armed.
+PORT_LATE = 1500
 # A start's own time, on the machine the bounds were written for - from its beginning, which a program's loading puts a
 # little before the tick it is written down as launched at.
 START = 1500
@@ -96,6 +102,7 @@ class Event:
 class Guest:
 	def __init__(self, work, label, disk, words, extra=(), env=None):
 		self.label = label
+		self.made = (work, label, disk, words, extra, env)
 		self.state = tickless.guest_state(f'{GATE}-{label}')
 		self.serial_path = os.path.join(self.state, 'serial.sock')
 		self.log_path = os.path.join(work, f'{label}.log')
@@ -290,6 +297,11 @@ class Guest:
 	def kill_driver(self, name):
 		need(self.lab.kill_driver(FUNCTIONS[name], 30), f'{self.label}: the driver {name} was not killed')
 
+	# ONE LINE FOR QEMU'S MONITOR, which says what it refuses in prose.
+	def monitor(self, command):
+		answer = self.lab.monitor(command, 30)
+		need(answer is not None and 'rror' not in answer, f'{self.label}: the monitor refused `{command}`: {answer}')
+
 	def running(self):
 		state = self.lab.run_state()
 		need(state == 'running', f'{self.label}: the machine is {state} - the hardware watchdog ran out')
@@ -303,6 +315,27 @@ class Guest:
 	def off(self):
 		self.begin('stop', '!drill poweroff')
 		self.gone()
+
+	# QEMU'S OWN REPORTS, which are to be listened to before the machine ends, and what they say ended it: `guest-reset` for
+	# one that restarts, `guest-shutdown` for one that goes off. A port's QEMU runs with `-no-reboot`, so a restart ends it.
+	def reports(self):
+		told = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+		told.connect(lab.QMP_OVERRIDE)
+		told.sendall(b'{"execute": "qmp_capabilities"}\n')
+		return told
+
+	def ended_by(self, reports):
+		self.gone()
+		reports.settimeout(20)
+		said = b''
+		while chunk := reports.recv(65536):
+			said += chunk
+		return next((event['data']['reason'] for event in map(json.loads, said.splitlines()) if event.get('event') == 'SHUTDOWN'), None)
+
+	# THE SAME MACHINE STARTED AGAIN: its disk as it was left, its faults and its devices.
+	def again(self):
+		work, label, *rest = self.made
+		return Guest(work, f'{label}-again', *rest)
 
 	def close(self):
 		with contextlib.suppress(OSError, subprocess.TimeoutExpired):
@@ -1331,13 +1364,14 @@ def two_at_the_storage(guest):
 
 # ONE MACHINE THROUGH ALL OF IT. A service's first start and a driver's first bind are lost as the machine comes up, and each
 # is made once more in its time. Then a crash whose replacement is lost twice, what an operator is shown of it, and a
-# policy that restarts the machine - which comes up again with the settings it was given and one more boot counted.
-@boot('trace alive fail=typec_service:1:killed bind=hda:0:1', disk=ANEW, extra=WATCHDOG, port=True)
+# policy that restarts the machine - which comes up again with the settings it was given, one more boot counted, and the
+# hardware watchdog armed all the way up. The driver is the sound card's, as on x86_64, whose card is another one.
+@boot('trace alive fail=typec_service:1:killed bind=virtio_snd:0:1', disk=ANEW, extra=WATCHDOG, port=True)
 def on_a_port(guest):
 	guest.to_shell()
 	events = guest.events()
 	retried(events, 'typec_service', [100], 'a first start that was lost')
-	waits, binds, failed = bound_again(events, 'driver.hda', of(events, 'driver.hda', 'bound')[0].what.split(' at ')[1])
+	waits, binds, failed = bound_again(events, 'driver.virtio_snd', of(events, 'driver.virtio_snd', 'bound')[0].what.split(' at ')[1])
 	need(waits == [10] and len(binds) == 2 and len(failed) == 1, f'one bind lost and one more: {waits}, {binds}, {failed}')
 	guest.event('guard', 'answered', 60, 0, 2)
 	# A machine this slow may have been up for the ten minutes that forgive the first failure, and that clear the count.
@@ -1352,20 +1386,97 @@ def on_a_port(guest):
 	need(row['spent'] == spent + 3 and row['state'] == 'running' and 'attempts=5' in row['policy'], f'what was spent is shown as {row}')
 	guest.alive()
 	guest.change(f'set --service typec_service attempts {spent + 3} then reboot')
+	for pair in ('watchdog.enabled on', 'watchdog.device i6300esb'):
+		need('ok' in guest.run(f'set {pair}').split(), f'`set {pair}` was refused')
 	counted = guest.stored_count()
 	need(counted in (0, 1), f'one boot is counted as {counted}')
 	mark = guest.size()
-	guest.drill('crash=typec_service')
-	guest.event('typec_service', 'over', 20, mark)
-	guest.line('orderly reboot begins', 60, mark)
-	mark = guest.size()
-	guest.to_shell(200, mark)
-	guest.event('guard', 'answered', 60, mark, 2)
-	need(guest.stored_count() == counted + 1, f'the boot after {counted} is counted as {guest.stored_count()}')
-	stored = guest.show()['stored']['overrides'].get('service.typec_service', {})
-	need(stored.get('attempts') == str(spent + 3) and stored.get('then') == 'reboot', f'the settings did not outlive the restart: {stored}')
-	guest.alive()
-	guest.running()
+	with guest.reports() as reports:
+		guest.drill('crash=typec_service')
+		guest.event('typec_service', 'over', 20, mark)
+		guest.line('orderly reboot begins', 60, mark)
+		reason = guest.ended_by(reports)
+	need(reason == 'guest-reset', f'the machine was to restart, and it ended with {reason}')
+	guest = guest.again()
+	try:
+		guest.to_shell()
+		guest.line('WatchdogService: armed i6300esb', 60)
+		guest.event('guard', 'answered', 60, 0, 2)
+		need(guest.stored_count() == counted + 1, f'the boot after {counted} is counted as {guest.stored_count()}')
+		stored = guest.show()['stored']['overrides'].get('service.typec_service', {})
+		need(stored.get('attempts') == str(spent + 3) and stored.get('then') == 'reboot', f'the settings did not outlive the restart: {stored}')
+		guest.alive()
+		guest.running()
+		guest.off()
+	finally:
+		guest.close()
+
+
+# The binding behind the hot-plug port, so the one that is not on bus 0, as `lsdev` lists it.
+def plugged(guest):
+	rows = [line.strip() for line in guest.run('lsdev').splitlines() if line.strip().startswith('{index=') and ', artifact=' in line and ', bus=0, ' not in line]
+	need(len(rows) == 1, f'one binding was wanted behind the hot-plug port: {rows}')
+	return dict(re.findall(r'([a-z-]+)=([^,{}]*)', rows[0]))
+
+
+# A DEVICE THAT IS AWAY WHILE CONFIGSERVICE IS REPLACED, which on x86_64 is `check-qemu-pcie-hotplug.sh`'s: that one drives
+# the standing instance, and a port has none. The disable stored for the device holds when it is plugged in again - once with
+# a replacement that reads its tree at once, and once with one that finds it unmapped for as long as a file stands beside
+# it: the device waits for its records then, bound by nothing and with no attempt spent, whatever an operator retries. The
+# enable goes through the replacement, removes the record, and the device is bound.
+@boot('trace', disk=ANEW, port=True)
+def a_device_comes_back(guest):
+	online = 'driver.virtio-console: online'
+	held = 'stays unbound - an operator disabled it and that is stored'
+	marker = f'{CONFIG_TREE}.unmapped'
+
+	def listed(state, what):
+		guest.wait(lambda: plugged(guest)['state'] == state, 30, f'{what} to be listed {state}')
+
+	guest.to_shell()
+	for how in ('mapped', 'unmapped'):
+		mark = guest.size()
+		guest.monitor(f'device_add virtio-serial-pci,bus=hotplug0,id={how}')
+		guest.line(online, 60, mark)
+		listed('online', f'{how}: a device nothing is stored about')
+		row = plugged(guest)
+		key = f'device.policy.{row["bus"]}.{row["dev"]}.{row["func"]}'
+		need('accepted' in guest.run(f'lsdev --disable {row["index"]}'), f'{how}: the disable was not accepted')
+		listed('disabled', f'{how}: the device that was turned off')
+		mark = guest.size()
+		guest.monitor(f'device_del {how}')
+		guest.wait(lambda: any('the slot behind' in line and 'is empty' in line for line in guest.lines(mark)), 60, f'{how}: the slot to be empty', mark)
+
+		mark = guest.size()
+		if how == 'unmapped':
+			guest.run(f'write {marker} held')
+		guest.drill('crash=config_service')
+		guest.event('config_service', 'ready', 30, mark)
+		guest.monitor(f'device_add virtio-serial-pci,bus=hotplug0,id={how}')
+		if how == 'unmapped':
+			guest.line('ConfigService: the stored tree could not be read', 60, mark)
+			guest.line('is not started yet: what is stored about its device cannot be read', 60, mark)
+			for asked in range(2):
+				row = plugged(guest)
+				need(row['state'] == 'unbound' and row['attempts'] == '0', f'the device is not waiting for its records: {row}')
+				if asked == 0:
+					guest.run(f'lsdev --retry {row["index"]}')
+					time.sleep(2 * scale)
+			need(not guest.told(held, mark), 'the device was decided before its records could be read')
+			guest.run(f'rm {marker}')
+			guest.line('ConfigService: the stored tree has been read', 60, mark)
+		guest.line(held, 60, mark)
+		listed('disabled', f'{how}: the device that came back')
+		need(not guest.told(online, mark), f'{how}: the disabled device was bound when it came back')
+		need('disabled' in guest.run(f'config {key}'), f'{how}: the replacement does not hold {key}')
+
+		need('accepted' in guest.run(f'lsdev --enable {plugged(guest)["index"]}'), f'{how}: the enable was not accepted')
+		need('no such key' in guest.run(f'config {key}'), f'{how}: {key} is still held after the enable')
+		guest.line(online, 60, mark)
+		listed('online', f'{how}: the device that was turned on again')
+		mark = guest.size()
+		guest.monitor(f'device_del {how}')
+		guest.wait(lambda: any('the slot behind' in line and 'is empty' in line for line in guest.lines(mark)), 60, f'{how}: the slot to be empty at the end', mark)
 	guest.off()
 
 

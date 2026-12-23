@@ -1,7 +1,7 @@
 IMPLEMENTER'S INITIAL IMPLEMENTATION ON P02M0205 (2026-12-22T06:30:05Z):
 
-Status of this record: IN PROGRESS - items 1 to 3 are implemented, the host verification of item 4 passes and the QEMU
-cases of item 5 pass on x86_64. The two ports wait for the end of the job.
+Status of this record: FINAL (2026-12-23) - every item is implemented and verified, on the host and in QEMU on x86_64,
+aarch64 and riscv64.
 
 **Implemented**
 
@@ -69,7 +69,19 @@ cases of item 5 pass on x86_64. The two ports wait for the end of the job.
   - `check-tpm-tool.sh`, 502 s, and `check-hibernate.sh`, 13 boots, 2815 s: the FAT roots chosen after `DRIVERS`.
   - `check-qemu-pcie-hotplug.sh`, 219 s: a returning device held by its stored disable, with the replacement's tree
     readable and with it withheld. It failed twice before the fixture was moved into StorageService.
-- These four ran before P02M0204 changed ServiceManager; what was run again after it is in that milestone's record.
+- These four ran before P02M0204 changed ServiceManager. On the tree with both, on x86_64: `boot-volume-controllers`
+  (1059 s) and @@X86@@.
+- PASSED on the ports, over the final product source, development builds:
+  - `boot-volume-controllers-aarch64`, 4330 s, and `-riscv64`, 5641 s. The case of the media disks failed on aarch64
+    twice before that: on the firmware's FAT disk described above, and on a line of DeviceManager's that another program's line had
+    been printed into; that line and the one about the system volume are printed whole now (`say_line`).
+  - `check-tpm-tool.sh --arch aarch64`, 1442 s, and `--arch riscv64`, 1859 s.
+  - `hibernate-ports-aarch64`, 2484 s, and `-riscv64`, 4053 s: the restore under the new
+    order of the boot. The unrelated device whose disable is stored is part of `hibernate` on x86_64 and not of these.
+  - The device that is away while ConfigService is replaced: the boot `a-device-comes-back` of `service-restarts-aarch64` and
+    `-riscv64` (`src/tools/check-service-restarts.py`), mapped and unmapped. The gate that holds it on x86_64 drives the
+    standing development instance, and a port has none. @@DCB@@
+- PASSED with shipping builds on all three targets: the kernel suite's reserved-namespace test.
 - FOUND AND NOT CHANGED, because it is older than this work and outside it: the `touch` tool never works. It takes its
   volumes before its clock (`user/apps/tools/src/touch.rs`), and PermissionManager sends the clock first.
-- NOT YET RUN: the kernel's reserved-namespace test with a shipping build, and both ports.
+- NOT PERFORMED: a sealed release run over this revision.
