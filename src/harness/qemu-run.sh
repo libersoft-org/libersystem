@@ -57,6 +57,9 @@
 #               bootable volume; without it the ordinary unpaired port boot is unchanged.
 #   SYSTEM_DISK_ADDR=  the PCI slot of that controller on `pcie.0` (default: the next free one). A gate that puts a
 #               second controller of the same kind beside it reads each one by the address it gave it.
+#   ESP_DISK_ADDR=  the same for the disk the firmware starts aarch64 and riscv64 from: a FAT volume like any other once
+#               the system is up, so a gate that counts those has to know which one it is. U-Boot starts from its first
+#               NVMe or SATA disk, so beside a system disk of that kind the address has to be the lower one.
 #   LIBER_RUN_MODE=test|development|public|gate
 #             THE RUN MODE, and the one carrier of it. It is REQUIRED: the outermost entry point
 #             that knows sets it - `test.sh` says `test`, `run.sh` says `public`, the lab says
@@ -3104,7 +3107,7 @@ qemu_run_aarch64() {
 		local vars="$QEMU_BUILD_DIR/aavmf-vars.$$.fd"
 		cp "$aavmf_vars" "$vars"
 		# ESP goes last so system volume enumerates ahead of it.
-		qemu_attach_virtio_blk qemu_args "$ESP" esp "$virtio_opts"
+		qemu_attach_virtio_blk qemu_args "$ESP" esp "$virtio_opts${ESP_DISK_ADDR:+${virtio_opts:+,}bus=pcie.0,addr=$ESP_DISK_ADDR}"
 		# AN EMPTY HOT-PLUG SLOT, ON THIS PORT TOO AND NOT ONLY UNDER `TEST=1`.
 		#
 		# `qemu_attach_suite_devices` returns at its first line unless the run is a TEST run, so a
@@ -3507,19 +3510,20 @@ qemu_run_riscv64() {
 		bind_object uboot_bound "$uboot" "firmware UBOOT"
 		[[ "$bios" == default ]] || bind_object bios_bound "$bios" "firmware BIOS"
 		bind_tool qemu_bin qemu-system-riscv64
+		local esp_place="${ESP_DISK_ADDR:+,bus=pcie.0,addr=$ESP_DISK_ADDR}"
 		# U-Boot's default boot targets include only nvme0. Keep the ESP first when
 		# this fixture also attaches a system NVMe disk.
 		if [[ "${SYSTEM_DISK:-}" == "nvme" ]]; then
-			qemu_args=(-drive "if=none,id=esp,format=raw,file=$ESP" -device "nvme,serial=libersystem-esp,drive=esp" "${qemu_args[@]}")
+			qemu_args=(-drive "if=none,id=esp,format=raw,file=$ESP" -device "nvme,serial=libersystem-esp,drive=esp$esp_place" "${qemu_args[@]}")
 		elif [[ "${SYSTEM_DISK:-}" == "ahci" ]]; then
 			# AND ON AHCI WHEN THE SYSTEM DISK IS THERE. U-Boot's distro boot tries nvme0 before it
 			# ever runs `scsi scan`, so an ESP on NVMe booted with the SATA disks never scanned and the
 			# loader found no system volume; and of the SATA disks it tries `scsi0` alone, the first
 			# disk of the first controller. An AHCI controller of the ESP's own, ahead of the system
 			# disk's, is that disk - and the scan it takes to reach it shows the loader both.
-			qemu_args=(-drive "if=none,id=esp,format=raw,file=$ESP" -device "ahci,id=espsata" -device "ide-hd,drive=esp,bus=espsata.0" "${qemu_args[@]}")
+			qemu_args=(-drive "if=none,id=esp,format=raw,file=$ESP" -device "ahci,id=espsata$esp_place" -device "ide-hd,drive=esp,bus=espsata.0" "${qemu_args[@]}")
 		else
-			qemu_args+=(-drive "if=none,id=esp,format=raw,file=$ESP" -device "nvme,serial=libersystem-esp,drive=esp")
+			qemu_args+=(-drive "if=none,id=esp,format=raw,file=$ESP" -device "nvme,serial=libersystem-esp,drive=esp$esp_place")
 		fi
 		# AN EMPTY HOT-PLUG SLOT, ON THIS PORT TOO AND NOT ONLY UNDER `TEST=1`.
 		#

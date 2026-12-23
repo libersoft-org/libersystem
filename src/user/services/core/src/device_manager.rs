@@ -3734,11 +3734,7 @@ fn resolve_teardown(node: &mut Node, driver_name: &[u8], now: u64) -> Option<Bin
 		return Some(BindingState::Quarantined);
 	}
 	if planned_stop {
-		print(b"DeviceManager: ");
-		print_driver_name(driver_name);
-		print(b" stopped cleanly: ");
-		print(intent.name());
-		print(b"\n");
+		say_line(&[&driver_text(driver_name), b" stopped cleanly: ", intent.name()]);
 	}
 	if retrying {
 		node.record.move_to(BindingState::Backoff, Some(cause));
@@ -7759,21 +7755,21 @@ fn report_system_root(root: driver_binding::SystemRoot) {
 		driver_binding::SystemRoot::Memory => print(b"DeviceManager: the system volume is in memory; no disk is protected\n"),
 		driver_binding::SystemRoot::Disk(id) => {
 			let mut number = [0u8; 20];
-			print(b"DeviceManager: the system volume is on ");
+			let mut place: Vec<u8> = Vec::new();
 			if let Some(platform) = id.platform {
-				print(b"platform device ");
 				let n = decimal(platform as u64, &mut number);
-				print(&number[..n]);
+				place.extend_from_slice(b"platform device ");
+				place.extend_from_slice(&number[..n]);
 			} else {
 				for (at, part) in [id.bus, id.dev, id.func].into_iter().enumerate() {
 					if at > 0 {
-						print(b".");
+						place.push(b'.');
 					}
 					let n = decimal(part as u64, &mut number);
-					print(&number[..n]);
+					place.extend_from_slice(&number[..n]);
 				}
 			}
-			print(b"; that device refuses policy\n");
+			say_line(&[b"the system volume is on ", &place, b"; that device refuses policy"]);
 		}
 	}
 }

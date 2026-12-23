@@ -674,9 +674,14 @@ def teardown(lab, verbose=False, baseline=None, first_run=True, ends=None):
 		# means nothing to it and the next two are what the tree's interactive tools answer to.
 		# Nothing here is sent unless the one before it left no prompt, so a run that ended
 		# tidily pays for one keystroke and one check.
+		#
+		# EACH WAIT OUTLASTS THE QUIET AFTER WHICH `wait_prompt` ASKS FOR A BURIED PROMPT AGAIN. A service's own line
+		# may land behind the prompt the Ctrl+C drew, and nothing below draws another: Escape and `q` leave the line
+		# editor as it was. A wait no longer than that quiet gives up in the moment it would have asked.
+		prompt_wait = int((lab_module.BOOT_NUDGE_QUIET + 5) * TIME_SCALE)
 		for key in ('\x03', '\x1b', 'q'):
 			lab.type_text(key, False, int(10 * TIME_SCALE))
-			if lab.wait_prompt(int(5 * TIME_SCALE)):
+			if lab.wait_prompt(prompt_wait):
 				# AND WHATEVER THE ESCALATION LEFT IN THE LINE EDITOR GOES WITH IT. A prompt is
 				# not an empty line: the `q` that quits a full-screen program lands in the line
 				# buffer when the program is already gone, and stays there - so the NEXT
@@ -688,7 +693,7 @@ def teardown(lab, verbose=False, baseline=None, first_run=True, ends=None):
 				# keystroke and is a no-op when the ladder stopped at Ctrl+C in the first place.
 				if key != '\x03':
 					lab.type_text('\x03', False, int(10 * TIME_SCALE))
-					if not lab.wait_prompt(int(5 * TIME_SCALE)):
+					if not lab.wait_prompt(prompt_wait):
 						left.append('the terminal is not at a prompt')
 				break
 		else:

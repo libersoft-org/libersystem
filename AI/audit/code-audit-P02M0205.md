@@ -50,6 +50,10 @@ cases of item 5 pass on x86_64. The two ports wait for the end of the job.
   first two guest runs did not exercise it. A shipping build does not contain it.
 - The media cases of `boot-volume-controllers` use the FAT disk every guest of the harness already has as the first
   controller in probe order and add a second one, so they need two boots and not five.
+  On aarch64 and riscv64 the disk the firmware starts from is a FAT volume too. The first port run showed `vol://media`
+  going on to it once the fixture disk was turned off, which is the rule at work and not what that case is about, so the
+  harness gives that disk an address of its own (`ESP_DISK_ADDR`, `src/harness/qemu-run.sh`) and the case turns it off
+  with the first one.
 
 **Verification**
 

@@ -181,6 +181,29 @@ class ColdPromptTest(unittest.TestCase):
 		self.assertFalse(lab.LabGuest(1).wait_prompt(1))
 		self.assertEqual(self.typed, [], 'nothing was typed into a running command')
 
+	# The teardown's own wait outlasts that quiet. A service's line landed behind the prompt its Ctrl+C had drawn,
+	# Escape and `q` drew none, and a scenario whose steps had all passed failed on "the terminal is not at a prompt".
+	# Broken version: each wait was five seconds, the very length of the quiet, so the empty line was never typed.
+	def test_the_teardown_waits_for_a_buried_prompt_to_be_asked_for_again(self):
+		lab.BOOT_NUDGE_QUIET = 5.0
+		guest = lab.LabGuest(5)
+		guest.stop_launch = lambda timeout: False
+		guest.reset = lambda timeout: True
+		guest.teardown_state = lambda timeout: ([], 0, 1000)
+
+		def typed(text, enter, timeout):
+			lab.note_input()
+			self.typed.append((text, enter))
+			if text == '\x03':
+				self.log.write('^C\r\n\x1b[1;32mvol://system> \x1b[0mBmcService: the boot completed\r\n')
+			elif enter:
+				self.log.write('\r\n\x1b[1;32mvol://system> \x1b[0m')
+			return True
+
+		guest.type_text = typed
+		self.assertEqual(scenario.teardown(guest), [])
+		self.assertEqual(self.typed, [('\x03', False), ('', True)], 'one Ctrl+C, and one empty line for the prompt it buried')
+
 
 # A COLD RUN IS ITS OWN, AND BUILDS NOTHING WHEN WHAT IT BOOTS IS CURRENT. Two runs of one target get two state
 # directories, and every name the guest is handed - the control channel, the serial log, the monitor and QMP, the host

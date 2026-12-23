@@ -21,9 +21,10 @@
 #      address the fixture gave it.
 #      AND THE MEDIA VOLUME, on the virtio-blk pair's disks: the FAT disk every guest has is turned off too, and the cold
 #      boot has nothing behind `vol://media` and no storage instance that failed for want of it; with a second FAT disk beside it that
-#      one is served; and once the first is enabled the next cold boot serves the first again.
+#      one is served; and once the first is enabled the next cold boot serves the first again. On the ports the disk the
+#      firmware starts from is a FAT volume as well, so it is turned off with the first.
 #   4. A LIVE BOOT beside a data controller: the volume is in memory, so no disk holds it and the data disk takes the
-#      verb.
+#      verb. On x86_64 alone: a port boots from the volume's own disk, and there is no medium that copies it to memory.
 #   5. THE FALLBACK, which is none by design: the paired volume behind a virtio-scsi controller, which no driver bound
 #      before the volume serves. The boot must refuse by name - "selected root volume is missing" - rather than run
 #      the system from anything else.
@@ -281,6 +282,13 @@ for bus in nvme ahci virtio; do
 	export QEMU_EXTRA
 	key="device.policy.0.$((data_slot)).0"
 	proof="kept-beside-$bus"
+	# THE FIRMWARE'S DISK ON A PORT IS THE NEXT FAT VOLUME `vol://media` WOULD GO ON TO, so the media case knows it by an
+	# address of its own.
+	firmware_slot=""
+	if [[ "$bus" == virtio && "$GUEST_ARCH" != x86_64 ]]; then
+		firmware_slot=0x19
+		export ESP_DISK_ADDR="$firmware_slot"
+	fi
 
 	# WHICH ROW EACH DEVICE IS, from a boot of its own: the verbs take a row of the kernel's table.
 	boot_through "$bus" $'lsblk\necho pair-found\nlsdev\nwrite boot-volume-pair.txt '"$proof"$'\npoweroff' ""
@@ -302,6 +310,10 @@ for bus in nvme ahci virtio; do
 		media_slot="$(media_disk_slot "$found" pair-found "$system_slot" "$data_slot")" || fail "$bus pair: the first boot lists no disk for vol://media"
 		media_row="$(binding "$found" pair-found "$media_slot" index)"
 		media_disable=$'\nlsdev --disable '"$media_row"
+		if [[ -n "$firmware_slot" ]]; then
+			firmware_row="$(binding "$found" pair-found "$firmware_slot" index)"
+			media_disable+=$'\nlsdev --disable '"$firmware_row"
+		fi
 		media_read=$'\ncat vol://media/hello.txt'
 	fi
 
@@ -325,6 +337,10 @@ for bus in nvme ahci virtio; do
 		[[ "$(binding "$commanded" pair-before "$media_slot" index)" == "$media_row" ]] || fail "media: its controller is not the row the first boot listed it at"
 		answered "$commanded" "lsdev --disable $media_row" accepted || fail "media: its controller did not take the disable"
 		expect_binding "$commanded" pair-disabled "$media_slot" disabled "media, after the disable"
+		if [[ -n "$firmware_slot" ]]; then
+			answered "$commanded" "lsdev --disable $firmware_row" accepted || fail "media: the firmware's disk did not take the disable"
+			expect_binding "$commanded" pair-disabled "$firmware_slot" disabled "media, the firmware's disk after the disable"
+		fi
 	fi
 
 	# COLD, on the same two disks. Both are bound before there is a volume to read the preference from, and the data disk's
@@ -339,6 +355,7 @@ for bus in nvme ahci virtio; do
 	! grep -aqF "no clean stop is claimed for it" "$cold" || fail "$bus pair, cold boot: a disk did not complete the flush its stop requires"
 	if [[ "$bus" == virtio ]]; then
 		expect_binding "$cold" pair-cold "$media_slot" disabled "media, cold boot"
+		[[ -z "$firmware_slot" ]] || expect_binding "$cold" pair-cold "$firmware_slot" disabled "media, the firmware's disk in the cold boot"
 		! answered "$cold" "cat vol://media/hello.txt" "$first_text" || fail "media: the disabled disk still served vol://media in the cold boot"
 		# ITS INSTANCE COMES UP EITHER WAY, and says it has no disk by the row `lsblk` gives it.
 		grep -aqE "^vol://media +- +- +-" "$cold" || fail "media: with its one disk turned off, lsblk still names something behind vol://media"
@@ -380,28 +397,34 @@ expect_binding "$media" media-first "$data_slot" online "media, enabled again"
 answered "$media" "cat vol://media/hello.txt" "$first_text" || fail "media: with both FAT disks on, vol://media must be the first again"
 answered "$media" "cat boot-volume-pair.txt" "$proof" || fail "media: the file on the system volume did not read back with both FAT disks on"
 echo "boot-volume-controllers: media: a second FAT disk served vol://media while the first was turned off, and the first again once it was enabled"
-unset SYSTEM_DISK SYSTEM_DISK_ADDR RUN_DISK QEMU_EXTRA
+unset SYSTEM_DISK SYSTEM_DISK_ADDR ESP_DISK_ADDR RUN_DISK QEMU_EXTRA
 
 # ---- 4. a live boot: the volume is in memory, and a data disk takes the verb.
-cp --reflink=auto "$template" "$guest_gate_work/live-data.img"
-QEMU_EXTRA="$(data_disk nvme 0x18 "$guest_gate_work/live-data.img")"
-export QEMU_EXTRA
-guest_gate_run $'echo live-found\nlsdev\npoweroff' ""
-live="$guest_gate_work/live-found"
-cp "$GUEST_LINES" "$live"
-expect "$live" "vol://system is a live copy in memory" "the medium's own image must be what this boot runs from"
-expect "$live" "DeviceManager: the system volume is in memory; no disk is protected" "DeviceManager must be told that no disk holds the volume"
-expect_binding "$live" live-found 0x18 online "live, first boot"
-row="$(binding "$live" live-found 0x18 index)"
-guest_gate_run $'echo live-before\nlsdev\nlsdev --disable '"$row"$'\nlsblk\necho live-disabled\nlsdev\npoweroff' ""
-unset QEMU_EXTRA
-live="$guest_gate_work/live-commanded"
-cp "$GUEST_LINES" "$live"
-expect "$live" "DeviceManager: the system volume is in memory; no disk is protected" "DeviceManager must be told that no disk holds the volume"
-[[ "$(binding "$live" live-before 0x18 index)" == "$row" ]] || fail "live: the data disk is not the row the first boot listed it at"
-answered "$live" "lsdev --disable $row" accepted || fail "live: a data disk's controller must take the disable where the volume is in memory"
-expect_binding "$live" live-disabled 0x18 disabled "live, after the disable"
-echo "boot-volume-controllers: live: the volume is in memory, and the data disk's controller took the disable"
+live_said=""
+if [[ "$GUEST_ARCH" == x86_64 ]]; then
+	cp --reflink=auto "$template" "$guest_gate_work/live-data.img"
+	QEMU_EXTRA="$(data_disk nvme 0x18 "$guest_gate_work/live-data.img")"
+	export QEMU_EXTRA
+	guest_gate_run $'echo live-found\nlsdev\npoweroff' ""
+	live="$guest_gate_work/live-found"
+	cp "$GUEST_LINES" "$live"
+	expect "$live" "vol://system is a live copy in memory" "the medium's own image must be what this boot runs from"
+	expect "$live" "DeviceManager: the system volume is in memory; no disk is protected" "DeviceManager must be told that no disk holds the volume"
+	expect_binding "$live" live-found 0x18 online "live, first boot"
+	row="$(binding "$live" live-found 0x18 index)"
+	guest_gate_run $'echo live-before\nlsdev\nlsdev --disable '"$row"$'\nlsblk\necho live-disabled\nlsdev\npoweroff' ""
+	unset QEMU_EXTRA
+	live="$guest_gate_work/live-commanded"
+	cp "$GUEST_LINES" "$live"
+	expect "$live" "DeviceManager: the system volume is in memory; no disk is protected" "DeviceManager must be told that no disk holds the volume"
+	[[ "$(binding "$live" live-before 0x18 index)" == "$row" ]] || fail "live: the data disk is not the row the first boot listed it at"
+	answered "$live" "lsdev --disable $row" accepted || fail "live: a data disk's controller must take the disable where the volume is in memory"
+	expect_binding "$live" live-disabled 0x18 disabled "live, after the disable"
+	echo "boot-volume-controllers: live: the volume is in memory, and the data disk's controller took the disable"
+	live_said=" no disk refusing it where the volume is in memory;"
+else
+	echo "boot-volume-controllers: live: NOT ASKED on $GUEST_ARCH - there is no live medium for it"
+fi
 
 # ---- 5. the fallback: the paired volume where no driver bound before it can reach it.
 export SYSTEM_DISK=virtio-scsi RUN_DISK="$guest_gate_work/scsi-system.img"
@@ -424,4 +447,4 @@ if grep -aqF "StorageService: online (vol://system)" "$fallback"; then
 fi
 echo "boot-volume-controllers: the paired volume behind virtio-scsi was refused by name, and nothing else was served as vol://system"
 
-echo "boot-volume-controllers: PASS on $GUEST_ARCH - the system volume served, written, and read back after a cold reboot through NVMe and through AHCI with lsblk naming each; chosen by its pairing over a decoy; the device it is on refusing policy while its twin takes it and stays off over a cold boot, for NVMe, AHCI and virtio-blk; a disk turned off left out of vol://media; no disk refusing it where the volume is in memory; refused by name where no driver bound before it reaches it"
+echo "boot-volume-controllers: PASS on $GUEST_ARCH - the system volume served, written, and read back after a cold reboot through NVMe and through AHCI with lsblk naming each; chosen by its pairing over a decoy; the device it is on refusing policy while its twin takes it and stays off over a cold boot, for NVMe, AHCI and virtio-blk; a disk turned off left out of vol://media;$live_said refused by name where no driver bound before it reaches it"
