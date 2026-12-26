@@ -4,7 +4,8 @@ IMPLEMENTER'S INITIAL IMPLEMENTATION ON P02M0207 (2026-12-22T05:48:06Z):
 
 Status of this record: FINAL for item 3 (2026-12-23) - implemented and verified, its guest gates included. The milestone
 stays in progress: item 6, the sealed `./verify.sh --level L3`, was NOT PERFORMED, because it needs the owner's commit and
-a fresh authorization.
+a fresh authorization. The owner put that run on hold on 2026-12-26, until the server's processor, which is probably
+faulty, is replaced.
 
 Scope of this pass: item 3 (reopened 2026-12-20). Items 1, 2, 4 and 5 were implemented earlier and are not touched.
 

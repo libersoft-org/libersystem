@@ -3,8 +3,8 @@
 IMPLEMENTER'S INITIAL IMPLEMENTATION ON P02M0204 (2026-12-22T07:27:00Z):
 
 Status of this record: FINAL (2026-12-23) - every item is implemented and verified, on the host and in QEMU on x86_64,
-aarch64 and riscv64. The milestone is not marked COMPLETE: one departure from the plan's rule 5, described under the
-decisions below, waits for the owner's word.
+aarch64 and riscv64. The milestone is COMPLETE (2026-12-26): the owner confirmed the one departure from the plan's rule 5,
+described under the decisions below.
 
 **Implemented**
 
@@ -117,7 +117,7 @@ decisions below, waits for the owner's word.
 
 - `restartctl set` with no target is refused. The plan does not say what it would mean, the two defaults count different
   things, and a guess would change the one the operator did not mean.
-- ONE DEPARTURE FROM THE PLAN, FOR THE OWNER TO CONFIRM OR REFUSE (`start.rs`, `begin_start`). Rule 5 caps every start
+- ONE DEPARTURE FROM THE PLAN, CONFIRMED BY THE OWNER ON 2026-12-26 (`start.rs`, `begin_start`). Rule 5 caps every start
   made during the boot by the boot's remaining time. Carried out as written, it cost the machine its shell whenever the
   boot took longer than its window and one of the nine services that are started once was coming up as it closed:
   PermissionManager, ConsoleService, DisplayService, InputService, four storage services and the shell. Such a boot is not
@@ -126,7 +126,8 @@ decisions below, waits for the owner's word.
   late. So a start that cannot be made again has its own fifteen seconds (on the machine's scale) and is not cut by the
   end of the boot; everything that can be made again is cut as the rule says, and started again with a whole start's
   time. Scenario `starts::the_end_of_the_boot_does_not_end_a_start_that_is_the_only_one` and a mutation that carries out
-  the rule as written. To go back to it: the condition in `begin_start`, one line.
+  the rule as written. The owner's answer was to leave it so; the plan's rule 5 states the exception now, and no code
+  changed with the answer.
 - The faults of item 8 are words that a DEVELOPMENT build carries out (`service_manager/faults.rs`,
   `device_manager/faults.rs`, and two files beside a file in `storage/src/service.rs`). They come from the harness over
   fw_cfg for a boot (`BOOT_PROFILE_DRILL`, development kernel only) or from the development hook of the admin channel.
